@@ -207,18 +207,37 @@ export MOSU_IMG_KEY_HEX=<32位hex>     # 可选，V2 加密图片需要
 | `MOSU_HOME` | 配置目录，默认 `~/.mosu` |
 | `MOSU_DB_PATH` | 微信账号目录（含 `db_storage` 的那一层） |
 | `MOSU_KEY_HEX` | 64 位 hex 数据库密钥 |
+| `MOSU_WECHAT_PASSPHRASE` | 微信 4.1.13+ 的 32 字节 passphrase（64 位 hex），见下文 |
 | `MOSU_IMG_KEY_HEX` | 32 位 hex 图片 AES 密钥 |
 
-**密钥从哪来**：不用手找——墨溯自带**只读内存扫描**取密钥（微信 PC 4.x 在运行且已登录即可）：
+**密钥从哪来**：
 
-```bash
-python cli/mosu.py key find        # 约 30 秒，校验通过自动写入密钥库
-```
+- **微信 PC 4.0.x / 旧版 key**：墨溯自带**只读内存扫描**取密钥（Windows，微信在运行且已登录即可）：
 
-原理与安全边界见 [docs/keyfinder.md](docs/keyfinder.md)：只读 `ReadProcessMemory`，
-不注入、不 hook、不改微信文件、不联网。GUI 首启向导里点一下按钮走同一条链路。
+  ```bash
+  python cli/mosu.py key find        # 约 30 秒，校验通过自动写入密钥库
+  ```
 
-也可以手动填入（其他工具取到的）：`mosu key set <64位hex>`。
+  原理与安全边界见 [docs/keyfinder.md](docs/keyfinder.md)：只读 `ReadProcessMemory`，
+  不注入、不 hook、不改微信文件、不联网。GUI 首启向导里点一下按钮走同一条链路。
+
+- **微信 4.1.13+ / Linux（passphrase 模式）**：这版微信不再在内存里留明文 key，只保留一个
+  **32 字节 passphrase**（登录时现算，随设备/会话变化）。每个库的真实 key 由
+  `PBKDF2-HMAC-SHA512(passphrase, 该库 salt, 256000)` 派生——墨溯的解密核心本就支持，
+  只需把 passphrase 交给它。墨溯**不自行抓取**，请用开源工具抓取后用下面的命令导入：
+  - `chatlog-keeper`：<https://github.com/labazhou2024/chatlog-keeper>（`extract-key --source wechat --method active`，Yama=1 下非 root 可用）
+  - `wxextract`：<https://github.com/boujuan/extract-wechat-messages-linux>
+
+  ```bash
+  python cli/mosu.py key import-passphrase            # 自动读 chatlog-keeper 缓存 / 环境变量，页 1 HMAC 验真后写入
+  python cli/mosu.py key import-passphrase <64位hex>  # 或显式给出
+  ```
+
+  `import-passphrase` 只读本地缓存、不联网、不抓取；输出一律打码，密钥不进日志。
+  也可以用环境变量 `MOSU_WECHAT_PASSPHRASE=<64位hex>` 直接提供（脚本/CI 友好）。
+  设计与边界见 [docs/linux-key-generalization.md](docs/linux-key-generalization.md)。
+
+也可以手动填入其他工具取到的 key：`mosu key set <64位hex>`。
 图片密钥（V2 加密图片需要）暂需手动提供，且需先在微信里打开过一张图。
 
 **多账号**（一台机器登过多个微信）：配置里存多个账号，随时切换。

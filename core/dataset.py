@@ -108,9 +108,15 @@ def save_keyvault(data: dict) -> Path:
 
 
 def load_key_hex(account: str | None = None) -> str:
-    """取 64 位 hex 数据库密钥。
+    """取 64 位 hex 数据库密钥 / passphrase。
 
-    顺序：环境变量 MOSU_KEY_HEX > 当前账号的 keyHex > 密钥库任意 64 位 hex。
+    顺序（现有优先级不变，向后兼容）：
+      环境变量 MOSU_KEY_HEX > 当前账号的 keyHex > 密钥库任意 64 位 hex
+      > 环境变量 MOSU_WECHAT_PASSPHRASE > chatlog-keeper 缓存的 passphrase。
+
+    微信 4.1.13+ 在 Linux 上的 key 是登录时现算的 32 字节 passphrase，
+    可由开源工具 chatlog-keeper / wxextract 抓取并缓存。mosu 只读取缓存、
+    不自行抓取。见 ``core/linux_key.py``。
     """
     env = os.environ.get("MOSU_KEY_HEX", "").strip()
     if re.fullmatch(r"[0-9a-fA-F]{64}", env):
@@ -141,9 +147,39 @@ def load_key_hex(account: str | None = None) -> str:
         return None
 
     k = walk(data)
-    if not k:
-        raise SystemExit(f"[x] {KEYVAULT} 里没有 64 位 hex 密钥，先跑 `mosu key set <hex>`")
-    return k
+    if k:
+        return k
+
+    # 兜底：微信 4.1.13+ 的 passphrase（只读开源工具缓存 / 环境变量）
+    try:
+        from core.linux_key import read_candidates
+        for _source, candidate in read_candidates():
+            # 用账号目录下任一库做页 1 HMAC 验真，避免误用无关缓存
+            root = (acc or {}).get("dbPath")
+            db = None
+            if root:
+                base = Path(root)
+                for rel in ("db_storage/session/session.db", "session/session.db",
+                            "db_storage/message/message_0.db", "message/message_0.db"):
+                    cand = (base / rel) if not str(base).endswith("db_storage") else (base.parent / rel)
+                    if cand.exists():
+                        db = cand
+                        break
+            if db is None:
+                # 没有可验真的库时仍返回候选，交由后续 verify_password 判定
+                return candidate
+            ok, _ = verify_password(bytes.fromhex(candidate), str(db))
+            if ok:
+                return candidate
+    except Exception:
+        pass  # 兜底失败维持原有报错，不暴露内部细节
+
+    raise SystemExit(
+        f"[x] {KEYVAULT} 里没有可用的 64 位 hex 密钥/passphrase。\n"
+        f"    - 旧版微信：`mosu key set <hex>`\n"
+        f"    - 微信 4.1.13+：用 chatlog-keeper 抓取 passphrase 后 `mosu key import-passphrase`，\n"
+        f"      或设置环境变量 MOSU_WECHAT_PASSPHRASE。"
+    )
 
 # --------------------------------------------------------------------------
 # 多账号

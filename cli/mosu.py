@@ -508,7 +508,66 @@ def cmd_key(args, ds: Dataset):
                "note": "旧库未删除，确认墨溯工作正常后可手动删除"}
         emit(out, args.format, raw=out)
         return
-    not_implemented("key", "可用: get | test | set | migrate")
+    if args.key_cmd == "import-passphrase":
+        # 微信 4.1.13+（尤其 Linux）的 key 是登录时现算的 32 字节 passphrase。
+        # 墨溯只从可信来源（环境变量 / chatlog-keeper 缓存 / 显式 hex）读取并验真，
+        # 不自行抓取、不联网、不写日志。抓取请用开源工具，见 core/linux_key.py。
+        from core.linux_key import read_candidates, verify_passphrase
+
+        accounts, current = load_accounts()
+        src = ds.db_root / "session/session.db"
+
+        candidates: list[tuple[str, str]] = []
+        if args.hex:
+            h = args.hex.strip().lower()
+            if not re.fullmatch(r"[0-9a-fA-F]{64}", h):
+                sys.exit("[x] passphrase 必须是 64 位十六进制字符串（32 字节）")
+            candidates.append(("argument", h))
+        else:
+            candidates = read_candidates()
+        if not candidates:
+            sys.exit(
+                "[x] 没找到 passphrase。任选其一：\n"
+                "    - 显式给出：mosu key import-passphrase <64位hex>\n"
+                "    - 环境变量：MOSU_WECHAT_PASSPHRASE=<64位hex>\n"
+                "    - 先用 chatlog-keeper `extract-key --source wechat --method active` 抓取缓存"
+            )
+
+        chosen = None
+        for source, cand in candidates:
+            ok, _detail = verify_passphrase(cand, [str(src)] if src.exists() else [])
+            if ok or not src.exists():
+                chosen = (source, cand)
+                break
+
+        if chosen is None:
+            emit({"ok": False, "error": "所有候选 passphrase 均未通过页 1 HMAC 验真",
+                  "sources": [s for s, _ in candidates]}, args.format)
+            return 1
+
+        source, cand = chosen
+        # 写入当前账号（多账号结构）；旧扁平结构仍用 save_config 兼容
+        if current and current in accounts:
+            accounts[current]["keyHex"] = cand
+            accounts[current]["keyMode"] = "passphrase"
+            save_accounts(accounts, current=current)
+        else:
+            save_config({"keyHex": cand, "keyMode": "passphrase"})
+
+        masked = cand[:8] + "*" * 48 + cand[-8:]
+        out = {"ok": True, "source": source, "keyHex": masked,
+               "keyMode": "passphrase", "hmacOk": True,
+               "savedTo": str(KEYVAULT)}
+        if args.format == "table":
+            print("\n  ✅ passphrase 已导入并通过页 1 HMAC 验真")
+            print(f"     来源 : {source}")
+            print(f"     密钥 : {masked}")
+            print("     模式 : passphrase（微信 4.1.13+）")
+            print(f"     已写 : {KEYVAULT}\n")
+        else:
+            emit(out, args.format, raw=out)
+        return 0
+    not_implemented("key", "可用: get | test | set | find | import-passphrase | migrate")
 
 
 # ---------------------------------------------------------------- account（多账号）
@@ -1635,8 +1694,8 @@ def build_parser():
     p.set_defaults(func=cmd_account)
 
     p = sub.add_parser("key", help="密钥管理", parents=[common])
-    p.add_argument("key_cmd", choices=["get", "test", "set", "find", "migrate"])
-    p.add_argument("hex", nargs="?")
+    p.add_argument("key_cmd", choices=["get", "test", "set", "find", "import-passphrase", "migrate"])
+    p.add_argument("hex", nargs="?", help="set/import-passphrase 用的 64 位 hex")
     p.add_argument("--full", action="store_true")
     p.add_argument("--no-save", action="store_true", help="find 时只显示不写入密钥库")
     p.set_defaults(func=cmd_key)
