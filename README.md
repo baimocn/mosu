@@ -209,6 +209,19 @@ export MOSU_IMG_KEY_HEX=<32位hex>     # 可选，V2 加密图片需要
 | `MOSU_KEY_HEX` | 64 位 hex 数据库密钥 |
 | `MOSU_WECHAT_PASSPHRASE` | 微信 4.1.13+ 的 32 字节 passphrase（64 位 hex），见下文 |
 | `MOSU_IMG_KEY_HEX` | 32 位 hex 图片 AES 密钥 |
+| `MOSU_EMOTICON_SEED` | 自定义表情的 seed（自动查找失败时手动指定，见下） |
+
+**自定义表情（seed 从哪来）**：微信把自定义表情用 `MD5(seed + wxid + "EMOTICON")` 派生密钥做
+AES-CBC 加密。seed 就是账号 uin（8–12 位数字）。墨溯按三级顺序找它，每一级都必须通过
+判定式 `md5(seed + wxid)[:16] == imgKeyHex 的 ASCII 串`，验不过一律丢弃：
+
+1. 环境变量 `MOSU_EMOTICON_SEED`（手动指定，最快）；
+2. **本机配置文件**：扫 `~/.xwechat`、`~/Documents/xwechat_files` 里的文件名与内容，
+   取 8–12 位数字逐个验。只读文件、不需要进程权限——**Linux 没有 root 也能用**；
+3. 微信进程内存（Windows 原路径；Linux 需要父进程关系或放宽 `ptrace_scope`，拿不到就跳过）。
+
+> 第 2 级是本轮新增。此前只走第 3 级且进程枚举写死 PowerShell，在非 Windows 上必然
+> 返回 None，表现为「自定义表情全部解不出来、只能看到『本地无缓存』」。
 
 **密钥从哪来**：
 
