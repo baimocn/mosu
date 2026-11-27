@@ -144,6 +144,7 @@ class TestSearchContract(unittest.TestCase):
         self.assertEqual(d.get("total"), 0)
         self.assertEqual(d.get("messages"), [])
 
+    @unittest.skipUnless(_alive(), f"需要 GUI 服务在 {BASE}")
     def test_pagination_fields(self):
         code, d = get("/api/search", q="的", limit=5)
         self.assertEqual(code, 200)
@@ -159,6 +160,7 @@ class TestMediaContract(unittest.TestCase):
         self.assertIn(code, (400, 404))
         self.assertIn("error", d)
 
+    @unittest.skipUnless(_alive(), f"需要 GUI 服务在 {BASE}")
     def test_missing_image_has_reason(self):
         """取不到图时要说明原因（没记录 / 未下载占位 / 解码失败），
         只回一句"找不到"用户不知道该不该去微信里刷一次。"""
