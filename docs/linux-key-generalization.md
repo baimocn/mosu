@@ -77,5 +77,5 @@ mosu 只负责"用 passphrase 解密"，不负责"从进程取 passphrase"。
 - ✅ 设计定稿；✅ SSH 推送通道已验证可用；✅ 工具已克隆装好。
 - ✅ Linux passphrase 已取到并验真（23/23 库通过），`mosu status` 返回 `keyValid=True`。
 - ✅ 代码已实现：`core/linux_key.py`（只读适配层）、`core/dataset.py` 兜底链、`cli/mosu.py key import-passphrase`。
-- ✅ 已提交并推送分支 `feat/linux-passphrase-key`（`651b4be` passphrase 导入、`b25cc34` 跨平台表情 seed）。
-- ⏳ 是否开 PR / 合并 `main`：待用户确认（更大范围对外动作，需单独授权）。
+- ✅ 已提交并推送分支 `feat/linux-passphrase-key`（`651b4be` passphrase 导入、`b25cc34` 跨平台表情 seed、`b0cb2b3` 文档同步）。
+- ✅ 2026-12-03 经用户授权开 PR 并 squash 合并入 `main`：PR [#1](https://github.com/baimocn/mosu/pull/1)，合并提交 `c54fd0e`。
