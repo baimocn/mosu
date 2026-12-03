@@ -72,8 +72,10 @@ mosu 只负责"用 passphrase 解密"，不负责"从进程取 passphrase"。
 4. 本地全部测试通过后 `git push origin feat/linux-passphrase-key`。
 5. **是否开 PR / 合并 main：再问用户**（合并 main 是更大范围对外动作，需单独确认）。
 
-## 当前状态（2026-11-25）
+## 当前状态
 
 - ✅ 设计定稿；✅ SSH 推送通道已验证可用；✅ 工具已克隆装好。
-- ⏳ 等待用户退出微信、运行 chatlog-keeper active 取到 Linux passphrase。
-- ❌ 未改 mosu 代码、未 push、未删任何数据。
+- ✅ Linux passphrase 已取到并验真（23/23 库通过），`mosu status` 返回 `keyValid=True`。
+- ✅ 代码已实现：`core/linux_key.py`（只读适配层）、`core/dataset.py` 兜底链、`cli/mosu.py key import-passphrase`。
+- ✅ 已提交并推送分支 `feat/linux-passphrase-key`（`651b4be` passphrase 导入、`b25cc34` 跨平台表情 seed）。
+- ⏳ 是否开 PR / 合并 `main`：待用户确认（更大范围对外动作，需单独授权）。
