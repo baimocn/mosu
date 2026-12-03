@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import time
 from pathlib import Path
 
@@ -392,16 +393,131 @@ def build_emoticon_getter(user_dir, cache_dir=None, wxid=None, img_key_hex=None)
     return get
 
 
-def find_emoticon_seed(wxid: str, img_key_hex: str = "") -> str | None:
-    """只读扫微信进程内存找 seed，零误报判定。
+def _seed_matches(seed: str, wxid: str, target: str) -> bool:
+    """判定式：md5(seed + wxid)[:16] == 已知图片 key（前 16 位）。
 
-    判定式：md5(f"{seed}{wxid}").hexdigest()[:16] == 已知 V2 图片 key。
-    后者可从账号配置的 imgKeyHex 解出（bytes.fromhex 后是 ASCII 串）。
-    找不到返回 None——不猜、不硬编码、不联网。
+    MD5 是微信既定 KDF，不能替换成 SHA-256。
     """
     import hashlib
+    return hashlib.md5((str(seed) + wxid).encode()).hexdigest()[:16] == target
+
+
+def _seed_from_files(wxid: str, target: str,
+                     extra_roots: list[Path] | None = None,
+                     max_bytes: int = 4 * 1024 * 1024,
+                     max_candidates: int = 200_000,
+                     include_default_roots: bool = True) -> str | None:
+    """在微信自己的配置文件里找 seed（**不需要进程权限**，Linux/macOS 首选）。
+
+    微信会把账号 uin 之类的 8–12 位数字写进配置与统计文件名；用判定式逐个验，
+    命中即返回。只读本机文件、不联网、不猜：验不过一律丢弃。
+
+    优点：微信已退出的场景也能用（内存那条路走不通时这是唯一出路）。
+
+    ``include_default_roots=False`` 只扫 ``extra_roots``，供测试隔离真实环境。
+    """
     import re
 
+    cand = re.compile(rb"(?<![0-9])(\d{8,12})(?![0-9])")
+    roots: list[Path] = list(extra_roots or [])
+    if include_default_roots:
+        home = Path.home()
+        roots += [home / ".xwechat", home / "Documents" / "xwechat_files"]
+
+    seen: set[str] = set()
+    tested = 0
+    for root in roots:
+        try:
+            if not root.exists():
+                continue
+            walker = root.rglob("*")
+            for p in walker:
+                if tested >= max_candidates:
+                    return None
+                try:
+                    if p.is_symlink():
+                        continue
+                    # 文件名本身也要看：微信把 uin 写进统计文件名
+                    # （key_<uin>_<ver>_<ts>_<n>_<sec>_input.statistic），
+                    # 只读内容的实现会漏掉这种情况。
+                    for m in cand.finditer(os.fsencode(p.name)):
+                        seed = m.group(1).decode()
+                        if seed not in seen:
+                            seen.add(seed)
+                            tested += 1
+                            if _seed_matches(seed, wxid, target):
+                                return seed
+                    if not p.is_file():
+                        continue
+                    if p.stat().st_size > max_bytes:
+                        continue
+                    buf = p.read_bytes()
+                except (OSError, ValueError):
+                    continue
+                for m in cand.finditer(buf):
+                    seed = m.group(1).decode()
+                    if seed in seen:
+                        continue
+                    seen.add(seed)
+                    tested += 1
+                    if _seed_matches(seed, wxid, target):
+                        return seed
+                    if tested >= max_candidates:
+                        return None
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def _wechat_pids() -> list[int]:
+    """跨平台拿微信进程 PID（拿不到返回空表，调用方据此跳过内存路径）。"""
+    import re
+    import subprocess
+
+    # Linux / macOS：进程名直接可查，不依赖 PowerShell
+    if sys.platform != "win32":
+        try:
+            out = subprocess.run(["pgrep", "-x", "wechat"],
+                                 capture_output=True, text=True, timeout=5).stdout
+            pids = [int(x) for x in re.findall(r"\d+", out)]
+            if pids:
+                return pids
+        except Exception:
+            pass
+        # 部分发行版进程名是 WeChat / wechat-bin
+        try:
+            out = subprocess.run(["pgrep", "-f", "/opt/wechat/wechat"],
+                                 capture_output=True, text=True, timeout=5).stdout
+            return [int(x) for x in re.findall(r"\d+", out)]
+        except Exception:
+            return []
+    try:
+        out = subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             "Get-Process Weixin -ErrorAction SilentlyContinue | "
+             "Select-Object -ExpandProperty Id"],
+            capture_output=True, text=True, timeout=10).stdout
+        return [int(x) for x in re.findall(r"\d+", out)]
+    except Exception:
+        return []
+
+
+def find_emoticon_seed(wxid: str, img_key_hex: str = "") -> str | None:
+    """找表情 seed（零误报判定），返回 None 表示没找到。
+
+    判定式：md5(f"{seed}{wxid}").hexdigest()[:16] == 已知图片 key 的 ASCII 串，
+    后者从账号配置的 imgKeyHex 解出。
+
+    查找顺序（每一步都必须通过判定式，不猜、不硬编码、不联网）：
+      1. 环境变量 ``MOSU_EMOTICON_SEED``（用户显式提供，最快）
+      2. **本机配置文件**（``~/.xwechat``、``Documents/xwechat_files`` 里的
+         8–12 位数字）——只读文件，不需要进程权限，Linux 上通常就够
+      3. 微信进程内存（Windows 原本的路径；Linux 需要父进程关系或放宽
+         ``ptrace_scope``，拿不到就跳过）
+
+    注意：第 2 步是本轮新增。原先只走第 3 步（且进程枚举写死 PowerShell），
+    在没有 root 的 Linux 上必然返回 None，导致自定义表情全部解不出来。
+    """
     env = os.environ.get("MOSU_EMOTICON_SEED", "").strip()
     if env:
         return env
@@ -412,6 +528,49 @@ def find_emoticon_seed(wxid: str, img_key_hex: str = "") -> str | None:
     except Exception:
         return None
 
+    # 2) 配置文件（跨平台、免权限）
+    found = _seed_from_files(wxid, target)
+    if found:
+        return found
+
+    # 3) 进程内存兜底
+    import hashlib
+
+    try:
+        from core import keyfinder as kf
+    except Exception:
+        return None
+    pids = _wechat_pids()
+    if not pids:
+        return None
+    import re as _re
+
+    cand = _re.compile(rb"(?<![0-9])(\d{8,12})(?![0-9])")
+    seen: set[str] = set()
+    for pid in pids:
+        try:
+            for _base, _prot, buf in kf.iter_regions(pid, max_region=256 * 1024 * 1024):
+                for m in cand.finditer(buf):
+                    s = m.group(1).decode()
+                    if s in seen:
+                        continue
+                    seen.add(s)
+                    if _seed_matches(s, wxid, target):
+                        return s
+        except Exception:
+            continue
+    return None
+
+
+def _legacy_find_emoticon_seed_windows(wxid: str, img_key_hex: str = "") -> str | None:
+    """保留旧实现签名，供历史调用/回退参考（不再被主流程使用）。"""
+    import hashlib
+    import re
+
+    try:
+        target = bytes.fromhex(img_key_hex).decode()
+    except Exception:
+        return None
     try:
         from core import keyfinder as kf
     except Exception:
