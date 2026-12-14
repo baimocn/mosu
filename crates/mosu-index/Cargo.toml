@@ -1,0 +1,12 @@
+[package]
+name = "mosu-index"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Incremental full-text search index & read-only unified SQL views."
+
+[dependencies]
+mosu-model.workspace = true
+rusqlite = { version = "0.32", features = ["bundled", "hooks"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

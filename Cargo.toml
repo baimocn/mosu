@@ -1,0 +1,33 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/mosu-crypto",
+    "crates/mosu-model",
+    "crates/mosu-source-wechat",
+    "crates/mosu-source-qqnt",
+    "crates/mosu-index",
+    "crates/mosu-analytics",
+    "crates/mosu-agent",
+    "crates/mosu-bot",
+    "crates/mosu-channels",
+    "crates/mosu-mcp",
+    "crates/mosu-cli",
+    "crates/mosu-gui",
+]
+
+[workspace.package]
+version = "2.0.0-alpha.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+mosu-crypto = { path = "crates/mosu-crypto" }
+mosu-model = { path = "crates/mosu-model" }
+mosu-source-wechat = { path = "crates/mosu-source-wechat" }
+mosu-source-qqnt = { path = "crates/mosu-source-qqnt" }
+mosu-index = { path = "crates/mosu-index" }
+mosu-analytics = { path = "crates/mosu-analytics" }
+mosu-agent = { path = "crates/mosu-agent" }
+mosu-bot = { path = "crates/mosu-bot" }
+mosu-channels = { path = "crates/mosu-channels" }
+mosu-mcp = { path = "crates/mosu-mcp" }

@@ -1,0 +1,19 @@
+[package]
+name = "mosu-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Unified read-only IM butler AI engine: SQL sandbox, analytics, multi-agent branch tree, anti-hallucination audit, and run persistence."
+
+[dependencies]
+mosu-model.workspace = true
+mosu-index.workspace = true
+mosu-analytics.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+async-trait = "0.1"
+chrono = { version = "0.4", features = ["serde"] }
+regex = "1"
+uuid = { version = "1", features = ["v4"] }

@@ -1,0 +1,24 @@
+[package]
+name = "mosu-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Mosu full-featured cross-platform IM CLI entrypoint."
+
+[dependencies]
+mosu-crypto.workspace = true
+mosu-model.workspace = true
+mosu-source-wechat.workspace = true
+mosu-source-qqnt.workspace = true
+mosu-index.workspace = true
+mosu-analytics.workspace = true
+mosu-agent.workspace = true
+mosu-bot.workspace = true
+mosu-channels.workspace = true
+mosu-mcp.workspace = true
+
+clap = { version = "4", features = ["derive", "env"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

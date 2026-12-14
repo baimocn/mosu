@@ -1,0 +1,246 @@
+//! Digital Twin Bot & Channel view — strictly isolated from IM Butler Agent.
+//!
+//! Includes persona dialogue sandbox, AI-tone hard checker (`mosu-bot::StyleChecker`),
+//! WeChat iLink channel heartbeat status light, and local `127.0.0.1` Dispatch status.
+
+use iced::widget::{Column, button, column, container, row, scrollable, text, text_input};
+use iced::{Alignment, Color, Element, Length};
+
+use crate::demo;
+use crate::state::{Message, MosuApp};
+use crate::theme::{self, DesignTokens};
+
+/// Renders the Digital Twin Bot & Channel management view.
+#[must_use]
+pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
+    let isolation_banner = container(
+        row![
+            container(text("权限隔离").size(t.font_xs))
+                .padding([3, 10])
+                .style(theme::container_badge(
+                    Color { a: 0.16, ..t.brand_qq },
+                    t.brand_qq,
+                    t.radius_pill,
+                )),
+            text("数字分身仅使用个人风格语料与外接通道，与 IM 管家全库分析严格隔离，绝不向外部泄露隐私聊天记录。")
+                .size(t.font_xs)
+                .color(t.text_secondary),
+        ]
+        .spacing(t.space_sm)
+        .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .padding(t.space_md)
+    .style(theme::container_card(t));
+
+    // Left column: Bot persona & AI-tone hard checker
+    let persona_row = row![
+        button(text("模仿者 (mimic)").size(t.font_xs))
+            .padding([6, 12])
+            .style(theme::button_chip(t, app.bot_persona_id == "mimic"))
+            .on_press(Message::BotPersonaChanged("mimic".to_string())),
+        button(text("倾听者 (listener)").size(t.font_xs))
+            .padding([6, 12])
+            .style(theme::button_chip(t, app.bot_persona_id == "listener"))
+            .on_press(Message::BotPersonaChanged("listener".to_string())),
+    ]
+    .spacing(t.space_xs);
+
+    let check_panel: Element<'_, Message> = if let Some(res) = &app.bot_check_result {
+        let color = if res.passed { t.status_ok } else { t.status_err };
+        let title = if res.passed {
+            "AI 腔硬校验通过 (Passed)"
+        } else {
+            "AI 腔硬校验拦截 (Rejected)"
+        };
+        let mut violations_col = Column::new().spacing(4);
+        if res.violations.is_empty() {
+            violations_col = violations_col.push(
+                text("未检测到助手套话、超长段落、过多感叹号或语料照抄。")
+                    .size(t.font_xs)
+                    .color(t.text_muted),
+            );
+        } else {
+            for v in &res.violations {
+                violations_col = violations_col.push(text(format!("• {v}")).size(t.font_xs).color(t.status_err));
+            }
+        }
+        container(
+            column![
+                text(title).size(t.font_sm).color(color),
+                violations_col,
+            ]
+            .spacing(4),
+        )
+        .width(Length::Fill)
+        .padding(t.space_sm)
+        .style(theme::container_elevated(t))
+        .into()
+    } else {
+        text("输入候选回复以实时运行 AI 腔硬校验")
+            .size(t.font_xs)
+            .color(t.text_muted)
+            .into()
+    };
+
+    let mut log_col = Column::new().spacing(6);
+    for (who, msg, passed) in &app.bot_chat_log {
+        let badge_col = if *passed { t.status_ok } else { t.status_err };
+        log_col = log_col.push(
+            row![
+                text(format!("{who}:")).size(t.font_xs).color(t.text_muted),
+                text(demo::mask_content(msg, app.demo_mode))
+                    .size(t.font_sm)
+                    .color(t.text_primary)
+                    .width(Length::Fill),
+                container(text(if *passed { "自然" } else { "AI腔" }).size(t.font_xs))
+                    .padding([1, 6])
+                    .style(theme::container_badge(
+                        Color { a: 0.16, ..badge_col },
+                        badge_col,
+                        t.radius_sm,
+                    )),
+            ]
+            .spacing(t.space_sm)
+            .align_y(Alignment::Center),
+        );
+    }
+
+    let bot_card = container(
+        column![
+            row![
+                text("数字分身对话调试 & AI 腔硬校验")
+                    .size(t.font_md)
+                    .color(t.text_primary)
+                    .width(Length::Fill),
+                persona_row,
+            ]
+            .align_y(Alignment::Center),
+            text_input("模拟对方发来的消息...", &app.bot_input)
+                .on_input(Message::BotInputChanged)
+                .padding(8)
+                .size(t.font_sm)
+                .style(theme::text_input_style(t)),
+            text_input("候选分身回复（实时检测「很高兴为您」「总而言之」等禁用词）...", &app.bot_draft_reply)
+                .on_input(Message::BotDraftChanged)
+                .padding(8)
+                .size(t.font_sm)
+                .style(theme::text_input_style(t)),
+            row![
+                button(text("运行 AI 腔校验").size(t.font_xs))
+                    .padding([6, 12])
+                    .style(theme::button_secondary(t))
+                    .on_press(Message::RunBotStyleCheck),
+                button(text("写入模拟对话流").size(t.font_xs))
+                    .padding([6, 12])
+                    .style(theme::button_primary(t))
+                    .on_press(Message::SendBotTestMessage),
+            ]
+            .spacing(t.space_sm),
+            check_panel,
+            container(log_col)
+                .width(Length::Fill)
+                .padding(t.space_sm)
+                .style(theme::container_elevated(t)),
+        ]
+        .spacing(t.space_sm),
+    )
+    .width(Length::Fill)
+    .padding(t.space_md)
+    .style(theme::container_card(t));
+
+    // Right column: WeChat iLink heartbeat & Local Dispatch status
+    let ilink_color = if app.ilink_alive {
+        t.status_ok
+    } else {
+        t.status_err
+    };
+    let ilink_status_text = if app.ilink_alive {
+        "心跳在线 (Alive)"
+    } else {
+        "未检测到活跃心跳 (Offline)"
+    };
+
+    let ilink_card = container(
+        column![
+            row![
+                text("微信 iLink 通道心跳")
+                    .size(t.font_md)
+                    .color(t.text_primary)
+                    .width(Length::Fill),
+                container(text(ilink_status_text).size(t.font_xs))
+                    .padding([3, 10])
+                    .style(theme::container_badge(
+                        Color { a: 0.18, ..ilink_color },
+                        ilink_color,
+                        t.radius_pill,
+                    )),
+            ]
+            .align_y(Alignment::Center),
+            text(format!(
+                "心跳文件: {}",
+                demo::mask_path(&app.ilink_heartbeat_path, app.demo_mode)
+            ))
+            .size(t.font_xs)
+            .color(t.text_muted),
+            button(text("刷新通道心跳").size(t.font_xs))
+                .padding([6, 12])
+                .style(theme::button_secondary(t))
+                .on_press(Message::RefreshChannelStatus),
+        ]
+        .spacing(t.space_sm),
+    )
+    .width(Length::Fill)
+    .padding(t.space_md)
+    .style(theme::container_card(t));
+
+    let mut dispatch_logs = Column::new().spacing(4);
+    for line in &app.dispatch_recent_logs {
+        dispatch_logs = dispatch_logs.push(text(line).size(t.font_xs).color(t.text_secondary));
+    }
+
+    let dispatch_card = container(
+        column![
+            row![
+                text("本地 Dispatch 派活服务")
+                    .size(t.font_md)
+                    .color(t.text_primary)
+                    .width(Length::Fill),
+                container(text(&app.dispatch_state).size(t.font_xs))
+                    .padding([3, 10])
+                    .style(theme::container_badge(
+                        Color { a: 0.16, ..t.status_ok },
+                        t.status_ok,
+                        t.radius_pill,
+                    )),
+            ]
+            .align_y(Alignment::Center),
+            text(format!("监听地址: {} (仅限 loopback 127.0.0.1)", app.dispatch_endpoint))
+                .size(t.font_xs)
+                .color(t.text_muted),
+            container(dispatch_logs)
+                .width(Length::Fill)
+                .padding(t.space_sm)
+                .style(theme::container_elevated(t)),
+        ]
+        .spacing(t.space_sm),
+    )
+    .width(Length::Fill)
+    .padding(t.space_md)
+    .style(theme::container_card(t));
+
+    let body = column![
+        isolation_banner,
+        row![
+            bot_card,
+            column![ilink_card, dispatch_card]
+                .spacing(t.space_md)
+                .width(Length::Fixed(360.0)),
+        ]
+        .spacing(t.space_md),
+    ]
+    .spacing(t.space_md)
+    .width(Length::Fill);
+
+    scrollable(body).height(Length::Fill).into()
+}

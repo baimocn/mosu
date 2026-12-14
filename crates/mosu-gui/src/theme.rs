@@ -1,0 +1,519 @@
+//! Independent visual design token layer for `mosu-gui`.
+//!
+//! All colors, typography scales, radii, spacing, and widget style builders live
+//! here so visual polish can evolve independently of application business logic.
+
+use iced::widget::{button, container, text_input};
+use iced::{Background, Border, Color, Font, Shadow, Theme, Vector};
+
+/// Supported UI theme modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThemeMode {
+    #[default]
+    Light,
+    Dark,
+}
+
+impl ThemeMode {
+    /// Toggles between [`Self::Light`] and [`Self::Dark`].
+    pub fn toggle(&mut self) {
+        *self = match self {
+            Self::Light => Self::Dark,
+            Self::Dark => Self::Light,
+        };
+    }
+
+    /// Human-readable label for UI display.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Light => "浅色模式",
+            Self::Dark => "深色模式",
+        }
+    }
+
+    /// Returns the matching [`DesignTokens`] palette.
+    #[must_use]
+    pub fn tokens(self) -> DesignTokens {
+        match self {
+            Self::Light => DesignTokens::light(),
+            Self::Dark => DesignTokens::dark(),
+        }
+    }
+
+    /// Converts this mode into an Iced [`Theme`] aligned with our tokens.
+    #[must_use]
+    pub fn to_iced_theme(self) -> Theme {
+        let t = self.tokens();
+        Theme::custom(
+            format!("Mosu-{}", self.label()),
+            iced::theme::Palette {
+                background: t.bg_canvas,
+                text: t.text_primary,
+                primary: t.accent_primary,
+                success: t.status_ok,
+                danger: t.status_err,
+            },
+        )
+    }
+}
+
+/// Complete design token specification for `mosu-gui`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DesignTokens {
+    pub mode: ThemeMode,
+
+    // Surfaces
+    pub bg_canvas: Color,
+    pub bg_sidebar: Color,
+    pub bg_card: Color,
+    pub bg_card_elevated: Color,
+    pub bg_input: Color,
+
+    // Brand & Accent
+    pub brand_wechat: Color,
+    pub brand_qq: Color,
+    pub accent_primary: Color,
+
+    // Text hierarchy
+    pub text_primary: Color,
+    pub text_secondary: Color,
+    pub text_muted: Color,
+
+    // Chat bubbles
+    pub bubble_self_bg: Color,
+    pub bubble_self_text: Color,
+    pub bubble_other_bg: Color,
+    pub bubble_other_text: Color,
+
+    // Borders & dividers
+    pub divider: Color,
+
+    // Status indicators
+    pub status_ok: Color,
+    pub status_warn: Color,
+    pub status_err: Color,
+
+    // Multi-agent branch tree 8-color swimlane palette (mirrors mosu_agent::LANE_COLORS)
+    pub lane_palette: [Color; 8],
+
+    // Radii
+    pub radius_sm: f32,
+    pub radius_md: f32,
+    pub radius_lg: f32,
+    pub radius_pill: f32,
+
+    // Spacing
+    pub space_xs: f32,
+    pub space_sm: f32,
+    pub space_md: f32,
+    pub space_lg: f32,
+    pub space_xl: f32,
+
+    // Typography sizes
+    pub font_xs: f32,
+    pub font_sm: f32,
+    pub font_md: f32,
+    pub font_lg: f32,
+    pub font_xl: f32,
+    pub font_kpi: f32,
+}
+
+impl DesignTokens {
+    /// Light theme design tokens.
+    #[must_use]
+    pub fn light() -> Self {
+        Self {
+            mode: ThemeMode::Light,
+            bg_canvas: hex_color("#F5F7FA"),
+            bg_sidebar: hex_color("#ECEFF4"),
+            bg_card: hex_color("#FFFFFF"),
+            bg_card_elevated: hex_color("#F8FAFC"),
+            bg_input: hex_color("#FFFFFF"),
+
+            brand_wechat: hex_color("#07C160"),
+            brand_qq: hex_color("#12B7F5"),
+            accent_primary: hex_color("#07C160"),
+
+            text_primary: hex_color("#1A1F2B"),
+            text_secondary: hex_color("#4B5563"),
+            text_muted: hex_color("#8B95A5"),
+
+            bubble_self_bg: hex_color("#95EC69"),
+            bubble_self_text: hex_color("#111827"),
+            bubble_other_bg: hex_color("#FFFFFF"),
+            bubble_other_text: hex_color("#1F2937"),
+
+            divider: hex_color("#E2E8F0"),
+
+            status_ok: hex_color("#10B981"),
+            status_warn: hex_color("#F59E0B"),
+            status_err: hex_color("#EF4444"),
+
+            lane_palette: default_lane_palette(),
+
+            radius_sm: 6.0,
+            radius_md: 10.0,
+            radius_lg: 14.0,
+            radius_pill: 999.0,
+
+            space_xs: 4.0,
+            space_sm: 8.0,
+            space_md: 14.0,
+            space_lg: 20.0,
+            space_xl: 28.0,
+
+            font_xs: 11.0,
+            font_sm: 13.0,
+            font_md: 15.0,
+            font_lg: 18.0,
+            font_xl: 22.0,
+            font_kpi: 28.0,
+        }
+    }
+
+    /// Dark theme design tokens.
+    #[must_use]
+    pub fn dark() -> Self {
+        Self {
+            mode: ThemeMode::Dark,
+            bg_canvas: hex_color("#11141B"),
+            bg_sidebar: hex_color("#171B24"),
+            bg_card: hex_color("#1E2430"),
+            bg_card_elevated: hex_color("#252C3B"),
+            bg_input: hex_color("#151922"),
+
+            brand_wechat: hex_color("#07C160"),
+            brand_qq: hex_color("#38BDF8"),
+            accent_primary: hex_color("#10B981"),
+
+            text_primary: hex_color("#F1F5F9"),
+            text_secondary: hex_color("#CBD5E1"),
+            text_muted: hex_color("#7C8798"),
+
+            bubble_self_bg: hex_color("#1B6E43"),
+            bubble_self_text: hex_color("#F0FDF4"),
+            bubble_other_bg: hex_color("#262E3D"),
+            bubble_other_text: hex_color("#F1F5F9"),
+
+            divider: hex_color("#2E3748"),
+
+            status_ok: hex_color("#34D399"),
+            status_warn: hex_color("#FBBF24"),
+            status_err: hex_color("#F87171"),
+
+            lane_palette: default_lane_palette(),
+
+            radius_sm: 6.0,
+            radius_md: 10.0,
+            radius_lg: 14.0,
+            radius_pill: 999.0,
+
+            space_xs: 4.0,
+            space_sm: 8.0,
+            space_md: 14.0,
+            space_lg: 20.0,
+            space_xl: 28.0,
+
+            font_xs: 11.0,
+            font_sm: 13.0,
+            font_md: 15.0,
+            font_lg: 18.0,
+            font_xl: 22.0,
+            font_kpi: 28.0,
+        }
+    }
+
+    /// Returns the swimlane color for a given lane index (wrapping modulo 8).
+    #[must_use]
+    pub fn lane_color(&self, lane: usize) -> Color {
+        self.lane_palette[lane % self.lane_palette.len()]
+    }
+}
+
+/// Fixed 8-color swimlane palette aligned with [`mosu_agent::LANE_COLORS`].
+#[must_use]
+pub fn default_lane_palette() -> [Color; 8] {
+    [
+        hex_color("#3b82f6"),
+        hex_color("#a855f7"),
+        hex_color("#06b6d4"),
+        hex_color("#f59e0b"),
+        hex_color("#ec4899"),
+        hex_color("#10b981"),
+        hex_color("#8b5cf6"),
+        hex_color("#ef4444"),
+    ]
+}
+
+/// Parses a `#RRGGBB` hex color string into an Iced [`Color`].
+/// Falls back to neutral gray on malformed inputs.
+#[must_use]
+pub fn hex_color(hex: &str) -> Color {
+    let trimmed = hex.trim().trim_start_matches('#');
+    if trimmed.len() == 6
+        && let (Ok(r), Ok(g), Ok(b)) = (
+            u8::from_str_radix(&trimmed[0..2], 16),
+            u8::from_str_radix(&trimmed[2..4], 16),
+            u8::from_str_radix(&trimmed[4..6], 16),
+        )
+    {
+        return Color::from_rgb8(r, g, b);
+    }
+    Color::from_rgb8(128, 128, 128)
+}
+
+/// Cross-platform sans-serif default font allowing `cosmic-text` / `fontdb` to
+/// automatically select the OS CJK sans-serif fallback (Linux / Windows / macOS)
+/// without hardcoding platform-specific font file paths.
+#[must_use]
+pub const fn default_cjk_font() -> Font {
+    Font {
+        family: iced::font::Family::SansSerif,
+        ..Font::DEFAULT
+    }
+}
+
+// ============================================================================
+// Unified Container Style Builders
+// ============================================================================
+
+/// Root canvas container style.
+pub fn container_canvas(t: DesignTokens) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(t.bg_canvas)),
+        text_color: Some(t.text_primary),
+        ..container::Style::default()
+    }
+}
+
+/// Left navigation sidebar container style.
+pub fn container_sidebar(t: DesignTokens) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(t.bg_sidebar)),
+        text_color: Some(t.text_primary),
+        border: Border {
+            color: t.divider,
+            width: 1.0,
+            radius: 0.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+/// Standard card surface container style.
+pub fn container_card(t: DesignTokens) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(t.bg_card)),
+        text_color: Some(t.text_primary),
+        border: Border {
+            color: t.divider,
+            width: 1.0,
+            radius: t.radius_md.into(),
+        },
+        shadow: Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, if t.mode == ThemeMode::Light { 0.04 } else { 0.20 }),
+            offset: Vector::new(0.0, 2.0),
+            blur_radius: 6.0,
+        },
+    }
+}
+
+/// Elevated / inset sub-card container style.
+pub fn container_elevated(t: DesignTokens) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(t.bg_card_elevated)),
+        text_color: Some(t.text_primary),
+        border: Border {
+            color: t.divider,
+            width: 1.0,
+            radius: t.radius_sm.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+/// Chat bubble style for messages sent by self.
+pub fn container_bubble_self(t: DesignTokens) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(t.bubble_self_bg)),
+        text_color: Some(t.bubble_self_text),
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: t.radius_md.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+/// Chat bubble style for messages sent by others.
+pub fn container_bubble_other(t: DesignTokens) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(t.bubble_other_bg)),
+        text_color: Some(t.bubble_other_text),
+        border: Border {
+            color: t.divider,
+            width: 1.0,
+            radius: t.radius_md.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+/// Pill badge container style with explicit accent color.
+pub fn container_badge(bg: Color, text: Color, radius: f32) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(bg)),
+        text_color: Some(text),
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: radius.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+// ============================================================================
+// Unified Button & Input Style Builders
+// ============================================================================
+
+/// Sidebar navigation item button style.
+pub fn button_nav(t: DesignTokens, active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let base_bg = if active {
+            Color {
+                a: 0.16,
+                ..t.accent_primary
+            }
+        } else {
+            Color::TRANSPARENT
+        };
+        let bg = match status {
+            button::Status::Hovered if !active => Color {
+                a: 0.08,
+                ..t.text_primary
+            },
+            button::Status::Pressed => Color {
+                a: 0.22,
+                ..t.accent_primary
+            },
+            _ => base_bg,
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: if active {
+                t.accent_primary
+            } else {
+                t.text_secondary
+            },
+            border: Border {
+                color: if active {
+                    Color {
+                        a: 0.35,
+                        ..t.accent_primary
+                    }
+                } else {
+                    Color::TRANSPARENT
+                },
+                width: if active { 1.0 } else { 0.0 },
+                radius: t.radius_sm.into(),
+            },
+            shadow: Shadow::default(),
+        }
+    }
+}
+
+/// Primary call-to-action button style.
+pub fn button_primary(t: DesignTokens) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let mut bg = t.accent_primary;
+        match status {
+            button::Status::Hovered => bg.a = 0.88,
+            button::Status::Pressed => bg.a = 0.75,
+            button::Status::Disabled => bg.a = 0.40,
+            button::Status::Active => {}
+        }
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: Color::WHITE,
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: t.radius_sm.into(),
+            },
+            shadow: Shadow::default(),
+        }
+    }
+}
+
+/// Secondary / neutral button style.
+pub fn button_secondary(t: DesignTokens) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let bg = match status {
+            button::Status::Hovered => t.bg_sidebar,
+            button::Status::Pressed => t.divider,
+            _ => t.bg_card_elevated,
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: t.text_primary,
+            border: Border {
+                color: t.divider,
+                width: 1.0,
+                radius: t.radius_sm.into(),
+            },
+            shadow: Shadow::default(),
+        }
+    }
+}
+
+/// Filter chip toggle button style.
+pub fn button_chip(t: DesignTokens, active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let bg = if active {
+            t.accent_primary
+        } else if matches!(status, button::Status::Hovered) {
+            t.bg_sidebar
+        } else {
+            t.bg_card_elevated
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: if active { Color::WHITE } else { t.text_secondary },
+            border: Border {
+                color: if active { t.accent_primary } else { t.divider },
+                width: 1.0,
+                radius: t.radius_pill.into(),
+            },
+            shadow: Shadow::default(),
+        }
+    }
+}
+
+/// Unified text input style.
+pub fn text_input_style(t: DesignTokens) -> impl Fn(&Theme, text_input::Status) -> text_input::Style {
+    move |_, status| {
+        let border_color = match status {
+            text_input::Status::Focused => t.accent_primary,
+            text_input::Status::Hovered => t.text_muted,
+            _ => t.divider,
+        };
+        text_input::Style {
+            background: Background::Color(t.bg_input),
+            border: Border {
+                color: border_color,
+                width: 1.0,
+                radius: t.radius_sm.into(),
+            },
+            icon: t.text_muted,
+            placeholder: t.text_muted,
+            value: t.text_primary,
+            selection: Color {
+                a: 0.28,
+                ..t.accent_primary
+            },
+        }
+    }
+}

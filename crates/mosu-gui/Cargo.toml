@@ -1,0 +1,20 @@
+[package]
+name = "mosu-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Mosu pure-Rust native desktop GUI (Iced 0.13)."
+
+[dependencies]
+mosu-model.workspace = true
+mosu-index.workspace = true
+mosu-analytics.workspace = true
+mosu-agent.workspace = true
+mosu-bot.workspace = true
+mosu-channels.workspace = true
+
+iced = { version = "0.13", features = ["tokio", "canvas", "advanced"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }
+chrono = "0.4"

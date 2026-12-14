@@ -104,3 +104,6 @@ CipherTalk-Backup-main/
 
 # 消融实验产物（本地生成，不入库）
 ablation_e2e_result.json
+
+# Rust
+/target/
