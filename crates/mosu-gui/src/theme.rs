@@ -263,15 +263,56 @@ pub fn hex_color(hex: &str) -> Color {
     Color::from_rgb8(128, 128, 128)
 }
 
-/// Cross-platform sans-serif default font allowing `cosmic-text` / `fontdb` to
-/// automatically select the OS CJK sans-serif fallback (Linux / Windows / macOS)
-/// without hardcoding platform-specific font file paths.
+/// Cross-platform CJK default font family aligned with OS system fonts:
+/// - Linux: `Noto Sans CJK SC`
+/// - Windows: `Microsoft YaHei`
+/// - macOS: `PingFang SC`
 #[must_use]
 pub const fn default_cjk_font() -> Font {
-    Font {
-        family: iced::font::Family::SansSerif,
-        ..Font::DEFAULT
+    #[cfg(target_os = "windows")]
+    const FAMILY: &str = "Microsoft YaHei";
+    #[cfg(target_os = "macos")]
+    const FAMILY: &str = "PingFang SC";
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    const FAMILY: &str = "Noto Sans CJK SC";
+
+    Font::with_name(FAMILY)
+}
+
+/// Loads available OS CJK font files (Regular + Bold) into memory so Iced's
+/// `cosmic-text` backend renders Chinese glyphs reliably without tofu boxes.
+#[must_use]
+pub fn load_system_cjk_font_bytes() -> Vec<Vec<u8>> {
+    #[cfg(target_os = "windows")]
+    let candidates: &[&str] = &[
+        r"C:\Windows\Fonts\msyh.ttc",
+        r"C:\Windows\Fonts\msyhbd.ttc",
+        r"C:\Windows\Fonts\simhei.ttf",
+    ];
+    #[cfg(target_os = "macos")]
+    let candidates: &[&str] = &[
+        "/System/Library/Fonts/PingFang.ttc",
+        "/System/Library/Fonts/Hiragino Sans GB.ttc",
+    ];
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let candidates: &[&str] = &[
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+        "/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc",
+    ];
+
+    let mut loaded = Vec::new();
+    for path in candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            loaded.push(bytes);
+            if loaded.len() >= 2 {
+                break;
+            }
+        }
     }
+    loaded
 }
 
 // ============================================================================

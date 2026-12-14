@@ -10,15 +10,20 @@ pub mod views;
 use iced::Size;
 
 pub use state::{Message, MosuApp, NavTab, SourceFilter};
-pub use theme::{DesignTokens, ThemeMode, default_cjk_font};
+pub use theme::{DesignTokens, ThemeMode, default_cjk_font, load_system_cjk_font_bytes};
 
 /// Launches the native Iced 0.13 desktop application.
 pub fn run() -> iced::Result {
-    iced::application(MosuApp::title, MosuApp::update, MosuApp::view)
+    let mut app = iced::application(MosuApp::title, MosuApp::update, MosuApp::view)
         .theme(MosuApp::theme)
         .default_font(default_cjk_font())
-        .window_size(Size::new(1280.0, 820.0))
-        .run_with(MosuApp::boot)
+        .window_size(Size::new(1280.0, 820.0));
+
+    for font_bytes in load_system_cjk_font_bytes() {
+        app = app.font(font_bytes);
+    }
+
+    app.run_with(MosuApp::boot)
 }
 
 #[cfg(test)]
