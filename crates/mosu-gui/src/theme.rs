@@ -353,7 +353,16 @@ pub fn container_card(t: DesignTokens) -> impl Fn(&Theme) -> container::Style {
             radius: t.radius_md.into(),
         },
         shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, if t.mode == ThemeMode::Light { 0.04 } else { 0.20 }),
+            color: Color::from_rgba(
+                0.0,
+                0.0,
+                0.0,
+                if t.mode == ThemeMode::Light {
+                    0.04
+                } else {
+                    0.20
+                },
+            ),
             offset: Vector::new(0.0, 2.0),
             blur_radius: 6.0,
         },
@@ -402,6 +411,23 @@ pub fn container_bubble_other(t: DesignTokens) -> impl Fn(&Theme) -> container::
     }
 }
 
+/// Quoted-message card style used inside chat bubbles.
+pub fn container_quote(t: DesignTokens) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(Color {
+            a: 0.55,
+            ..t.bg_card_elevated
+        })),
+        text_color: Some(t.text_secondary),
+        border: Border {
+            color: t.divider,
+            width: 1.0,
+            radius: t.radius_sm.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
 /// Pill badge container style with explicit accent color.
 pub fn container_badge(bg: Color, text: Color, radius: f32) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
@@ -421,7 +447,10 @@ pub fn container_badge(bg: Color, text: Color, radius: f32) -> impl Fn(&Theme) -
 // ============================================================================
 
 /// Sidebar navigation item button style.
-pub fn button_nav(t: DesignTokens, active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+pub fn button_nav(
+    t: DesignTokens,
+    active: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
         let base_bg = if active {
             Color {
@@ -511,7 +540,10 @@ pub fn button_secondary(t: DesignTokens) -> impl Fn(&Theme, button::Status) -> b
 }
 
 /// Filter chip toggle button style.
-pub fn button_chip(t: DesignTokens, active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+pub fn button_chip(
+    t: DesignTokens,
+    active: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
         let bg = if active {
             t.accent_primary
@@ -522,7 +554,11 @@ pub fn button_chip(t: DesignTokens, active: bool) -> impl Fn(&Theme, button::Sta
         };
         button::Style {
             background: Some(Background::Color(bg)),
-            text_color: if active { Color::WHITE } else { t.text_secondary },
+            text_color: if active {
+                Color::WHITE
+            } else {
+                t.text_secondary
+            },
             border: Border {
                 color: if active { t.accent_primary } else { t.divider },
                 width: 1.0,
@@ -534,7 +570,9 @@ pub fn button_chip(t: DesignTokens, active: bool) -> impl Fn(&Theme, button::Sta
 }
 
 /// Unified text input style.
-pub fn text_input_style(t: DesignTokens) -> impl Fn(&Theme, text_input::Status) -> text_input::Style {
+pub fn text_input_style(
+    t: DesignTokens,
+) -> impl Fn(&Theme, text_input::Status) -> text_input::Style {
     move |_, status| {
         let border_color = match status {
             text_input::Status::Focused => t.accent_primary,

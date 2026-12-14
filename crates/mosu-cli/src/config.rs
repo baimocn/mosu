@@ -136,8 +136,54 @@ impl MosuConfig {
         if raw.trim().is_empty() {
             return Ok(Self::default());
         }
-        let cfg: Self = serde_json::from_str(&raw)?;
+        let root: Value = serde_json::from_str(&raw)?;
+        let mut cfg: Self = serde_json::from_value(root.clone())?;
+        cfg.hydrate_legacy_v1_fields(&root);
         Ok(cfg)
+    }
+
+    /// Hydrates snake_case fields from the legacy Python config layout:
+    /// `accounts[current].{dbPath,keyHex,imgKeyHex}` and `llm.{baseUrl,apiKey}`.
+    fn hydrate_legacy_v1_fields(&mut self, root: &Value) {
+        if let Some(current) = root.get("current").and_then(Value::as_str)
+            && let Some(account) = root
+                .get("accounts")
+                .and_then(|accounts| accounts.get(current))
+        {
+            if self.db_path.is_none()
+                && let Some(path) = account.get("dbPath").and_then(Value::as_str)
+            {
+                self.db_path = Some(path.to_string());
+            }
+            if self.key_hex.is_none()
+                && let Some(key) = account.get("keyHex").and_then(Value::as_str)
+            {
+                self.key_hex = Some(key.to_string());
+            }
+            if self.img_key_hex.is_none()
+                && let Some(key) = account.get("imgKeyHex").and_then(Value::as_str)
+            {
+                self.img_key_hex = Some(key.to_string());
+            }
+        }
+        if let Some(llm_obj) = root.get("llm") {
+            let llm = self.llm.get_or_insert_with(LlmConfig::default);
+            if llm.base_url.is_none()
+                && let Some(value) = llm_obj.get("baseUrl").and_then(Value::as_str)
+            {
+                llm.base_url = Some(value.to_string());
+            }
+            if llm.api_key.is_none()
+                && let Some(value) = llm_obj.get("apiKey").and_then(Value::as_str)
+            {
+                llm.api_key = Some(value.to_string());
+            }
+            if llm.model.is_none()
+                && let Some(value) = llm_obj.get("model").and_then(Value::as_str)
+            {
+                llm.model = Some(value.to_string());
+            }
+        }
     }
 
     /// Loads configuration from the active [`default_config_path`].
@@ -211,9 +257,20 @@ impl MosuConfig {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(String::from)
-            .or_else(|| std::env::var("MOSU_LLM_BASE_URL").ok().filter(|s| !s.trim().is_empty()))
-            .or_else(|| std::env::var("OPENAI_BASE_URL").ok().filter(|s| !s.trim().is_empty()))
-            .or_else(|| llm.and_then(|c| c.base_url.clone()).filter(|s| !s.trim().is_empty()))
+            .or_else(|| {
+                std::env::var("MOSU_LLM_BASE_URL")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or_else(|| {
+                std::env::var("OPENAI_BASE_URL")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or_else(|| {
+                llm.and_then(|c| c.base_url.clone())
+                    .filter(|s| !s.trim().is_empty())
+            })
             .unwrap_or_else(|| DEFAULT_LLM_BASE_URL.to_string());
 
         let api_key = cli_api_key
@@ -234,8 +291,15 @@ impl MosuConfig {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(String::from)
-            .or_else(|| std::env::var("MOSU_LLM_MODEL").ok().filter(|s| !s.trim().is_empty()))
-            .or_else(|| llm.and_then(|c| c.model.clone()).filter(|s| !s.trim().is_empty()))
+            .or_else(|| {
+                std::env::var("MOSU_LLM_MODEL")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or_else(|| {
+                llm.and_then(|c| c.model.clone())
+                    .filter(|s| !s.trim().is_empty())
+            })
             .unwrap_or_else(|| DEFAULT_LLM_MODEL.to_string());
 
         Ok((base_url, api_key, model))
@@ -333,6 +397,40 @@ mod tests {
     }
 
     #[test]
+    fn test_legacy_camelcase_config_hydration() {
+        let tmp = TempDirGuard::new("legacy_camel");
+        let path = tmp.0.join("config.json");
+        fs::write(
+            &path,
+            r#"{
+  "accounts": {
+    "wxid_legacy": {
+      "dbPath": "/data/wechat/wxid_legacy",
+      "keyHex": "aa",
+      "imgKeyHex": "bb"
+    }
+  },
+  "current": "wxid_legacy",
+  "llm": {
+    "baseUrl": "https://legacy.example/v1",
+    "apiKey": "sk-legacy",
+    "model": "legacy-model"
+  }
+}"#,
+        )
+        .expect("write legacy config");
+
+        let cfg = MosuConfig::load_from(&path).expect("load legacy config");
+        assert_eq!(cfg.db_path.as_deref(), Some("/data/wechat/wxid_legacy"));
+        assert_eq!(cfg.key_hex.as_deref(), Some("aa"));
+        assert_eq!(cfg.img_key_hex.as_deref(), Some("bb"));
+        let llm = cfg.llm.expect("llm config");
+        assert_eq!(llm.base_url.as_deref(), Some("https://legacy.example/v1"));
+        assert_eq!(llm.api_key.as_deref(), Some("sk-legacy"));
+        assert_eq!(llm.model.as_deref(), Some("legacy-model"));
+    }
+
+    #[test]
     fn test_config_read_write_and_mosu_home_env_override() {
         let _guard = ENV_LOCK.lock().expect("lock env");
         let tmp = TempDirGuard::new("env_override");
@@ -383,7 +481,9 @@ mod tests {
         );
 
         // Redacted summary never leaks raw secrets.
-        let summary_str = reloaded.redacted_summary(&default_config_path()).to_string();
+        let summary_str = reloaded
+            .redacted_summary(&default_config_path())
+            .to_string();
         assert!(!summary_str.contains("sk-test-secret"));
         assert!(!summary_str.contains("tok_local_12345"));
         assert!(!summary_str.contains("Z68aUxXXabcd1234"));

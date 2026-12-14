@@ -8,9 +8,10 @@ pub const CRATE_NAME: &str = "mosu-source-wechat";
 
 pub use dataset::{WeChatConfig, WeChatDataSource};
 pub use media::{
-    DEFAULT_XOR_KEY, MediaStore, V2_MAGIC, decode_image, decode_v0, decode_v0_with_key, decode_v2,
-    decode_v2_with_xor, decrypt_emoticon, derive_emoticon_key, detect_v0_xor_key, mime_from_ext,
-    sniff_ext, verify_emoticon_seed, verify_emoticon_seed_hex,
+    DEFAULT_XOR_KEY, MediaStore, V2_MAGIC, convert_wxgf_to_png, decode_image, decode_v0,
+    decode_v0_with_key, decode_v2, decode_v2_with_xor, decrypt_emoticon, derive_emoticon_key,
+    detect_v0_xor_key, find_emoticon_seed, mime_from_ext, sniff_ext, verify_emoticon_seed,
+    verify_emoticon_seed_hex,
 };
 pub use msgparse::{
     PackedInfo, ParsedMessage, PbValue, T_APPMSG, T_EMOJI, T_IMAGE, T_SYS, T_TEXT, T_VIDEO,

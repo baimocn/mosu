@@ -22,9 +22,13 @@ use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 
 use crate::media::{
-    MediaStore, decode_image, derive_emoticon_key, mime_from_ext, sniff_ext,
+    MediaStore, convert_wxgf_to_png, decode_image, decrypt_emoticon, derive_emoticon_key,
+    find_emoticon_seed, mime_from_ext, sniff_ext,
 };
-use crate::msgparse::{decompress, parse_message_detail, xml_attr, xml_tag_text};
+use crate::msgparse::{
+    PbValue, decompress, parse_message_detail, parse_pb, readable_from_xml, split_sender_prefix,
+    xml_attr, xml_tag_text,
+};
 
 /// Configuration for opening a [`WeChatDataSource`].
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -115,6 +119,7 @@ pub struct WeChatDataSource {
     img_aes_key: Option<[u8; 16]>,
     decrypted_paths: Mutex<HashMap<PathBuf, PathBuf>>,
     contacts_cache: OnceLock<HashMap<String, Contact>>,
+    group_member_names: OnceLock<HashMap<String, String>>,
     media_store: OnceLock<MediaStore>,
 }
 
@@ -136,9 +141,8 @@ impl WeChatDataSource {
 
         let img_aes_key = match config.img_key_hex.as_deref() {
             Some(hex_str) if !hex_str.trim().is_empty() => {
-                let bytes = hex::decode(hex_str.trim()).map_err(|e| {
-                    MosuError::InvalidArgument(format!("invalid img_key_hex: {e}"))
-                })?;
+                let bytes = hex::decode(hex_str.trim())
+                    .map_err(|e| MosuError::InvalidArgument(format!("invalid img_key_hex: {e}")))?;
                 if bytes.len() != 16 {
                     return Err(MosuError::InvalidArgument(format!(
                         "img_key_hex must decode to 16 bytes, got {}",
@@ -160,6 +164,7 @@ impl WeChatDataSource {
             img_aes_key,
             decrypted_paths: Mutex::new(HashMap::new()),
             contacts_cache: OnceLock::new(),
+            group_member_names: OnceLock::new(),
             media_store: OnceLock::new(),
         })
     }
@@ -212,14 +217,21 @@ impl WeChatDataSource {
         let mut moments = Vec::new();
         while let Some(row) = rows.next().map_err(db_err)? {
             let tid = read_string_or_int(row, 0).unwrap_or_default();
-            let row_user = row.get::<_, Option<String>>(1).ok().flatten().unwrap_or_default();
+            let row_user = row
+                .get::<_, Option<String>>(1)
+                .ok()
+                .flatten()
+                .unwrap_or_default();
             let content_bytes = read_bytes_col(row, 2);
 
             let Some(mut moment) = parse_sns_xml(&tid, &row_user, &content_bytes, contacts) else {
                 continue;
             };
 
-            if let Some(inter) = interactions.get(&tid).or_else(|| interactions.get(&moment.id)) {
+            if let Some(inter) = interactions
+                .get(&tid)
+                .or_else(|| interactions.get(&moment.id))
+            {
                 if moment.likes.is_empty() {
                     moment.likes.clone_from(&inter.likes);
                 }
@@ -237,7 +249,11 @@ impl WeChatDataSource {
         });
 
         let end = offset.saturating_add(limit);
-        Ok(moments.into_iter().skip(offset).take(end - offset).collect())
+        Ok(moments
+            .into_iter()
+            .skip(offset)
+            .take(end - offset)
+            .collect())
     }
 
     fn locate_db(&self, candidates: &[&str]) -> Option<PathBuf> {
@@ -321,10 +337,7 @@ impl WeChatDataSource {
             .ok()
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map_or(0, |d| d.as_secs());
-        let stem = src
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("wechat");
+        let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("wechat");
         let dst = self
             .cache_dir
             .join(format!("{stem}_plain_{}_{}.db", meta.len(), mtime));
@@ -383,7 +396,8 @@ impl WeChatDataSource {
         };
         let conn = self.open_readonly_db(&contact_path)?;
 
-        let sql = "SELECT username, nick_name, remark, alias, big_head_url, small_head_url FROM contact";
+        let sql =
+            "SELECT username, nick_name, remark, alias, big_head_url, small_head_url FROM contact";
         let mut stmt = match conn.prepare(sql) {
             Ok(s) => s,
             Err(_) => return Ok(map),
@@ -441,22 +455,95 @@ impl WeChatDataSource {
         Ok(map)
     }
 
+    /// Loads group-member display names from `chat_room.ext_buffer`.
+    ///
+    /// WeChat stores current group rosters as a repeated protobuf field:
+    /// `field 1 { field 1 = username, field 2 = group nickname }`.  These names
+    /// cover many group members who are not in the `contact` table (non-friends).
+    fn group_member_names(&self) -> &HashMap<String, String> {
+        if let Some(map) = self.group_member_names.get() {
+            return map;
+        }
+        let loaded = self.load_group_member_names().unwrap_or_default();
+        self.group_member_names.get_or_init(|| loaded)
+    }
+
+    fn load_group_member_names(&self) -> Result<HashMap<String, String>> {
+        let mut map = HashMap::new();
+        let Some(contact_path) = self.locate_db(&["contact/contact.db", "contact.db"]) else {
+            return Ok(map);
+        };
+        let conn = self.open_readonly_db(&contact_path)?;
+        let Ok(mut stmt) = conn.prepare("SELECT ext_buffer FROM chat_room") else {
+            return Ok(map);
+        };
+        let Ok(mut rows) = stmt.query([]) else {
+            return Ok(map);
+        };
+        while let Ok(Some(row)) = rows.next() {
+            let blob = read_bytes_col(row, 0);
+            if blob.is_empty() {
+                continue;
+            }
+            for value in parse_pb(&blob).get(&1).into_iter().flatten() {
+                let Some(member_bytes) = value.as_bytes() else {
+                    continue;
+                };
+                let member = parse_pb(member_bytes);
+                let username = member
+                    .get(&1)
+                    .and_then(|items| items.first())
+                    .and_then(PbValue::as_bytes)
+                    .and_then(|b| std::str::from_utf8(b).ok())
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                let nickname = member
+                    .get(&2)
+                    .and_then(|items| items.first())
+                    .and_then(PbValue::as_bytes)
+                    .and_then(|b| std::str::from_utf8(b).ok())
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                if !username.is_empty() && !nickname.is_empty() {
+                    map.insert(username, nickname);
+                }
+            }
+        }
+        Ok(map)
+    }
+
     fn media_store(&self) -> &MediaStore {
         self.media_store
             .get_or_init(|| MediaStore::scan(&self.user_dir))
     }
 
     fn emoticon_key(&self) -> Option<[u8; 16]> {
-        let seed = self.config.emoticon_seed.as_deref()?;
         let wxid = self.self_wxid()?;
-        Some(derive_emoticon_key(seed, &wxid))
+        let seed = self.config.emoticon_seed.clone().or_else(|| {
+            find_emoticon_seed(
+                &wxid,
+                self.config.img_key_hex.as_deref().unwrap_or_default(),
+                &self.user_dir,
+            )
+        })?;
+        Some(derive_emoticon_key(&seed, &wxid))
     }
 
     fn display_name_for(&self, contacts: &HashMap<String, Contact>, id: &str) -> String {
-        contacts
-            .get(id)
-            .map(|c| c.display_name().to_string())
-            .unwrap_or_else(|| id.to_string())
+        if let Some(contact) = contacts.get(id) {
+            let name = contact.display_name();
+            if !name.trim().is_empty() && name != id {
+                return name.to_string();
+            }
+        }
+        if let Some(name) = self.group_member_names().get(id)
+            && !name.trim().is_empty()
+        {
+            return name.clone();
+        }
+        id.to_string()
     }
 
     /// Resolves or decrypts a [`MediaRef`] into bytes and/or a local file path.
@@ -465,6 +552,24 @@ impl WeChatDataSource {
     /// [`MediaResolver`] in scope can invoke `ds.resolve_media(...)` unambiguously.
     pub fn resolve_media(&self, media: &MediaRef) -> Result<ResolvedMedia> {
         <Self as MediaResolver>::resolve_media(self, media)
+    }
+
+    /// Resolves a built-in WeChat `[name]` emoji tile to decrypted image bytes.
+    pub fn resolve_builtin_emoticon(&self, name: &str) -> Result<ResolvedMedia> {
+        let store = self.media_store();
+        if let Some((bytes, ext, path)) =
+            store.get_builtin_emoticon(name, self.img_aes_key.as_ref().map(|key| key.as_slice()))
+        {
+            return Ok(ResolvedMedia {
+                kind: MediaKind::Emoticon,
+                local_path: Some(path.to_string_lossy().into_owned()),
+                mime_type: Some(mime_from_ext(ext).to_string()),
+                bytes,
+            });
+        }
+        Err(MosuError::NotFound(format!(
+            "built-in emoticon not found or not decodable: {name}"
+        )))
     }
 }
 
@@ -477,7 +582,9 @@ impl MediaResolver for WeChatDataSource {
                 let raw = fs::read(path)?;
                 let (bytes, mime) = match media.kind {
                     MediaKind::Image | MediaKind::Thumbnail => {
-                        if let Some((dec, ext)) = decode_image(&raw, self.img_aes_key.as_ref().map(|k| k.as_slice())) {
+                        if let Some((dec, ext)) =
+                            decode_image(&raw, self.img_aes_key.as_ref().map(|k| k.as_slice()))
+                        {
                             (dec, mime_from_ext(ext).to_string())
                         } else {
                             let ext = sniff_ext(&raw);
@@ -489,19 +596,20 @@ impl MediaResolver for WeChatDataSource {
                         if plain_ext != "bin" {
                             (raw, mime_from_ext(plain_ext).to_string())
                         } else if let Some(key) = self.emoticon_key()
-                            && let Some(dec) = crate::media::decrypt_emoticon(&raw, &key)
+                            && let Some(dec) = decrypt_emoticon(&raw, &key)
                         {
-                            let ext = sniff_ext(&dec);
-                            (dec, mime_from_ext(ext).to_string())
+                            if let Some(png) = convert_wxgf_to_png(&dec) {
+                                (png, "image/png".to_string())
+                            } else {
+                                let ext = sniff_ext(&dec);
+                                (dec, mime_from_ext(ext).to_string())
+                            }
                         } else {
                             (raw, "application/octet-stream".to_string())
                         }
                     }
                     _ => {
-                        let ext = path
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .unwrap_or("bin");
+                        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("bin");
                         (raw, mime_from_ext(ext).to_string())
                     }
                 };
@@ -563,10 +671,7 @@ impl MediaResolver for WeChatDataSource {
                     && let Some(path) = store.get_file(name)
                 {
                     let bytes = fs::read(path)?;
-                    let ext = path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .unwrap_or("bin");
+                    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("bin");
                     return Ok(ResolvedMedia {
                         kind: MediaKind::File,
                         local_path: Some(path.to_string_lossy().into_owned()),
@@ -682,8 +787,12 @@ impl ChatDataSource for WeChatDataSource {
                 (Some(a), Some(b)) => Some(a.max(b)),
                 (a, b) => a.or(b),
             };
+            if is_placeholder_session(&id) {
+                continue;
+            }
             let kind = classify_session_kind(&id, meta.and_then(|m| m.session_type));
-            let title = self.display_name_for(contacts, &id);
+            let title = friendly_session_title(&id)
+                .map_or_else(|| self.display_name_for(contacts, &id), str::to_string);
             let avatar = contacts.get(&id).and_then(|c| c.avatar.clone());
 
             sessions.push(Session {
@@ -692,7 +801,9 @@ impl ChatDataSource for WeChatDataSource {
                 kind,
                 title,
                 last_message_ts_ms,
-                last_message_preview: meta.and_then(|m| m.summary.clone()),
+                last_message_preview: meta
+                    .and_then(|m| m.summary.as_deref())
+                    .and_then(sanitize_session_preview),
                 message_count,
                 unread_count: meta.map_or(0, |m| m.unread_count.max(0) as u64),
                 is_pinned: false,
@@ -733,10 +844,7 @@ impl ChatDataSource for WeChatDataSource {
         let target_sessions: Vec<String> = if let Some(ref sid) = query.session_id {
             vec![sid.clone()]
         } else {
-            self.list_sessions()?
-                .into_iter()
-                .map(|s| s.id)
-                .collect()
+            self.list_sessions()?.into_iter().map(|s| s.id).collect()
         };
 
         let kind_filter: Option<HashSet<MessageKind>> = if query.kinds.is_empty() {
@@ -836,15 +944,21 @@ impl ChatDataSource for WeChatDataSource {
                         continue;
                     }
 
-                    let mut sender_id = name_map
-                        .get(&real_sender_id)
-                        .cloned()
-                        .unwrap_or_default();
-                    if let Some(ref prefix) = parsed.sender_prefix
-                        && (sender_id.is_empty() || sender_id == *session_id)
+                    let mapped_sender = name_map.get(&real_sender_id).cloned().unwrap_or_default();
+                    let prefix_sender = parsed
+                        .sender_prefix
+                        .clone()
+                        .filter(|p| !p.trim().is_empty() && p != session_id);
+                    // In WeChat 4.x group chats the row-level Name2Id mapping is often
+                    // incomplete across message shards, while the raw payload prefix is
+                    // authoritative. Prefer it for group user messages.
+                    let mut sender_id = if session_id.ends_with("@chatroom")
+                        && parsed.kind != MessageKind::System
                     {
-                        sender_id = prefix.clone();
-                    }
+                        prefix_sender.unwrap_or(mapped_sender)
+                    } else {
+                        mapped_sender
+                    };
                     if sender_id.is_empty() {
                         sender_id = if real_sender_id != 0 {
                             real_sender_id.to_string()
@@ -857,7 +971,18 @@ impl ChatDataSource for WeChatDataSource {
                         || self_wxid
                             .as_deref()
                             .is_some_and(|me| me == sender_id.as_str());
-                    let sender_name = self.display_name_for(contacts, &sender_id);
+                    let resolved_name = self.display_name_for(contacts, &sender_id);
+                    let sender_name = if resolved_name == sender_id {
+                        if parsed.kind == MessageKind::System {
+                            "系统消息".to_string()
+                        } else if session_id.ends_with("@chatroom") {
+                            "群成员".to_string()
+                        } else {
+                            resolved_name
+                        }
+                    } else {
+                        resolved_name
+                    };
                     let msg_id = if server_id != 0 {
                         server_id.to_string()
                     } else {
@@ -1019,6 +1144,51 @@ fn read_string_or_int(row: &rusqlite::Row<'_>, idx: usize) -> Option<String> {
     }
 }
 
+fn is_placeholder_session(username: &str) -> bool {
+    matches!(
+        username,
+        "brandsessionholder"
+            | "brandservicesessionholder"
+            | "notifymessage"
+            | "fmessage"
+            | "weixin"
+            | "newsapp"
+            | "floatbottle"
+            | "weixinsettingsession"
+            | "weixinguanhaozhushou"
+    )
+}
+
+fn friendly_session_title(username: &str) -> Option<&'static str> {
+    match username {
+        "filehelper" => Some("文件传输助手"),
+        "notifymessage" => Some("服务通知"),
+        "fmessage" => Some("朋友推荐"),
+        _ => None,
+    }
+}
+
+/// Removes sender prefixes and raw XML from session previews.
+fn sanitize_session_preview(summary: &str) -> Option<String> {
+    let (_, body) = split_sender_prefix(summary);
+    let raw = body.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let text = if raw.contains('<') {
+        readable_from_xml(raw)
+    } else {
+        raw.to_string()
+    };
+    let collapsed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = collapsed.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.chars().take(160).collect())
+    }
+}
+
 fn classify_session_kind(username: &str, session_type: Option<i64>) -> SessionKind {
     if username.ends_with("@chatroom") {
         return SessionKind::Group;
@@ -1112,8 +1282,8 @@ fn parse_sns_xml(
         let md5 = xml_attr(mblock, "url", "md5")
             .filter(|s| !s.is_empty())
             .map(|s| s.to_ascii_lowercase());
-        let size_bytes = xml_attr(mblock, "size", "totalSize")
-            .and_then(|s| s.trim().parse::<u64>().ok());
+        let size_bytes =
+            xml_attr(mblock, "size", "totalSize").and_then(|s| s.trim().parse::<u64>().ok());
         let mut mref = MediaRef::new(kind);
         if let Some(m) = md5 {
             mref = mref.with_md5(m);
@@ -1327,7 +1497,8 @@ mod tests {
             .unwrap();
 
             // Zstd-compressed image XML from Alice
-            let img_xml = r#"<msg><img md5="0123456789abcdef0123456789abcdef" length="512" /></msg>"#;
+            let img_xml =
+                r#"<msg><img md5="0123456789abcdef0123456789abcdef" length="512" /></msg>"#;
             let img_zstd = zstd::bulk::compress(img_xml.as_bytes(), 1).unwrap();
             conn.execute(
                 &format!(r#"INSERT INTO "{alice_tbl}" VALUES (?1,?2,?3,?4,?5,?6,?7,?8)"#),
@@ -1521,7 +1692,10 @@ mod tests {
         assert_eq!(group_msgs[0].kind, MessageKind::Quote);
         assert_eq!(group_msgs[0].sender_id, "wxid_bob");
         assert_eq!(group_msgs[0].sender_name, "Bob");
-        assert_eq!(group_msgs[0].content, "cargo test passed\n> Alice: CI ready?");
+        assert_eq!(
+            group_msgs[0].content,
+            "cargo test passed\n> Alice: CI ready?"
+        );
 
         // Moments (SnsTimeLine + SnsMessage_tmp3)
         let moments = ds.list_moments(10, 0).unwrap();

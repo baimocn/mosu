@@ -13,13 +13,16 @@ use crate::theme::{self, DesignTokens};
 #[must_use]
 pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
     let search_bar = row![
-        text_input("输入关键词（支持中文 2 字及以上子串与跨平台 FTS5 检索）...", &app.search_query)
-            .on_input(Message::SearchInputChanged)
-            .on_submit(Message::ExecuteSearch)
-            .padding(10)
-            .size(t.font_sm)
-            .style(theme::text_input_style(t))
-            .width(Length::Fill),
+        text_input(
+            "输入关键词（支持中文 2 字及以上子串与跨平台 FTS5 检索）...",
+            &app.search_query
+        )
+        .on_input(Message::SearchInputChanged)
+        .on_submit(Message::ExecuteSearch)
+        .padding(10)
+        .size(t.font_sm)
+        .style(theme::text_input_style(t))
+        .width(Length::Fill),
         button(text("立即检索").size(t.font_sm))
             .padding([10, 20])
             .style(theme::button_primary(t))
@@ -94,17 +97,27 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
                         container(text(src_label).size(t.font_xs))
                             .padding([2, 8])
                             .style(theme::container_badge(
-                                Color { a: 0.16, ..src_color },
+                                Color {
+                                    a: 0.16,
+                                    ..src_color
+                                },
                                 src_color,
                                 t.radius_sm,
                             )),
                         text(sender).size(t.font_sm).color(t.text_primary),
-                        text(format!("会话: {}", demo::mask_name(&msg.session_id, app.demo_mode)))
-                            .size(t.font_xs)
-                            .color(t.text_muted),
+                        text(format!(
+                            "会话: {}",
+                            demo::mask_name(&msg.session_id, app.demo_mode)
+                        ))
+                        .size(t.font_xs)
+                        .color(t.text_muted),
                         container(text(ts).size(t.font_xs).color(t.text_muted))
                             .width(Length::Fill)
                             .align_x(iced::alignment::Horizontal::Right),
+                        button(text("查看上下文").size(t.font_xs))
+                            .padding([2, 8])
+                            .style(theme::button_secondary(t))
+                            .on_press(Message::OpenSearchHit(Box::new(hit.clone()))),
                     ]
                     .spacing(t.space_sm)
                     .align_y(Alignment::Center),

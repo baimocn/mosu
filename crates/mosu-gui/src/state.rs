@@ -2,7 +2,7 @@
 //! and real backend integration with `mosu-index`, `mosu-analytics`,
 //! `mosu-agent`, `mosu-bot`, and `mosu-channels`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -25,8 +25,8 @@ use mosu_bot::{
 use mosu_channels::{is_alive, redact_secrets};
 use mosu_index::{IndexStore, ReadOnlySqlSandbox, SqlQueryResult};
 use mosu_model::{
-    Message as ChatMessage, MessageKind, Moment, MomentComment, SearchQuery, SearchResult, Session,
-    SessionKind, SourceKind,
+    MediaKind, Message as ChatMessage, MessageKind, Moment, MomentComment, SearchQuery,
+    SearchResult, Session, SessionKind, SourceKind,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -170,8 +170,15 @@ pub enum Message {
     // Browse view
     BrowseSourceChanged(SourceFilter),
     SessionFilterChanged(String),
+    ToggleShowEmptySessions,
     SelectSession(String),
     LoadMoreMessages,
+    SessionMessagesLoaded(Box<backend::SessionMessagePage>),
+    SessionMessagesLoadFailed(String),
+    OpenSearchHit(Box<mosu_model::SearchHit>),
+    MediaLoaded { message_id: String, bytes: Vec<u8> },
+    MediaLoadFailed { message_id: String, error: String },
+    BuiltinEmojisLoaded(Vec<(String, Result<Vec<u8>, String>)>),
 
     // Search view
     SearchInputChanged(String),
@@ -260,6 +267,18 @@ pub struct MosuApp {
     pub all_messages: Vec<ChatMessage>,
     pub selected_session_id: Option<String>,
     pub message_page_limit: usize,
+    pub show_empty_sessions: bool,
+    pub session_messages: Vec<ChatMessage>,
+    pub session_message_total: usize,
+    pub session_messages_loading: bool,
+    pub session_messages_error: Option<String>,
+    pub highlighted_message_id: Option<String>,
+    pub image_cache: HashMap<String, iced::widget::image::Handle>,
+    pub image_errors: HashMap<String, String>,
+    pub media_loading: HashSet<String>,
+    pub builtin_emoji_cache: HashMap<String, iced::widget::image::Handle>,
+    pub builtin_emoji_errors: HashMap<String, String>,
+    pub builtin_emoji_loading: HashSet<String>,
 
     // Search
     pub search_query: String,
@@ -356,7 +375,9 @@ impl MosuApp {
             async move {
                 tokio::task::spawn_blocking(move || load_snapshot(&db_path, &runs_dir))
                     .await
-                    .unwrap_or_else(|_| build_sample_snapshot("后台加载任务异常，已切换至内置演示数据"))
+                    .unwrap_or_else(|_| {
+                        build_sample_snapshot("后台加载任务异常，已切换至内置演示数据")
+                    })
             },
             |snap| Message::DataLoaded(Box::new(snap)),
         );
@@ -374,7 +395,22 @@ impl MosuApp {
         let loaded_cfg = GuiConfig::load_from(&config_path).unwrap_or_default();
         let llm_cfg = loaded_cfg.llm.clone().unwrap_or_default();
 
-        let selected_session_id = snapshot.sessions.first().map(|s| s.id.clone());
+        let start_tab = std::env::var("MOSU_GUI_START_TAB")
+            .ok()
+            .and_then(|value| nav_tab_from_env(&value))
+            .unwrap_or_default();
+        let selected_session_id = std::env::var("MOSU_GUI_START_SESSION")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|id| snapshot.sessions.iter().any(|s| s.id == *id))
+            .or_else(|| {
+                snapshot
+                    .sessions
+                    .iter()
+                    .find(|s| s.message_count > 0 && s.kind != SessionKind::Official)
+                    .map(|s| s.id.clone())
+            })
+            .or_else(|| snapshot.sessions.first().map(|s| s.id.clone()));
         let branch_tree = build_sample_branch_tree();
         let (number_audit, contract_report) = build_sample_audit_and_contract(&branch_tree);
 
@@ -429,7 +465,7 @@ impl MosuApp {
         let export_dir_input = default_mosu_home().join("exports").display().to_string();
 
         let mut app = Self {
-            active_tab: NavTab::Home,
+            active_tab: start_tab,
             theme_mode: ThemeMode::Light,
             demo_mode,
             db_path,
@@ -443,6 +479,18 @@ impl MosuApp {
             all_messages: snapshot.all_messages,
             selected_session_id,
             message_page_limit: DEFAULT_BROWSE_PAGE_SIZE,
+            show_empty_sessions: false,
+            session_messages: Vec::new(),
+            session_message_total: 0,
+            session_messages_loading: false,
+            session_messages_error: None,
+            highlighted_message_id: None,
+            image_cache: HashMap::new(),
+            image_errors: HashMap::new(),
+            media_loading: HashSet::new(),
+            builtin_emoji_cache: HashMap::new(),
+            builtin_emoji_errors: HashMap::new(),
+            builtin_emoji_loading: HashSet::new(),
             search_query: String::new(),
             search_source: SourceFilter::All,
             search_result: SearchResult::default(),
@@ -523,8 +571,16 @@ impl MosuApp {
     /// Window title callback for `iced::application`.
     #[must_use]
     pub fn title(&self) -> String {
-        let suffix = if self.demo_mode { " [演示脱敏]" } else { "" };
-        format!("Mosu · 跨平台聊天数据工作台 — {}{}", self.active_tab.label(), suffix)
+        let suffix = if self.demo_mode {
+            " [演示脱敏]"
+        } else {
+            ""
+        };
+        format!(
+            "Mosu · 跨平台聊天数据工作台 — {}{}",
+            self.active_tab.label(),
+            suffix
+        )
     }
 
     /// Theme callback for `iced::application`.
@@ -558,31 +614,168 @@ impl MosuApp {
                     async move {
                         tokio::task::spawn_blocking(move || load_snapshot(&db_path, &runs_dir))
                             .await
-                            .unwrap_or_else(|_| {
-                                build_sample_snapshot("重载失败，保持演示样例数据")
-                            })
+                            .unwrap_or_else(|_| build_sample_snapshot("重载失败，保持演示样例数据"))
                     },
                     |snap| Message::DataLoaded(Box::new(snap)),
                 );
             }
             Message::DataLoaded(snap) => {
                 self.apply_snapshot(*snap);
+                if let Some(session_id) = self.selected_session_id.clone() {
+                    self.session_messages_loading = true;
+                    return load_session_page_task(
+                        &self.db_path,
+                        session_id,
+                        0,
+                        DEFAULT_BROWSE_PAGE_SIZE,
+                        backend::SessionPageKind::Latest,
+                    );
+                }
             }
             Message::BrowseSourceChanged(filter) => {
                 self.browse_source = filter;
                 self.message_page_limit = DEFAULT_BROWSE_PAGE_SIZE;
                 let first_matching = self.filtered_sessions().first().map(|s| s.id.clone());
-                self.selected_session_id = first_matching;
+                self.selected_session_id = first_matching.clone();
+                self.reset_session_stream();
+                if let Some(session_id) = first_matching {
+                    self.session_messages_loading = true;
+                    return load_session_page_task(
+                        &self.db_path,
+                        session_id,
+                        0,
+                        DEFAULT_BROWSE_PAGE_SIZE,
+                        backend::SessionPageKind::Latest,
+                    );
+                }
             }
             Message::SessionFilterChanged(text) => {
                 self.session_filter = text;
             }
+            Message::ToggleShowEmptySessions => {
+                self.show_empty_sessions = !self.show_empty_sessions;
+                let still_visible = self
+                    .selected_session_id
+                    .as_deref()
+                    .is_some_and(|id| self.filtered_sessions().iter().any(|s| s.id == id));
+                if !still_visible {
+                    let first_matching = self.filtered_sessions().first().map(|s| s.id.clone());
+                    self.selected_session_id = first_matching.clone();
+                    self.reset_session_stream();
+                    if let Some(session_id) = first_matching {
+                        self.session_messages_loading = true;
+                        return load_session_page_task(
+                            &self.db_path,
+                            session_id,
+                            0,
+                            DEFAULT_BROWSE_PAGE_SIZE,
+                            backend::SessionPageKind::Latest,
+                        );
+                    }
+                }
+            }
             Message::SelectSession(session_id) => {
-                self.selected_session_id = Some(session_id);
+                self.selected_session_id = Some(session_id.clone());
                 self.message_page_limit = DEFAULT_BROWSE_PAGE_SIZE;
+                self.reset_session_stream();
+                self.session_messages_loading = true;
+                return load_session_page_task(
+                    &self.db_path,
+                    session_id,
+                    0,
+                    DEFAULT_BROWSE_PAGE_SIZE,
+                    backend::SessionPageKind::Latest,
+                );
             }
             Message::LoadMoreMessages => {
-                self.message_page_limit = self.message_page_limit.saturating_add(DEFAULT_BROWSE_PAGE_SIZE);
+                let Some(session_id) = self.selected_session_id.clone() else {
+                    return Task::none();
+                };
+                if self.session_messages_loading
+                    || self.session_messages.len() >= self.session_message_total
+                {
+                    return Task::none();
+                }
+                self.session_messages_loading = true;
+                self.message_page_limit = self
+                    .message_page_limit
+                    .saturating_add(DEFAULT_BROWSE_PAGE_SIZE);
+                let offset = self.session_messages.len();
+                return load_session_page_task(
+                    &self.db_path,
+                    session_id,
+                    offset,
+                    DEFAULT_BROWSE_PAGE_SIZE,
+                    backend::SessionPageKind::Older,
+                );
+            }
+            Message::SessionMessagesLoaded(page) => {
+                let page = *page;
+                if self.selected_session_id.as_deref() != Some(page.session_id.as_str()) {
+                    return Task::none();
+                }
+                self.session_messages_loading = false;
+                self.session_messages_error = None;
+                self.session_message_total = page.total;
+                match page.kind {
+                    backend::SessionPageKind::Older => {
+                        let mut merged = page.messages;
+                        merged.extend(std::mem::take(&mut self.session_messages));
+                        let mut seen = HashSet::new();
+                        merged.retain(|m| seen.insert(m.id.clone()));
+                        self.session_messages = merged;
+                    }
+                    backend::SessionPageKind::Latest | backend::SessionPageKind::Context => {
+                        self.session_messages = page.messages;
+                    }
+                }
+                let messages = self.session_messages.clone();
+                return self.queue_media_tasks(&messages);
+            }
+            Message::SessionMessagesLoadFailed(error) => {
+                self.session_messages_loading = false;
+                self.session_messages_error = Some(error);
+            }
+            Message::OpenSearchHit(hit) => {
+                let message = hit.message;
+                self.active_tab = NavTab::Browse;
+                self.reset_session_stream();
+                self.selected_session_id = Some(message.session_id.clone());
+                self.highlighted_message_id = Some(message.id.clone());
+                self.session_messages_loading = true;
+                self.message_page_limit = DEFAULT_BROWSE_PAGE_SIZE;
+                return load_message_context_task(
+                    &self.db_path,
+                    message.session_id,
+                    message.id,
+                    15,
+                    15,
+                );
+            }
+            Message::MediaLoaded { message_id, bytes } => {
+                self.media_loading.remove(&message_id);
+                self.image_errors.remove(&message_id);
+                self.image_cache
+                    .insert(message_id, iced::widget::image::Handle::from_bytes(bytes));
+            }
+            Message::MediaLoadFailed { message_id, error } => {
+                self.media_loading.remove(&message_id);
+                self.image_errors.insert(message_id, error);
+            }
+            Message::BuiltinEmojisLoaded(items) => {
+                for (name, result) in items {
+                    self.builtin_emoji_loading.remove(&name);
+                    match result {
+                        Ok(bytes) => {
+                            self.builtin_emoji_errors.remove(&name);
+                            self.builtin_emoji_cache
+                                .insert(name, iced::widget::image::Handle::from_bytes(bytes));
+                        }
+                        Err(error) => {
+                            self.builtin_emoji_errors.insert(name, error);
+                        }
+                    }
+                }
             }
             Message::SearchInputChanged(q) => {
                 self.search_query = q;
@@ -937,6 +1130,9 @@ impl MosuApp {
                     .is_none_or(|src| s.source == src)
             })
             .filter(|s| {
+                self.show_empty_sessions || (s.message_count > 0 && s.kind != SessionKind::Official)
+            })
+            .filter(|s| {
                 needle.is_empty()
                     || s.title.to_lowercase().contains(&needle)
                     || s.id.to_lowercase().contains(&needle)
@@ -944,20 +1140,74 @@ impl MosuApp {
             .collect()
     }
 
-    /// Returns messages for the currently selected session (paginated).
+    /// Returns messages currently loaded for the selected session.
+    ///
+    /// Browsing reads pages directly from `unified_messages`; it never filters the
+    /// global 500-message startup sample. The vector is kept in chat order.
     #[must_use]
     pub fn selected_session_messages(&self) -> (Vec<&ChatMessage>, usize) {
-        let Some(sid) = self.selected_session_id.as_deref() else {
+        if self.selected_session_id.is_none() {
             return (Vec::new(), 0);
-        };
-        let all_for_session: Vec<&ChatMessage> = self
-            .all_messages
-            .iter()
-            .filter(|m| m.session_id == sid)
-            .collect();
-        let total = all_for_session.len();
-        let start = total.saturating_sub(self.message_page_limit);
-        (all_for_session[start..].to_vec(), total)
+        }
+        (
+            self.session_messages.iter().collect(),
+            self.session_message_total,
+        )
+    }
+
+    fn reset_session_stream(&mut self) {
+        self.session_messages.clear();
+        self.session_message_total = 0;
+        self.session_messages_error = None;
+        self.session_messages_loading = false;
+        self.highlighted_message_id = None;
+        self.image_cache.clear();
+        self.image_errors.clear();
+        self.media_loading.clear();
+    }
+
+    fn queue_media_tasks(&mut self, messages: &[ChatMessage]) -> Task<Message> {
+        let mut tasks = Vec::new();
+        let mut pending_builtin = Vec::new();
+        for message in messages {
+            if let Some(media) = message.media.clone()
+                && matches!(
+                    media.kind,
+                    MediaKind::Image | MediaKind::Thumbnail | MediaKind::Emoticon
+                )
+                && !self.image_cache.contains_key(&message.id)
+                && !self.media_loading.contains(&message.id)
+            {
+                self.media_loading.insert(message.id.clone());
+                let message_id = message.id.clone();
+                tasks.push(Task::perform(
+                    backend::resolve_media_bytes_async(media),
+                    move |result| match result {
+                        Ok(bytes) => Message::MediaLoaded {
+                            message_id: message_id.clone(),
+                            bytes,
+                        },
+                        Err(error) => Message::MediaLoadFailed {
+                            message_id: message_id.clone(),
+                            error,
+                        },
+                    },
+                ));
+            }
+
+            // Built-in WeChat emoji tiles are referenced as `[礼物]` etc. in text.
+            for name in builtin_emoji_tokens(&message.content) {
+                if self.builtin_emoji_cache.contains_key(&name)
+                    || self.builtin_emoji_loading.contains(&name)
+                    || self.builtin_emoji_errors.contains_key(&name)
+                {
+                    continue;
+                }
+                self.builtin_emoji_loading.insert(name.clone());
+                pending_builtin.push(name);
+            }
+        }
+        Task::batch(tasks)
     }
 
     /// Executes cross-platform FTS5 search against [`IndexStore`] (or in-memory fallback).
@@ -969,7 +1219,7 @@ impl MosuApp {
 
         if !self.using_demo_fallback
             && self.db_path.exists()
-            && let Ok(store) = IndexStore::open(&self.db_path)
+            && let Ok(store) = IndexStore::open_readonly(&self.db_path)
             && let Ok(res) = store.search(&query)
         {
             self.search_result = res;
@@ -1015,7 +1265,8 @@ impl MosuApp {
     pub fn execute_readonly_sql(&mut self) {
         let sql = self.sql_input.trim();
         if sql.is_empty() {
-            self.sql_error = Some("请输入只读 SQL 查询语句（支持 SELECT / CTE / JOIN / 聚合）。".to_string());
+            self.sql_error =
+                Some("请输入只读 SQL 查询语句（支持 SELECT / CTE / JOIN / 聚合）。".to_string());
             self.sql_result = None;
             return;
         }
@@ -1036,9 +1287,7 @@ impl MosuApp {
                 }
                 Err(err) => {
                     self.sql_result = None;
-                    self.sql_error = Some(format!(
-                        "SQLite 只读沙箱 Authorizer 拒绝执行: {err}"
-                    ));
+                    self.sql_error = Some(format!("SQLite 只读沙箱 Authorizer 拒绝执行: {err}"));
                 }
             },
             Err(err) => {
@@ -1182,15 +1431,13 @@ impl MosuApp {
             return;
         }
         self.run_bot_style_check();
-        let passed = self
-            .bot_check_result
-            .as_ref()
-            .is_some_and(|r| r.passed);
+        let passed = self.bot_check_result.as_ref().is_some_and(|r| r.passed);
         if !incoming.is_empty() {
             self.bot_chat_log.push(("对方".to_string(), incoming, true));
         }
         if !reply.is_empty() {
-            self.bot_chat_log.push(("数字分身".to_string(), reply, passed));
+            self.bot_chat_log
+                .push(("数字分身".to_string(), reply, passed));
         }
     }
 
@@ -1203,10 +1450,7 @@ impl MosuApp {
         self.stage_routing = if write.is_empty() {
             StageModelRouting::single_model(collect)
         } else {
-            StageModelRouting::dual_stage(
-                StageModelSpec::new(collect),
-                StageModelSpec::new(write),
-            )
+            StageModelRouting::dual_stage(StageModelSpec::new(collect), StageModelSpec::new(write))
         };
         let (_, contract) = build_sample_audit_and_contract(&self.branch_tree);
         let updated_contract = evaluate_contract(&ContractEvaluationInput {
@@ -1287,10 +1531,8 @@ impl MosuApp {
 
         match cfg.save_to(&self.config_path) {
             Ok(()) => {
-                self.settings_save_status = Some(format!(
-                    "已保存配置至 {}",
-                    self.config_path.display()
-                ));
+                self.settings_save_status =
+                    Some(format!("已保存配置至 {}", self.config_path.display()));
             }
             Err(err) => {
                 self.settings_save_status = Some(err);
@@ -1312,13 +1554,141 @@ impl MosuApp {
         self.moments = snap.moments;
         self.run_summaries = snap.run_summaries;
 
-        if self
+        let selected_visible = self
             .selected_session_id
             .as_deref()
-            .is_none_or(|id| !self.sessions.iter().any(|s| s.id == id))
-        {
-            self.selected_session_id = self.sessions.first().map(|s| s.id.clone());
+            .is_some_and(|id| self.filtered_sessions().iter().any(|s| s.id == id));
+        if !selected_visible {
+            self.selected_session_id = self
+                .filtered_sessions()
+                .first()
+                .map(|s| s.id.clone())
+                .or_else(|| self.sessions.first().map(|s| s.id.clone()));
+            self.reset_session_stream();
         }
+    }
+}
+
+/// Extracts `[name]` tokens that refer to built-in WeChat emoji tiles.
+#[must_use]
+pub(crate) fn builtin_emoji_tokens(content: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut rest = content;
+    while let Some(start) = rest.find('[') {
+        let after = &rest[start + 1..];
+        let Some(end) = after.find(']') else {
+            break;
+        };
+        let name = after[..end].trim();
+        if !name.is_empty()
+            && name.chars().count() <= 32
+            && !is_non_emoji_token(name)
+            && !tokens.iter().any(|existing| existing == name)
+        {
+            tokens.push(name.to_string());
+        }
+        rest = &after[end + 1..];
+    }
+    tokens
+}
+
+/// Removes known built-in emoji tokens while preserving the rest of a message.
+#[must_use]
+pub(crate) fn strip_builtin_emoji_tokens(content: &str, known: &HashSet<String>) -> String {
+    let mut out = String::with_capacity(content.len());
+    let mut rest = content;
+    while let Some(start) = rest.find('[') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        let Some(end) = after.find(']') else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let name = after[..end].trim();
+        if !known.contains(name) {
+            out.push('[');
+            out.push_str(&after[..end]);
+            out.push(']');
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn is_non_emoji_token(name: &str) -> bool {
+    matches!(
+        name,
+        "图片"
+            | "表情"
+            | "文件"
+            | "语音"
+            | "视频"
+            | "链接"
+            | "小程序"
+            | "红包"
+            | "转账"
+            | "位置"
+            | "名片"
+            | "聊天记录"
+            | "引用消息"
+            | "系统消息"
+            | "通话"
+            | "视频号"
+            | "直播"
+            | "不支持的消息"
+            | "消息"
+    )
+}
+
+fn load_session_page_task(
+    db_path: &Path,
+    session_id: String,
+    offset: usize,
+    limit: usize,
+    kind: backend::SessionPageKind,
+) -> Task<Message> {
+    let db_path = db_path.to_path_buf();
+    Task::perform(
+        backend::load_session_messages_async(db_path, session_id, offset, limit, kind),
+        |result| match result {
+            Ok(page) => Message::SessionMessagesLoaded(Box::new(page)),
+            Err(error) => Message::SessionMessagesLoadFailed(error),
+        },
+    )
+}
+
+fn load_message_context_task(
+    db_path: &Path,
+    session_id: String,
+    message_id: String,
+    before: usize,
+    after: usize,
+) -> Task<Message> {
+    let db_path = db_path.to_path_buf();
+    Task::perform(
+        backend::load_message_context_async(db_path, session_id, message_id, before, after),
+        |result| match result {
+            Ok(page) => Message::SessionMessagesLoaded(Box::new(page)),
+            Err(error) => Message::SessionMessagesLoadFailed(error),
+        },
+    )
+}
+
+fn nav_tab_from_env(value: &str) -> Option<NavTab> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "home" => Some(NavTab::Home),
+        "data" | "data_center" | "datacenter" => Some(NavTab::DataCenter),
+        "browse" => Some(NavTab::Browse),
+        "moments" => Some(NavTab::Moments),
+        "search" => Some(NavTab::Search),
+        "analytics" => Some(NavTab::Analytics),
+        "export" => Some(NavTab::Export),
+        "agent" => Some(NavTab::Agent),
+        "bot" | "bot_channel" => Some(NavTab::BotChannel),
+        "mcp" => Some(NavTab::Mcp),
+        "settings" => Some(NavTab::Settings),
+        _ => None,
     }
 }
 
@@ -1370,10 +1740,10 @@ fn default_qqnt_dir() -> String {
 /// Formats a millisecond Unix timestamp as `YYYY-MM-DD HH:MM`.
 #[must_use]
 pub fn format_timestamp_ms(ts_ms: i64) -> String {
-    Local
-        .timestamp_millis_opt(ts_ms)
-        .single()
-        .map_or_else(|| ts_ms.to_string(), |dt| dt.format("%Y-%m-%d %H:%M").to_string())
+    Local.timestamp_millis_opt(ts_ms).single().map_or_else(
+        || ts_ms.to_string(),
+        |dt| dt.format("%Y-%m-%d %H:%M").to_string(),
+    )
 }
 
 fn load_snapshot(db_path: &Path, runs_dir: &Path) -> LoadedSnapshot {
@@ -1436,14 +1806,14 @@ fn load_snapshot(db_path: &Path, runs_dir: &Path) -> LoadedSnapshot {
 }
 
 fn load_sessions_and_messages_from_db(db_path: &Path) -> (Vec<Session>, Vec<ChatMessage>) {
-    let Ok(store) = IndexStore::open(db_path) else {
+    let Ok(store) = IndexStore::open_readonly(db_path) else {
         return (Vec::new(), Vec::new());
     };
 
     let mut sessions = Vec::new();
     if let Ok(mut stmt) = store.connection().prepare(
         "SELECT id, source, kind, title, last_message_ts_ms, last_message_preview, message_count, unread_count, is_pinned, is_muted \
-         FROM unified_sessions ORDER BY COALESCE(last_message_ts_ms, 0) DESC LIMIT 200",
+         FROM unified_sessions ORDER BY COALESCE(last_message_ts_ms, 0) DESC LIMIT 1000",
     ) && let Ok(rows) = stmt.query_map([], |row| {
         let source_str: String = row.get(1)?;
         let kind_str: String = row.get(2)?;
@@ -1796,12 +2166,30 @@ fn build_sample_snapshot(status: &str) -> LoadedSnapshot {
     ];
 
     let top_keywords = vec![
-        KeywordCount { word: "rust".to_string(), count: 14 },
-        KeywordCount { word: "架构".to_string(), count: 11 },
-        KeywordCount { word: "沙箱".to_string(), count: 9 },
-        KeywordCount { word: "检索".to_string(), count: 8 },
-        KeywordCount { word: "咖啡".to_string(), count: 6 },
-        KeywordCount { word: "分身".to_string(), count: 5 },
+        KeywordCount {
+            word: "rust".to_string(),
+            count: 14,
+        },
+        KeywordCount {
+            word: "架构".to_string(),
+            count: 11,
+        },
+        KeywordCount {
+            word: "沙箱".to_string(),
+            count: 9,
+        },
+        KeywordCount {
+            word: "检索".to_string(),
+            count: 8,
+        },
+        KeywordCount {
+            word: "咖啡".to_string(),
+            count: 6,
+        },
+        KeywordCount {
+            word: "分身".to_string(),
+            count: 5,
+        },
     ];
 
     let text_refs: Vec<&str> = all_messages.iter().map(|m| m.content.as_str()).collect();
@@ -1834,7 +2222,8 @@ pub fn build_sample_moments(base_ts: i64, hour: i64) -> Vec<Moment> {
             author_id: "wxid_alice".to_string(),
             author_name: "林清禾".to_string(),
             timestamp_ms: base_ts + 2 * hour,
-            content: "周末终于把纯 Rust 原生桌面端和只读 SQL 沙箱跑通了，零 WebView 启动秒开！".to_string(),
+            content: "周末终于把纯 Rust 原生桌面端和只读 SQL 沙箱跑通了，零 WebView 启动秒开！"
+                .to_string(),
             media: Vec::new(),
             likes: vec!["我".to_string(), "陈明远".to_string(), "周星辰".to_string()],
             comments: vec![
@@ -1858,7 +2247,8 @@ pub fn build_sample_moments(base_ts: i64, hour: i64) -> Vec<Moment> {
             author_id: "wxid_chen".to_string(),
             author_name: "陈明远".to_string(),
             timestamp_ms: base_ts + 9 * hour,
-            content: "整理了过去一年的跨平台聊天关键词分布，深夜两点依然是最有创造力的时刻。".to_string(),
+            content: "整理了过去一年的跨平台聊天关键词分布，深夜两点依然是最有创造力的时刻。"
+                .to_string(),
             media: Vec::new(),
             likes: vec!["林清禾".to_string()],
             comments: Vec::new(),

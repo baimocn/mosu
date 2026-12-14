@@ -6,7 +6,7 @@ use mosu_model::{
     ChatDataSource, Contact, MediaRef, Message, MessageKind, MessageQuery, Moment, MosuError,
     Result, SearchHit, SearchQuery, SearchResult, Session, SessionKind, SourceKind,
 };
-use rusqlite::{Connection, Row, params_from_iter, types::Value};
+use rusqlite::{Connection, OpenFlags, Row, params_from_iter, types::Value};
 use serde::{Deserialize, Serialize};
 
 use crate::sandbox::ReadOnlySqlSandbox;
@@ -14,6 +14,8 @@ use crate::schema::{db_err, open_and_init};
 
 const INGEST_BATCH_SIZE: usize = 500;
 const TRIGRAM_MIN_CHARS: usize = 3;
+const MESSAGE_COLUMNS: &str = "m.source, m.id, m.session_id, m.kind, m.timestamp_ms, m.is_self, \
+    m.sender_id, m.sender_name, m.content, m.media_json, m.raw_type";
 
 /// Summary statistics returned by [`IndexStore::ingest_source`] and
 /// [`IndexStore::ingest_source_since`].
@@ -60,6 +62,25 @@ impl IndexStore {
     /// Opens an ephemeral in-memory [`IndexStore`].
     pub fn open_in_memory() -> Result<Self> {
         Self::open(":memory:")
+    }
+
+    /// Opens an existing index database in strict read-only mode.
+    ///
+    /// Unlike [`IndexStore::open`], this never runs schema migration or opens the
+    /// database for writing, so it is safe to use from GUI read paths.
+    pub fn open_readonly(path: impl AsRef<Path>) -> Result<Self> {
+        let path_ref = path.as_ref();
+        let conn = Connection::open_with_flags(
+            path_ref,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(db_err)?;
+        conn.pragma_update(None, "query_only", "ON")
+            .map_err(db_err)?;
+        Ok(Self {
+            conn,
+            path: Some(path_ref.to_path_buf()),
+        })
     }
 
     /// Returns the filesystem path backing this store, or `None` if in-memory.
@@ -171,6 +192,135 @@ impl IndexStore {
             since_ts_ms,
             max_ts_ms,
         })
+    }
+
+    /// Counts messages in one session.
+    pub fn count_messages_for_session(
+        &self,
+        source: SourceKind,
+        session_id: &str,
+    ) -> Result<usize> {
+        let sql = "SELECT COUNT(*) FROM unified_messages WHERE source = ?1 AND session_id = ?2";
+        let count: i64 = self
+            .conn
+            .query_row(sql, rusqlite::params![source.as_str(), session_id], |row| {
+                row.get(0)
+            })
+            .map_err(db_err)?;
+        usize::try_from(count)
+            .map_err(|_| MosuError::Database(format!("negative message count: {count}")))
+    }
+
+    /// Loads one page of session messages, newest first in SQL and oldest first in the
+    /// returned vector (natural chat order).
+    pub fn messages_for_session(
+        &self,
+        source: SourceKind,
+        session_id: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<Message>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let sql = format!(
+            "SELECT {MESSAGE_COLUMNS} FROM unified_messages m \
+             WHERE m.source = ?1 AND m.session_id = ?2 \
+             ORDER BY m.timestamp_ms DESC, m.id DESC LIMIT ?3 OFFSET ?4"
+        );
+        let mut stmt = self.conn.prepare(&sql).map_err(db_err)?;
+        let rows = stmt
+            .query_map(
+                rusqlite::params![
+                    source.as_str(),
+                    session_id,
+                    usize_to_i64(limit),
+                    usize_to_i64(offset)
+                ],
+                row_to_message,
+            )
+            .map_err(db_err)?;
+        let mut messages = Vec::new();
+        for row in rows {
+            messages.push(row.map_err(db_err)?);
+        }
+        messages.reverse();
+        Ok(messages)
+    }
+
+    /// Loads a window of messages around a specific message id within one session.
+    ///
+    /// The window is returned in chat order and includes the target message. If the
+    /// target id is not present, falls back to the latest page for the session.
+    pub fn messages_around(
+        &self,
+        source: SourceKind,
+        session_id: &str,
+        message_id: &str,
+        before: usize,
+        after: usize,
+    ) -> Result<Vec<Message>> {
+        let target_ts: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT timestamp_ms FROM unified_messages \
+                 WHERE source = ?1 AND session_id = ?2 AND id = ?3",
+                rusqlite::params![source.as_str(), session_id, message_id],
+                |row| row.get(0),
+            )
+            .ok();
+        let Some(target_ts) = target_ts else {
+            return self.messages_for_session(source, session_id, before + after + 1, 0);
+        };
+
+        let before_sql = format!(
+            "SELECT {MESSAGE_COLUMNS} FROM unified_messages m \
+             WHERE m.source = ?1 AND m.session_id = ?2 AND m.timestamp_ms <= ?3 \
+             ORDER BY m.timestamp_ms DESC, m.id DESC LIMIT ?4"
+        );
+        let after_sql = format!(
+            "SELECT {MESSAGE_COLUMNS} FROM unified_messages m \
+             WHERE m.source = ?1 AND m.session_id = ?2 AND m.timestamp_ms > ?3 \
+             ORDER BY m.timestamp_ms ASC, m.id ASC LIMIT ?4"
+        );
+        let mut before_msgs = {
+            let mut stmt = self.conn.prepare(&before_sql).map_err(db_err)?;
+            let rows = stmt
+                .query_map(
+                    rusqlite::params![
+                        source.as_str(),
+                        session_id,
+                        target_ts,
+                        usize_to_i64(before.saturating_add(1))
+                    ],
+                    row_to_message,
+                )
+                .map_err(db_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(db_err)?);
+            }
+            out.reverse();
+            out
+        };
+        let after_msgs = {
+            let mut stmt = self.conn.prepare(&after_sql).map_err(db_err)?;
+            let rows = stmt
+                .query_map(
+                    rusqlite::params![source.as_str(), session_id, target_ts, usize_to_i64(after)],
+                    row_to_message,
+                )
+                .map_err(db_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(db_err)?);
+            }
+            out
+        };
+        before_msgs.extend(after_msgs);
+        let mut seen = std::collections::HashSet::new();
+        before_msgs.retain(|m| seen.insert(m.id.clone()));
+        Ok(before_msgs)
     }
 
     /// Returns the latest indexed message timestamp (ms) for `source`, if any.
@@ -518,11 +668,7 @@ fn upsert_messages_tx(
 
     let mut max_ts_ms: Option<i64> = None;
     for m in messages {
-        let media_json = m
-            .media
-            .as_ref()
-            .map(serde_json::to_string)
-            .transpose()?;
+        let media_json = m.media.as_ref().map(serde_json::to_string).transpose()?;
         stmt.execute(rusqlite::params![
             m.source.as_str(),
             m.id,
@@ -698,11 +844,7 @@ fn row_to_message(row: &Row<'_>) -> rusqlite::Result<Message> {
     let kind = str_to_message_kind(&kind_str);
     let media: Option<MediaRef> = match media_json {
         Some(raw) => Some(serde_json::from_str(&raw).map_err(|e| {
-            rusqlite::Error::FromSqlConversionFailure(
-                9,
-                rusqlite::types::Type::Text,
-                Box::new(e),
-            )
+            rusqlite::Error::FromSqlConversionFailure(9, rusqlite::types::Type::Text, Box::new(e))
         })?),
         None => None,
     };

@@ -73,7 +73,12 @@ mod tests {
                 .messages
                 .iter()
                 .filter(|m| query.source.is_none_or(|s| m.source == s))
-                .filter(|m| query.session_id.as_deref().is_none_or(|s| m.session_id == s))
+                .filter(|m| {
+                    query
+                        .session_id
+                        .as_deref()
+                        .is_none_or(|s| m.session_id == s)
+                })
                 .filter(|m| query.start_ts_ms.is_none_or(|ts| m.timestamp_ms >= ts))
                 .filter(|m| query.end_ts_ms.is_none_or(|ts| m.timestamp_ms <= ts))
                 .filter(|m| query.kinds.is_empty() || query.kinds.contains(&m.kind))
@@ -274,8 +279,16 @@ mod tests {
         assert_eq!(res.total, 3);
         assert_eq!(res.hits.len(), 3);
         assert!(!res.truncated);
-        assert!(res.hits.iter().any(|h| h.message.source == SourceKind::WeChat));
-        assert!(res.hits.iter().any(|h| h.message.source == SourceKind::QqNt));
+        assert!(
+            res.hits
+                .iter()
+                .any(|h| h.message.source == SourceKind::WeChat)
+        );
+        assert!(
+            res.hits
+                .iter()
+                .any(|h| h.message.source == SourceKind::QqNt)
+        );
         assert!(res.hits.iter().all(|h| h.score.is_some()));
 
         // 2. Pagination + exact total count
@@ -298,10 +311,11 @@ mod tests {
         assert_eq!(short_res.total, 2);
         assert_eq!(short_res.hits.len(), 2);
         assert!(
-            short_res
-                .hits
-                .iter()
-                .all(|h| h.snippet.as_deref().unwrap_or("").contains("<em>咖啡</em>"))
+            short_res.hits.iter().all(|h| h
+                .snippet
+                .as_deref()
+                .unwrap_or("")
+                .contains("<em>咖啡</em>"))
         );
 
         // 4. Filter by source
@@ -406,8 +420,14 @@ mod tests {
         assert_eq!(res.columns, vec!["source", "title", "msg_cnt"]);
         assert_eq!(res.row_count, 2);
         assert!(!res.truncated);
-        assert_eq!(res.rows[0], vec![json!("wechat"), json!("爱丽丝"), json!(3)]);
-        assert_eq!(res.rows[1], vec![json!("qqnt"), json!("Rust 交流群"), json!(2)]);
+        assert_eq!(
+            res.rows[0],
+            vec![json!("wechat"), json!("爱丽丝"), json!(3)]
+        );
+        assert_eq!(
+            res.rows[1],
+            vec![json!("qqnt"), json!("Rust 交流群"), json!(2)]
+        );
 
         // 3. CTE + WITH RECURSIVE + max_rows truncation
         let cte_sql = r#"
@@ -485,5 +505,37 @@ mod tests {
             .execute_readonly_sql("SELECT COUNT(*) FROM unified_messages", 10)
             .unwrap();
         assert_eq!(verify.rows, vec![vec![json!(5)]]);
+    }
+
+    #[test]
+    fn session_pagination_and_context_window() {
+        let mut store = IndexStore::open_in_memory().unwrap();
+        store.ingest_source(&build_wechat_source()).unwrap();
+
+        assert_eq!(
+            store
+                .count_messages_for_session(SourceKind::WeChat, "wxid_alice")
+                .unwrap(),
+            3
+        );
+
+        let newest = store
+            .messages_for_session(SourceKind::WeChat, "wxid_alice", 2, 0)
+            .unwrap();
+        assert_eq!(newest.len(), 2);
+        assert_eq!(newest[0].id, "wx_m2");
+        assert_eq!(newest[1].id, "wx_m3");
+
+        let older = store
+            .messages_for_session(SourceKind::WeChat, "wxid_alice", 2, 2)
+            .unwrap();
+        assert_eq!(older.len(), 1);
+        assert_eq!(older[0].id, "wx_m1");
+
+        let context = store
+            .messages_around(SourceKind::WeChat, "wxid_alice", "wx_m2", 1, 1)
+            .unwrap();
+        let ids: Vec<&str> = context.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["wx_m1", "wx_m2", "wx_m3"]);
     }
 }

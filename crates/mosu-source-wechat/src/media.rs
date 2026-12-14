@@ -1,9 +1,12 @@
 //! WeChat 4.x local media decryption (V0 XOR, V2 AES-128-ECB + XOR, encrypted emoticons)
 //! and read-only local media store indexing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use aes::Aes128;
 use cbc::cipher::block_padding::{NoPadding, Pkcs7};
@@ -67,11 +70,7 @@ fn check_xor_magic(raw: &[u8], magic: &[u8]) -> Option<u8> {
         return None;
     }
     let key = raw[0] ^ magic[0];
-    if raw
-        .iter()
-        .zip(magic.iter())
-        .all(|(&r, &m)| (r ^ key) == m)
-    {
+    if raw.iter().zip(magic.iter()).all(|(&r, &m)| (r ^ key) == m) {
         Some(key)
     } else {
         None
@@ -181,9 +180,7 @@ pub fn decode_v2_with_xor(raw: &[u8], aes_key: &[u8], xor_key: u8) -> Option<Vec
 
     let mut head = raw[15..sep_start].to_vec();
     let decryptor = ecb::Decryptor::<Aes128>::new_from_slice(aes_key).ok()?;
-    decryptor
-        .decrypt_padded_mut::<NoPadding>(&mut head)
-        .ok()?;
+    decryptor.decrypt_padded_mut::<NoPadding>(&mut head).ok()?;
 
     let mut out = Vec::with_capacity(aes_size + xor_size);
     out.extend_from_slice(&head);
@@ -260,6 +257,209 @@ pub fn decrypt_emoticon(raw: &[u8], key: &[u8; 16]) -> Option<Vec<u8>> {
     Some(pt.to_vec())
 }
 
+/// Finds the 8–12 digit WeChat account seed by read-only scanning local config files.
+///
+/// The seed is verified with `MD5(seed + wxid)[:16] == imgKeyHex` (the same KDF
+/// used for image/emoticon keys), so a candidate is never accepted by guessing.
+/// Results are cached per `(wxid, imgKeyHex)` for the process lifetime.
+#[must_use]
+pub fn find_emoticon_seed(wxid: &str, img_key_hex: &str, user_dir: &Path) -> Option<String> {
+    if let Ok(seed) = std::env::var("MOSU_EMOTICON_SEED")
+        && !seed.trim().is_empty()
+    {
+        return Some(seed.trim().to_string());
+    }
+    let target = decode_img_key_ascii(img_key_hex)?;
+    let cache_key = format!("{wxid}|{img_key_hex}");
+    static CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(hit) = guard.get(&cache_key)
+    {
+        return hit.clone();
+    }
+
+    // Only one thread may scan the account tree. Other media loads wait here and
+    // then reuse the cached seed instead of each walking ~5k config files.
+    static SCAN_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    let scan_lock = SCAN_LOCK.get_or_init(|| Mutex::new(()));
+    let _scan_guard = scan_lock.lock().ok()?;
+    if let Ok(guard) = cache.lock()
+        && let Some(hit) = guard.get(&cache_key)
+    {
+        return hit.clone();
+    }
+
+    let mut roots = Vec::new();
+    if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+        let home = PathBuf::from(home);
+        roots.push(home.join(".xwechat"));
+        roots.push(home.join("Documents").join("xwechat_files"));
+        roots.push(home.join("文档").join("xwechat_files"));
+    }
+    roots.push(user_dir.to_path_buf());
+    roots.sort();
+    roots.dedup();
+
+    let mut seen = HashSet::new();
+    let mut tested = 0usize;
+    let mut found = None;
+    'roots: for root in roots {
+        if !root.is_dir() {
+            continue;
+        }
+        if let Some(seed) = scan_seed_root(&root, wxid, &target, &mut seen, &mut tested) {
+            found = Some(seed);
+            break 'roots;
+        }
+        if tested >= 200_000 {
+            break;
+        }
+    }
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(cache_key, found.clone());
+    }
+    found
+}
+
+fn decode_img_key_ascii(img_key_hex: &str) -> Option<String> {
+    let bytes = hex::decode(img_key_hex.trim()).ok()?;
+    if bytes.len() != 16 {
+        return None;
+    }
+    String::from_utf8(bytes).ok().filter(|s| s.len() == 16)
+}
+
+fn scan_seed_root(
+    root: &Path,
+    wxid: &str,
+    target: &str,
+    seen: &mut HashSet<String>,
+    tested: &mut usize,
+) -> Option<String> {
+    let entries = fs::read_dir(root).ok()?;
+    for entry in entries.flatten() {
+        if *tested >= 200_000 {
+            return None;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if let Some(name) = path.file_name().and_then(|n| n.to_str())
+            && let Some(seed) = matching_seed_in_bytes(name.as_bytes(), wxid, target, seen, tested)
+        {
+            return Some(seed);
+        }
+        if meta.is_dir() {
+            if let Some(seed) = scan_seed_root(&path, wxid, target, seen, tested) {
+                return Some(seed);
+            }
+        } else if meta.is_file() && meta.len() <= 4 * 1024 * 1024 {
+            let Ok(bytes) = fs::read(&path) else {
+                continue;
+            };
+            if let Some(seed) = matching_seed_in_bytes(&bytes, wxid, target, seen, tested) {
+                return Some(seed);
+            }
+        }
+    }
+    None
+}
+
+fn matching_seed_in_bytes(
+    bytes: &[u8],
+    wxid: &str,
+    target: &str,
+    seen: &mut HashSet<String>,
+    tested: &mut usize,
+) -> Option<String> {
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        let len = i - start;
+        if !(8..=12).contains(&len) {
+            continue;
+        }
+        let Ok(candidate) = std::str::from_utf8(&bytes[start..i]) else {
+            continue;
+        };
+        if !seen.insert(candidate.to_string()) {
+            continue;
+        }
+        *tested += 1;
+        if seed_matches(candidate, wxid, target) {
+            return Some(candidate.to_string());
+        }
+        if *tested >= 200_000 {
+            return None;
+        }
+    }
+    None
+}
+
+fn seed_matches(seed: &str, wxid: &str, target: &str) -> bool {
+    let mut hasher = Md5::new();
+    hasher.update(seed.as_bytes());
+    hasher.update(wxid.as_bytes());
+    hex::encode(hasher.finalize())[..16].eq_ignore_ascii_case(target)
+}
+
+/// Converts a decrypted WeChat `wxgf` private HEVC container to its first PNG frame.
+///
+/// `wxgf` is not a browser/iced-decodable image. The conversion deliberately uses
+/// the first frame only; animated stickers and alpha are not preserved.
+#[must_use]
+pub fn convert_wxgf_to_png(decrypted: &[u8]) -> Option<Vec<u8>> {
+    if !decrypted.starts_with(b"wxgf") {
+        return None;
+    }
+    let start = decrypted
+        .windows(4)
+        .position(|window| window == b"\x00\x00\x00\x01")?;
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let base = std::env::temp_dir().join(format!("mosu_wxgf_{}_{seq}", std::process::id()));
+    let input = base.with_extension("h265");
+    let output = base.with_extension("png");
+    fs::write(&input, &decrypted[start..]).ok()?;
+    let status = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "hevc",
+            "-i",
+            input.to_string_lossy().as_ref(),
+            "-frames:v",
+            "1",
+            "-update",
+            "1",
+            output.to_string_lossy().as_ref(),
+        ])
+        .stderr(Stdio::null())
+        .status()
+        .ok();
+    let result = status
+        .filter(|status| status.success())
+        .and_then(|_| fs::read(&output).ok())
+        .filter(|png| png.starts_with(PNG_MAGIC));
+    let _ = fs::remove_file(&input);
+    let _ = fs::remove_file(&output);
+    result
+}
+
 /// Read-only local media index built from a WeChat account directory.
 #[derive(Debug, Default)]
 pub struct MediaStore {
@@ -268,6 +468,7 @@ pub struct MediaStore {
     thumbs: HashMap<String, PathBuf>,
     files: HashMap<String, PathBuf>,
     emoticons: HashMap<String, PathBuf>,
+    builtin_emoticons: HashMap<String, PathBuf>,
 }
 
 impl MediaStore {
@@ -284,7 +485,11 @@ impl MediaStore {
                     return;
                 };
                 let (stem, variant) = if let Some((s, rest)) = fname.split_once('_') {
-                    let v = rest.split('.').next().unwrap_or("main").to_ascii_lowercase();
+                    let v = rest
+                        .split('.')
+                        .next()
+                        .unwrap_or("main")
+                        .to_ascii_lowercase();
                     (s, v)
                 } else {
                     let s = fname.split('.').next().unwrap_or("");
@@ -341,7 +546,10 @@ impl MediaStore {
                 }
                 let md5 = stem.to_ascii_lowercase();
                 if is_emoticon_dir {
-                    store.emoticons.entry(md5).or_insert_with(|| path.to_path_buf());
+                    store
+                        .emoticons
+                        .entry(md5)
+                        .or_insert_with(|| path.to_path_buf());
                 } else {
                     let suffix = fname
                         .split_once('.')
@@ -358,7 +566,12 @@ impl MediaStore {
             });
         }
 
-        for sub in ["business/emoticon/Persist", "business/emoticon/Thumb"] {
+        for sub in [
+            "business/emoticon/Persist",
+            "business/emoticon/ThumbStore",
+            "business/emoticon/PersistStore",
+            "business/emoticon/Thumb",
+        ] {
             let dir = user_dir.join(sub);
             if dir.is_dir() {
                 walk_files(&dir, &mut |path| {
@@ -375,7 +588,41 @@ impl MediaStore {
             }
         }
 
+        // Built-in WeChat emoji tiles, named like `100_礼物_.webp` and stored as
+        // V2 image containers. They are looked up by the `[礼物]` token in text.
+        let builtin_dir = user_dir.join("resource").join("emoticon_webp");
+        if builtin_dir.is_dir() {
+            walk_files(&builtin_dir, &mut |path| {
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                    return;
+                };
+                let Some((_id, rest)) = stem.split_once('_') else {
+                    return;
+                };
+                let name = rest.trim_end_matches('_').trim();
+                if !name.is_empty() {
+                    store
+                        .builtin_emoticons
+                        .entry(name.to_string())
+                        .or_insert_with(|| path.to_path_buf());
+                }
+            });
+        }
+
         store
+    }
+
+    /// Resolves a built-in WeChat `[name]` emoji tile (`resource/emoticon_webp`).
+    #[must_use]
+    pub fn get_builtin_emoticon(
+        &self,
+        name: &str,
+        aes_key: Option<&[u8]>,
+    ) -> Option<(Vec<u8>, &'static str, PathBuf)> {
+        let path = self.builtin_emoticons.get(name)?;
+        let raw = fs::read(path).ok()?;
+        let (dec, ext) = decode_image(&raw, aes_key)?;
+        Some((dec, ext, path.clone()))
     }
 
     /// Resolves and decrypts an image by MD5, preferring full-size variants.
@@ -429,6 +676,9 @@ impl MediaStore {
         let ext = sniff_ext(&dec);
         if ext != "bin" {
             return Some((dec, ext, path.clone()));
+        }
+        if let Some(png) = convert_wxgf_to_png(&dec) {
+            return Some((png, "png", path.clone()));
         }
         None
     }

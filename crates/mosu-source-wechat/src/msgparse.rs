@@ -82,7 +82,10 @@ pub fn decompress(blob: &[u8]) -> Option<Vec<u8>> {
     }
     let decoder = zstd::stream::Decoder::new(blob).ok()?;
     let mut out = Vec::new();
-    decoder.take(MAX_DECOMPRESS_BYTES).read_to_end(&mut out).ok()?;
+    decoder
+        .take(MAX_DECOMPRESS_BYTES)
+        .read_to_end(&mut out)
+        .ok()?;
     Some(out)
 }
 
@@ -165,11 +168,7 @@ fn is_hex32(s: &str) -> bool {
     s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn pb_sub_bytes(
-    top: &BTreeMap<u32, Vec<PbValue>>,
-    field: u32,
-    sub_field: u32,
-) -> Vec<Vec<u8>> {
+fn pb_sub_bytes(top: &BTreeMap<u32, Vec<PbValue>>, field: u32, sub_field: u32) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
     let Some(items) = top.get(&field) else {
         return out;
@@ -285,12 +284,37 @@ pub fn unescape_xml(s: &str) -> String {
         .strip_prefix("<![CDATA[")
         .and_then(|v| v.strip_suffix("]]>"))
         .unwrap_or(trimmed);
-    inner
+    let decoded = inner
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&apos;", "'")
-        .replace("&amp;", "&")
+        .replace("&amp;", "&");
+    decode_numeric_entities(&decoded)
+}
+
+fn decode_numeric_entities(s: &str) -> String {
+    static HEX_RE: OnceLock<Regex> = OnceLock::new();
+    static DEC_RE: OnceLock<Regex> = OnceLock::new();
+    let hex_re = HEX_RE.get_or_init(|| Regex::new(r"&#x([0-9A-Fa-f]{1,8});").expect("hex entity"));
+    let dec_re = DEC_RE.get_or_init(|| Regex::new(r"&#([0-9]{1,10});").expect("dec entity"));
+    let with_hex = hex_re.replace_all(s, |caps: &regex::Captures<'_>| {
+        u32::from_str_radix(&caps[1], 16)
+            .ok()
+            .and_then(char::from_u32)
+            .map(|c| c.to_string())
+            .unwrap_or_default()
+    });
+    dec_re
+        .replace_all(&with_hex, |caps: &regex::Captures<'_>| {
+            caps[1]
+                .parse::<u32>()
+                .ok()
+                .and_then(char::from_u32)
+                .map(|c| c.to_string())
+                .unwrap_or_default()
+        })
+        .into_owned()
 }
 
 /// Extracts the inner text of the first `<tag ...>...</tag>` element.
@@ -338,8 +362,8 @@ pub fn xml_attr(xml: &str, tag: &str, attr: &str) -> Option<String> {
             let needle = format!("{attr}={quote}");
             if let Some(attr_pos) = tag_header.find(&needle) {
                 // Ensure attribute name boundary (preceded by whitespace or start).
-                let valid_boundary = attr_pos == 0
-                    || tag_header.as_bytes()[attr_pos - 1].is_ascii_whitespace();
+                let valid_boundary =
+                    attr_pos == 0 || tag_header.as_bytes()[attr_pos - 1].is_ascii_whitespace();
                 if !valid_boundary {
                     continue;
                 }
@@ -391,6 +415,7 @@ pub fn readable_from_xml(xml: &str) -> String {
             return "[位置]".to_string();
         }
     }
+    // Structured non-text payloads must never leak their raw tags into the UI.
     if s.contains("<img") {
         let stripped = tag_strip_re().replace_all(s, "");
         let collapsed = whitespace_re().replace_all(&stripped, " ");
@@ -398,6 +423,19 @@ pub fn readable_from_xml(xml: &str) -> String {
         if !trimmed.is_empty() {
             return trimmed.to_string();
         }
+        return "[图片]".to_string();
+    }
+    if s.contains("<emoji") {
+        return "[表情]".to_string();
+    }
+    if s.contains("<voicemsg") {
+        return "[语音]".to_string();
+    }
+    if s.contains("<videomsg") {
+        return "[视频]".to_string();
+    }
+    if s.contains("<appmsg") {
+        return summarize_appmsg(s, 0);
     }
     let stripped = tag_strip_re().replace_all(s, " ");
     let collapsed = whitespace_re().replace_all(&stripped, " ");
@@ -406,6 +444,166 @@ pub fn readable_from_xml(xml: &str) -> String {
         return trimmed.chars().take(200).collect();
     }
     "[不支持的消息]".to_string()
+}
+
+/// Collapses whitespace and truncates to at most `max_chars` characters.
+fn collapse_text(text: &str, max_chars: usize) -> String {
+    let collapsed = whitespace_re().replace_all(text.trim(), " ");
+    collapsed.trim().chars().take(max_chars).collect()
+}
+
+/// Converts the `<content>` payload of a quoted message into a human-readable preview.
+///
+/// WeChat nests the original message as another XML document inside `<refermsg>`, and the
+/// payload may itself be a quote. Recursion is bounded to avoid pathological payloads.
+#[must_use]
+pub fn summarize_refer_content(content: &str, depth: usize) -> String {
+    if depth > 4 {
+        return "[嵌套引用]".to_string();
+    }
+    let (_, body) = split_sender_prefix(content);
+    let s = body.trim();
+    if s.is_empty() {
+        return String::new();
+    }
+    if !s.contains('<') {
+        return collapse_text(s, 500);
+    }
+    if s.contains("<appmsg") {
+        return summarize_appmsg(s, depth + 1);
+    }
+    if s.contains("<img") {
+        return "[图片]".to_string();
+    }
+    if s.contains("<emoji") {
+        return "[表情]".to_string();
+    }
+    if s.contains("<voicemsg") {
+        return "[语音]".to_string();
+    }
+    if s.contains("<videomsg") {
+        return "[视频]".to_string();
+    }
+    if s.contains("<location") {
+        return readable_from_xml(s);
+    }
+    if let Some(text) = xml_tag_text(s, "msg") {
+        let plain = collapse_text(&text, 500);
+        if !plain.is_empty() && !plain.contains('<') {
+            return plain;
+        }
+    }
+    collapse_text(&readable_from_xml(s), 500)
+}
+
+/// Returns a placeholder for a quoted message whose `<content>` is empty but whose
+/// `<type>` identifies a known media kind.
+fn refer_type_placeholder(refer_type: Option<u32>) -> &'static str {
+    match refer_type {
+        Some(3) => "[图片]",
+        Some(34) => "[语音]",
+        Some(42) => "[名片]",
+        Some(43) => "[视频]",
+        Some(47) => "[表情]",
+        Some(48) => "[位置]",
+        Some(49) => "[链接]",
+        Some(50) => "[通话]",
+        _ => "",
+    }
+}
+
+/// Reads a `<refermsg>` block and produces `(sender, preview)` without leaking XML.
+fn quote_refer_preview(refer_section: &str, depth: usize) -> (String, String) {
+    let sender = xml_tag_text(refer_section, "displayname")
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| xml_tag_text(refer_section, "chatusr").filter(|s| !s.trim().is_empty()))
+        .unwrap_or_default();
+    let refer_type = xml_tag_text(refer_section, "type").and_then(|s| s.trim().parse::<u32>().ok());
+    let raw = xml_tag_text(refer_section, "content").unwrap_or_default();
+    let mut preview = summarize_refer_content(&raw, depth + 1);
+    if preview.is_empty() {
+        preview = refer_type_placeholder(refer_type).to_string();
+    }
+    (sender, collapse_text(&preview, 500))
+}
+
+/// Produces a short human summary of an `<appmsg>` payload, recursively handling quotes.
+#[must_use]
+pub fn summarize_appmsg(xml: &str, depth: usize) -> String {
+    if depth > 4 {
+        return "[嵌套引用]".to_string();
+    }
+    let app_section = xml
+        .find("<appmsg")
+        .and_then(|start| {
+            xml[start..]
+                .rfind("</appmsg>")
+                .map(|end| &xml[start..start + end + 9])
+        })
+        .unwrap_or(xml);
+    let title = xml_tag_text(app_section, "title")
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| xml_attr(app_section, "appmsg", "title"));
+    let app_type = xml_tag_text(app_section, "type")
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+
+    if app_type == 57 || app_section.contains("<refermsg>") {
+        let reply = collapse_text(title.as_deref().unwrap_or("[引用消息]"), 300);
+        let refer_section = app_section
+            .find("<refermsg>")
+            .and_then(|s| {
+                app_section[s..]
+                    .find("</refermsg>")
+                    .map(|e| &app_section[s..s + e + 11])
+            })
+            .unwrap_or("");
+        let (sender, preview) = quote_refer_preview(refer_section, depth);
+        if preview.is_empty() {
+            return reply;
+        }
+        if sender.is_empty() {
+            return format!("{reply} > {preview}");
+        }
+        return format!("{reply} > {sender}: {preview}");
+    }
+    if app_type == 6 {
+        let filename = xml_tag_text(app_section, "filename")
+            .filter(|s| !s.is_empty())
+            .or(title)
+            .unwrap_or_else(|| "未知文件".to_string());
+        return format!("[文件] {filename}");
+    }
+    if app_type == 19 {
+        return format!(
+            "[聊天记录] {}",
+            title.unwrap_or_else(|| "聊天记录".to_string())
+        );
+    }
+    let label = match app_type {
+        5 => "[链接]",
+        33 | 36 => "[小程序]",
+        51 | 4 => "[视频号]",
+        2000 => "[转账]",
+        2001 => "[红包]",
+        63 => "[直播]",
+        _ => "",
+    };
+    if let Some(t) = title.filter(|s| !s.trim().is_empty()) {
+        if label.is_empty() {
+            return collapse_text(&t, 300);
+        }
+        return format!("{} {}", label, collapse_text(&t, 300));
+    }
+    // Never recurse back into readable_from_xml here: it would call
+    // summarize_appmsg again for a title-less <appmsg> and blow the stack.
+    let stripped = tag_strip_re().replace_all(app_section, " ");
+    let text = collapse_text(&stripped, 200);
+    if text.is_empty() || text.starts_with("?xml") {
+        "[不支持的消息]".to_string()
+    } else {
+        text
+    }
 }
 
 /// Parses a WeChat message row `(local_type, content_bytes, packed_info)` into
@@ -448,8 +646,8 @@ pub fn parse_message_detail(
             let md5 = pinfo
                 .img_md5
                 .or_else(|| xml_attr(body_str, "img", "md5").map(|s| s.to_ascii_lowercase()));
-            let size_bytes = xml_attr(body_str, "img", "length")
-                .and_then(|s| s.parse::<u64>().ok());
+            let size_bytes =
+                xml_attr(body_str, "img", "length").and_then(|s| s.parse::<u64>().ok());
             let mut media = MediaRef::new(MediaKind::Image);
             if let Some(m) = md5 {
                 media = media.with_md5(m);
@@ -488,8 +686,8 @@ pub fn parse_message_detail(
             let video_id = pinfo
                 .video_id
                 .or_else(|| xml_attr(body_str, "videomsg", "md5"));
-            let size_bytes = xml_attr(body_str, "videomsg", "length")
-                .and_then(|s| s.parse::<u64>().ok());
+            let size_bytes =
+                xml_attr(body_str, "videomsg", "length").and_then(|s| s.parse::<u64>().ok());
             let mut media = MediaRef::new(MediaKind::Video);
             if let Some(id) = video_id {
                 media = media.with_md5(id);
@@ -514,8 +712,7 @@ pub fn parse_message_detail(
         }
         T_EMOJI => {
             let md5 = xml_attr(body_str, "emoji", "md5").map(|s| s.to_ascii_lowercase());
-            let size_bytes = xml_attr(body_str, "emoji", "len")
-                .and_then(|s| s.parse::<u64>().ok());
+            let size_bytes = xml_attr(body_str, "emoji", "len").and_then(|s| s.parse::<u64>().ok());
             let mut media = MediaRef::new(MediaKind::Emoticon);
             if let Some(m) = md5 {
                 media = media.with_md5(m);
@@ -531,6 +728,51 @@ pub fn parse_message_detail(
             }
         }
         T_APPMSG => parse_appmsg(body_str, &pinfo, sender_prefix),
+        // Audio/video call record. The useful text lives in <voipmsg><msg>.
+        50 => {
+            let text = readable_from_xml(body_str);
+            ParsedMessage {
+                kind: MessageKind::System,
+                text: if text == "[不支持的消息]" {
+                    "[通话]".to_string()
+                } else {
+                    text
+                },
+                media: None,
+                sender_prefix,
+            }
+        }
+        // Location share.
+        48 => ParsedMessage {
+            kind: MessageKind::Text,
+            text: readable_from_xml(body_str),
+            media: None,
+            sender_prefix,
+        },
+        // Personal contact card.
+        42 => {
+            let nickname = xml_attr(body_str, "msg", "nickname")
+                .or_else(|| xml_attr(body_str, "card", "nickname"))
+                .filter(|s| !s.trim().is_empty());
+            let text = nickname.map_or_else(|| "[名片]".to_string(), |n| format!("[名片] {n}"));
+            ParsedMessage {
+                kind: MessageKind::Text,
+                text,
+                media: None,
+                sender_prefix,
+            }
+        }
+        // WeChat emits type 11000 as an empty system/placeholder row.
+        11000 => ParsedMessage {
+            kind: MessageKind::System,
+            text: if body_str.trim().is_empty() {
+                "[系统消息]".to_string()
+            } else {
+                readable_from_xml(body_str)
+            },
+            media: None,
+            sender_prefix,
+        },
         T_SYS => {
             let text = if body_str.contains("<sysmsg") {
                 let stype = xml_attr(body_str, "sysmsg", "type").unwrap_or_default();
@@ -573,14 +815,14 @@ pub fn parse_message_detail(
     }
 }
 
-fn parse_appmsg(
-    xml: &str,
-    pinfo: &PackedInfo,
-    sender_prefix: Option<String>,
-) -> ParsedMessage {
+fn parse_appmsg(xml: &str, pinfo: &PackedInfo, sender_prefix: Option<String>) -> ParsedMessage {
     let app_section = xml
         .find("<appmsg")
-        .and_then(|start| xml[start..].rfind("</appmsg>").map(|end| &xml[start..start + end + 9]))
+        .and_then(|start| {
+            xml[start..]
+                .rfind("</appmsg>")
+                .map(|end| &xml[start..start + end + 9])
+        })
         .unwrap_or(xml);
 
     let title = xml_tag_text(app_section, "title")
@@ -601,16 +843,20 @@ fn parse_appmsg(
                     .map(|e| &app_section[s..s + e + 11])
             })
             .unwrap_or("");
-        let refer_sender = xml_tag_text(refer_section, "displayname").unwrap_or_default();
-        let refer_content = xml_tag_text(refer_section, "content").unwrap_or_default();
-        let text = if !refer_content.is_empty() {
-            if !refer_sender.is_empty() {
-                format!("{reply_text}\n> {refer_sender}: {refer_content}")
+        let (refer_sender, refer_preview) = quote_refer_preview(refer_section, 1);
+        let text = if !refer_preview.is_empty() {
+            let reply = if reply_text.trim().is_empty() {
+                "[引用消息]".to_string()
             } else {
-                format!("{reply_text}\n> {refer_content}")
+                collapse_text(&reply_text, 1000)
+            };
+            if refer_sender.is_empty() {
+                format!("{reply}\n> {refer_preview}")
+            } else {
+                format!("{reply}\n> {refer_sender}: {refer_preview}")
             }
-        } else if !reply_text.is_empty() {
-            reply_text
+        } else if !reply_text.trim().is_empty() {
+            collapse_text(&reply_text, 1000)
         } else {
             "[引用消息]".to_string()
         };
@@ -628,8 +874,8 @@ fn parse_appmsg(
             .filter(|s| !s.is_empty())
             .or_else(|| title.clone())
             .unwrap_or_else(|| "未知文件".to_string());
-        let size_bytes = xml_tag_text(app_section, "totallen")
-            .and_then(|s| s.trim().parse::<u64>().ok());
+        let size_bytes =
+            xml_tag_text(app_section, "totallen").and_then(|s| s.trim().parse::<u64>().ok());
         let md5 = pinfo
             .file_md5
             .clone()
@@ -662,8 +908,8 @@ fn parse_appmsg(
         };
     }
 
-    // Other appmsg (links, mini-programs, red packets, transfers)
-    let text = title.unwrap_or_else(|| readable_from_xml(xml));
+    // Links, mini-programs, red packets, transfers, channels, etc.
+    let text = summarize_appmsg(app_section, 0);
     ParsedMessage {
         kind: MessageKind::Text,
         text,
@@ -759,13 +1005,62 @@ mod tests {
     }
 
     #[test]
+    fn nested_quote_payloads_never_leak_raw_xml() {
+        // Quoted image: nested XML is entity-escaped in the outer payload.
+        let quote_image = r#"<msg><appmsg><title>看这张图</title><type>57</type><refermsg><type>3</type><displayname>Bob</displayname><content>&lt;?xml version="1.0"?&gt;&lt;msg&gt;&lt;img md5="0123456789abcdef0123456789abcdef" /&gt;&lt;/msg&gt;</content></refermsg></appmsg></msg>"#;
+        let parsed = parse_message_detail(i64::from(T_APPMSG), quote_image.as_bytes(), None);
+        assert_eq!(parsed.kind, MessageKind::Quote);
+        assert_eq!(parsed.text, "看这张图\n> Bob: [图片]");
+        assert!(!parsed.text.contains('<'));
+
+        // Quoted link inside a quote: the nested <appmsg><title> must be extracted.
+        let quote_link = r#"<msg><appmsg><title>同感</title><type>57</type><refermsg><type>49</type><displayname>Alice</displayname><content>&lt;msg&gt;&lt;appmsg&gt;&lt;title&gt;一篇好文章&lt;/title&gt;&lt;type&gt;5&lt;/type&gt;&lt;/appmsg&gt;&lt;/msg&gt;</content></refermsg></appmsg></msg>"#;
+        let parsed = parse_message_detail(i64::from(T_APPMSG), quote_link.as_bytes(), None);
+        assert_eq!(parsed.text, "同感\n> Alice: [链接] 一篇好文章");
+        assert!(!parsed.text.contains('<'));
+
+        // A nested quote (quote of a quote) is summarized instead of dumping its XML.
+        let nested_quote = r#"<msg><appmsg><title>哈哈哈</title><type>57</type><refermsg><type>49</type><displayname>Carol</displayname><content>&lt;msg&gt;&lt;appmsg&gt;&lt;title&gt;原话&lt;/title&gt;&lt;type&gt;57&lt;/type&gt;&lt;refermsg&gt;&lt;type&gt;1&lt;/type&gt;&lt;displayname&gt;Dave&lt;/displayname&gt;&lt;content&gt;底层文本&lt;/content&gt;&lt;/refermsg&gt;&lt;/appmsg&gt;&lt;/msg&gt;</content></refermsg></appmsg></msg>"#;
+        let parsed = parse_message_detail(i64::from(T_APPMSG), nested_quote.as_bytes(), None);
+        assert!(!parsed.text.contains("<?xml"));
+        assert!(!parsed.text.contains("<msg>"));
+        assert!(parsed.text.contains("底层文本"));
+    }
+
+    #[test]
+    fn contact_card_call_location_and_placeholder_types() {
+        let card =
+            r#"<msg bigheadimgurl="" username="v3_abc@stranger" nickname="萤火序" alias="" />"#;
+        let parsed = parse_message_detail(42, card.as_bytes(), None);
+        assert_eq!(parsed.kind, MessageKind::Text);
+        assert_eq!(parsed.text, "[名片] 萤火序");
+
+        let call = r#"<voipmsg type="VoIPBubbleMsg"><VoIPBubbleMsg><msg><![CDATA[通话时长 03:07]]></msg><roomkey>0</roomkey></VoIPBubbleMsg></voipmsg>"#;
+        let parsed = parse_message_detail(50, call.as_bytes(), None);
+        assert_eq!(parsed.kind, MessageKind::System);
+        assert_eq!(parsed.text, "[通话] 通话时长 03:07");
+
+        let location = r#"<msg><location x="22.7" y="113.3" label="广东省佛山市..." poiname="碧桂园凤凰湾·右里苑" /></msg>"#;
+        let parsed = parse_message_detail(48, location.as_bytes(), None);
+        assert_eq!(parsed.kind, MessageKind::Text);
+        assert_eq!(parsed.text, "[位置] 碧桂园凤凰湾·右里苑");
+
+        let empty = parse_message_detail(11000, b"", None);
+        assert_eq!(empty.kind, MessageKind::System);
+        assert_eq!(empty.text, "[系统消息]");
+    }
+
+    #[test]
     fn voice_file_emoji_and_system_messages() {
         // Voice with packed transcript
         let voice_inner = encode_pb_bytes(2, "晚上一起吃饭".as_bytes());
         let voice_packed = encode_pb_bytes(5, &voice_inner);
         let voice_xml = r#"<msg><voicemsg voicelength="3200" voiceformat="4" /></msg>"#;
-        let (kind, text, media) =
-            parse_message(i64::from(T_VOICE), voice_xml.as_bytes(), Some(&voice_packed));
+        let (kind, text, media) = parse_message(
+            i64::from(T_VOICE),
+            voice_xml.as_bytes(),
+            Some(&voice_packed),
+        );
         assert_eq!(kind, MessageKind::Voice);
         assert_eq!(text, "晚上一起吃饭");
         assert_eq!(media.unwrap().kind, MediaKind::Voice);

@@ -32,15 +32,19 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    use crate::backend::{SessionMessagePage, SessionPageKind};
     use mosu_agent::LANE_COLORS;
     use mosu_index::IndexStore;
     use mosu_model::{
         ChatDataSource, Contact, MediaRef, Message as ChatMessage, MessageKind, MessageQuery,
-        ResolvedMedia, Result, Session, SessionKind, SourceKind,
+        ResolvedMedia, Result, SearchHit, Session, SessionKind, SourceKind,
     };
 
     use crate::demo;
-    use crate::state::{Message, MosuApp, NavTab, SourceFilter, build_sample_branch_tree};
+    use crate::state::{
+        Message, MosuApp, NavTab, SourceFilter, build_sample_branch_tree, builtin_emoji_tokens,
+        strip_builtin_emoji_tokens,
+    };
     use crate::theme::{DesignTokens, ThemeMode, hex_color};
     use crate::views::agent::layout_branch_tree;
 
@@ -51,10 +55,8 @@ mod tests {
     impl TempWorkDir {
         fn new(tag: &str) -> Self {
             let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir().join(format!(
-                "mosu_gui_test_{tag}_{}_{seq}",
-                std::process::id()
-            ));
+            let dir = std::env::temp_dir()
+                .join(format!("mosu_gui_test_{tag}_{}_{seq}", std::process::id()));
             std::fs::create_dir_all(&dir).expect("create temp dir");
             Self(dir)
         }
@@ -239,7 +241,10 @@ mod tests {
     fn demo_masker_preserves_length_structure_and_tags() {
         // Disabled -> exact passthrough
         assert_eq!(demo::mask_name("张伟", false), "张伟");
-        assert_eq!(demo::mask_path("/home/alice/unified.db", false), "/home/alice/unified.db");
+        assert_eq!(
+            demo::mask_path("/home/alice/unified.db", false),
+            "/home/alice/unified.db"
+        );
         assert_eq!(demo::mask_content("喝咖啡 [旺柴]", false), "喝咖啡 [旺柴]");
 
         // Equal-length deterministic name redaction
@@ -288,6 +293,63 @@ mod tests {
         let before_demo = app.demo_mode;
         let _ = app.update(Message::ToggleDemoMode);
         assert_eq!(app.demo_mode, !before_demo);
+    }
+
+    #[test]
+    fn builtin_emoji_token_extraction_and_stripping() {
+        let content = "好玩[旺柴] [图片] [礼物]";
+        let tokens = builtin_emoji_tokens(content);
+        assert_eq!(tokens, vec!["旺柴".to_string(), "礼物".to_string()]);
+        let known: std::collections::HashSet<String> = tokens.into_iter().collect();
+        assert_eq!(strip_builtin_emoji_tokens(content, &known), "好玩 [图片] ");
+    }
+
+    #[test]
+    fn browse_pagination_and_search_jump_state() {
+        let tmp = TempWorkDir::new("browse_state");
+        let mut app = MosuApp::with_paths(tmp.db_path(), tmp.runs_dir());
+        app.selected_session_id = Some("wxid_alice".into());
+        app.session_message_total = 60;
+        app.session_messages = vec![browse_message("wx_3", 3), browse_message("wx_4", 4)];
+
+        let page = SessionMessagePage {
+            session_id: "wxid_alice".into(),
+            messages: vec![browse_message("wx_1", 1), browse_message("wx_2", 2)],
+            total: 60,
+            kind: SessionPageKind::Older,
+        };
+        let _ = app.update(Message::SessionMessagesLoaded(Box::new(page)));
+        let ids: Vec<&str> = app.session_messages.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["wx_1", "wx_2", "wx_3", "wx_4"]);
+        assert_eq!(app.session_message_total, 60);
+
+        let hit = SearchHit {
+            message: browse_message("wx_4", 4),
+            snippet: None,
+            score: None,
+        };
+        let _ = app.update(Message::OpenSearchHit(Box::new(hit)));
+        assert_eq!(app.active_tab, NavTab::Browse);
+        assert_eq!(app.selected_session_id.as_deref(), Some("wxid_alice"));
+        assert_eq!(app.highlighted_message_id.as_deref(), Some("wx_4"));
+        assert!(app.session_messages.is_empty());
+        assert!(app.session_messages_loading);
+    }
+
+    fn browse_message(id: &str, minute: i64) -> ChatMessage {
+        ChatMessage {
+            id: id.into(),
+            session_id: "wxid_alice".into(),
+            source: SourceKind::WeChat,
+            kind: MessageKind::Text,
+            timestamp_ms: 1_740_000_000_000 + minute * 60_000,
+            is_self: false,
+            sender_id: "wxid_alice".into(),
+            sender_name: "爱丽丝".into(),
+            content: format!("message {id}"),
+            media: None,
+            raw_type: 1,
+        }
     }
 
     #[test]
@@ -440,11 +502,17 @@ mod tests {
         let cfg = crate::backend::GuiConfig::load_from(&cfg_path).expect("load config");
         assert_eq!(cfg.db_path.as_deref(), Some("/data/wechat"));
         assert_eq!(cfg.qqnt_db_path.as_deref(), Some("/data/nt_msg.db"));
-        assert_eq!(cfg.extra.get("custom_cli_flag"), Some(&serde_json::json!(true)));
+        assert_eq!(
+            cfg.extra.get("custom_cli_flag"),
+            Some(&serde_json::json!(true))
+        );
         let llm = cfg.llm.as_ref().expect("llm section");
         assert_eq!(llm.protocol, mosu_agent::ApiProtocol::AnthropicMessages);
         assert_eq!(llm.bot_model.as_deref(), Some("gpt-4o-mini"));
-        assert_eq!(llm.extra.get("legacy_llm_opt"), Some(&serde_json::json!(42)));
+        assert_eq!(
+            llm.extra.get("legacy_llm_opt"),
+            Some(&serde_json::json!(42))
+        );
 
         let saved_path = tmp.0.join("saved.json");
         cfg.save_to(&saved_path).expect("save config");
@@ -518,15 +586,22 @@ mod tests {
 
         let export_dir = tmp.0.join("exports");
         let _ = app.update(Message::ExportDirChanged(export_dir.display().to_string()));
-        let _ = app.update(Message::ExportFormatChanged(mosu_analytics::ExportFormat::Html));
+        let _ = app.update(Message::ExportFormatChanged(
+            mosu_analytics::ExportFormat::Html,
+        ));
         let _ = app.update(Message::StartExportCenter);
         let status = app.export_status.as_deref().unwrap_or("");
-        assert!(status.contains("已导出 3 条消息"), "unexpected status: {status}");
+        assert!(
+            status.contains("已导出 3 条消息"),
+            "unexpected status: {status}"
+        );
         assert!(export_dir.join("mosu_全部会话.html").exists());
 
         // Incremental export creates .mosu_export_state.json
         let _ = app.update(Message::ToggleExportIncremental);
-        let _ = app.update(Message::ExportFormatChanged(mosu_analytics::ExportFormat::Json));
+        let _ = app.update(Message::ExportFormatChanged(
+            mosu_analytics::ExportFormat::Json,
+        ));
         let _ = app.update(Message::StartExportCenter);
         assert!(export_dir.join(".mosu_export_state.json").exists());
         assert!(export_dir.join("mosu_全部会话.json").exists());

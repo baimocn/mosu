@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use mosu_agent::{
     AgentEngine, AgentToolBox, ApiProtocol, AskOptions, DetectedModel, OpenAiAgentLlm, RunRecord,
@@ -16,7 +16,7 @@ use mosu_bot::{
     load_corpus_from_str,
 };
 use mosu_index::{IndexStore, IngestStats, ReadOnlySqlSandbox};
-use mosu_model::{Message as ChatMessage, Moment, MomentComment, SourceKind};
+use mosu_model::{MediaRef, Message as ChatMessage, Moment, MomentComment, SourceKind};
 use mosu_source_qqnt::{QqNtConfig, QqNtDataSource};
 use mosu_source_wechat::{WeChatConfig, WeChatDataSource};
 use serde::{Deserialize, Serialize};
@@ -33,6 +33,26 @@ pub const DEFAULT_INDEX_FILE_NAME: &str = "index.db";
 
 /// Legacy unified SQLite index file name kept for backward compatibility.
 pub const LEGACY_INDEX_FILE_NAME: &str = "unified.db";
+
+/// How a message page should be merged into the GUI state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionPageKind {
+    /// Replace the stream with the latest page.
+    Latest,
+    /// Prepend an older page before the currently displayed messages.
+    Older,
+    /// Replace the stream with a window centered on a search hit.
+    Context,
+}
+
+/// One asynchronous page of messages loaded from `unified_messages`.
+#[derive(Debug, Clone)]
+pub struct SessionMessagePage {
+    pub session_id: String,
+    pub messages: Vec<ChatMessage>,
+    pub total: usize,
+    pub kind: SessionPageKind,
+}
 
 /// LLM configuration section stored under `"llm"` in `~/.mosu/config.json`.
 ///
@@ -153,10 +173,7 @@ impl GuiConfig {
     /// Hydrates snake_case fields from legacy Python `config.json` (`accounts[current]`, `llm.baseUrl`).
     fn hydrate_legacy_v1_fields(&mut self) {
         if let Some(current) = self.extra.get("current").and_then(|v| v.as_str())
-            && let Some(acc) = self
-                .extra
-                .get("accounts")
-                .and_then(|v| v.get(current))
+            && let Some(acc) = self.extra.get("accounts").and_then(|v| v.get(current))
         {
             if self.db_path.is_none()
                 && let Some(p) = acc.get("dbPath").and_then(|v| v.as_str())
@@ -201,7 +218,8 @@ impl GuiConfig {
         {
             fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {e}"))?;
         }
-        let body = serde_json::to_string_pretty(self).map_err(|e| format!("序列化配置失败: {e}"))?;
+        let body =
+            serde_json::to_string_pretty(self).map_err(|e| format!("序列化配置失败: {e}"))?;
         let tmp = path.with_extension("json.tmp");
         fs::write(&tmp, format!("{body}\n")).map_err(|e| format!("写入临时配置失败: {e}"))?;
         fs::rename(&tmp, path).map_err(|e| format!("保存 config.json 失败: {e}"))?;
@@ -256,8 +274,7 @@ pub async fn ask_agent_live_async(
     let collect = collect_model.trim().to_string();
     if url.is_empty() || key.is_empty() || collect.is_empty() {
         return Err(
-            "请先在「系统设置」中配置 Base URL、API Key 并指定「IM 管家取证模型」。"
-                .to_string(),
+            "请先在「系统设置」中配置 Base URL、API Key 并指定「IM 管家取证模型」。".to_string(),
         );
     }
     if !db_path.exists() {
@@ -267,9 +284,8 @@ pub async fn ask_agent_live_async(
         ));
     }
 
-    let toolbox = Arc::new(
-        AgentToolBox::open(&db_path).map_err(|e| format!("打开只读取证沙箱失败: {e}"))?,
-    );
+    let toolbox =
+        Arc::new(AgentToolBox::open(&db_path).map_err(|e| format!("打开只读取证沙箱失败: {e}"))?);
     let collect_llm = Arc::new(OpenAiAgentLlm::new(&url, &key, &collect));
 
     let mut engine =
@@ -408,8 +424,7 @@ pub async fn sync_wechat_source_async(
         if !img_key_hex.trim().is_empty() {
             cfg = cfg.with_img_key_hex(img_key_hex.trim());
         }
-        let source =
-            WeChatDataSource::open(cfg).map_err(|e| format!("打开微信数据源失败: {e}"))?;
+        let source = WeChatDataSource::open(cfg).map_err(|e| format!("打开微信数据源失败: {e}"))?;
         let mut store =
             IndexStore::open(&index_path).map_err(|e| format!("打开统一索引失败: {e}"))?;
         let stats = store
@@ -450,8 +465,8 @@ pub fn inspect_qqnt_db(db_path: &str, key_text: &str) -> Result<String, String> 
 
     let trimmed_key = key_text.trim();
     if !trimmed_key.is_empty() {
-        let report =
-            mosu_source_qqnt::verify(path, trimmed_key).map_err(|e| format!("密钥验真失败: {e}"))?;
+        let report = mosu_source_qqnt::verify(path, trimmed_key)
+            .map_err(|e| format!("密钥验真失败: {e}"))?;
         summary.push_str(&format!(
             " | 密钥验真: {} (mac_ok={}, header_ok={})",
             if report.valid { "通过" } else { "不匹配" },
@@ -544,6 +559,147 @@ pub fn load_moments_from_db(db_path: &Path) -> Vec<Moment> {
         });
     }
     out
+}
+
+/// Loads a page of messages for a session from the unified index in a background thread.
+pub async fn load_session_messages_async(
+    db_path: PathBuf,
+    session_id: String,
+    offset: usize,
+    limit: usize,
+    kind: SessionPageKind,
+) -> Result<SessionMessagePage, String> {
+    tokio::task::spawn_blocking(move || {
+        let store =
+            IndexStore::open_readonly(&db_path).map_err(|e| format!("打开只读索引失败: {e}"))?;
+        let total = store
+            .count_messages_for_session(SourceKind::WeChat, &session_id)
+            .map_err(|e| format!("统计会话消息失败: {e}"))?;
+        let messages = store
+            .messages_for_session(SourceKind::WeChat, &session_id, limit, offset)
+            .map_err(|e| format!("读取会话消息失败: {e}"))?;
+        Ok(SessionMessagePage {
+            session_id,
+            messages,
+            total,
+            kind,
+        })
+    })
+    .await
+    .map_err(|e| format!("消息加载任务异常: {e}"))?
+}
+
+/// Loads a window around a search hit so the browse view can jump to its context.
+pub async fn load_message_context_async(
+    db_path: PathBuf,
+    session_id: String,
+    message_id: String,
+    before: usize,
+    after: usize,
+) -> Result<SessionMessagePage, String> {
+    tokio::task::spawn_blocking(move || {
+        let store =
+            IndexStore::open_readonly(&db_path).map_err(|e| format!("打开只读索引失败: {e}"))?;
+        let total = store
+            .count_messages_for_session(SourceKind::WeChat, &session_id)
+            .map_err(|e| format!("统计会话消息失败: {e}"))?;
+        let messages = store
+            .messages_around(SourceKind::WeChat, &session_id, &message_id, before, after)
+            .map_err(|e| format!("读取消息上下文失败: {e}"))?;
+        Ok(SessionMessagePage {
+            session_id,
+            messages,
+            total,
+            kind: SessionPageKind::Context,
+        })
+    })
+    .await
+    .map_err(|e| format!("消息上下文任务异常: {e}"))?
+}
+
+/// Resolves a WeChat media reference (image / emoticon / voice / file) to raw bytes.
+pub async fn resolve_media_bytes_async(media: MediaRef) -> Result<Vec<u8>, String> {
+    tokio::task::spawn_blocking(move || {
+        let source = configured_wechat_source()?;
+        let resolved = source
+            .resolve_media(&media)
+            .map_err(|e| format!("解密媒体失败: {e}"))?;
+        Ok(resolved.bytes)
+    })
+    .await
+    .map_err(|e| format!("媒体加载任务异常: {e}"))?
+}
+
+/// Resolves a batch of built-in `[name]` WeChat emoji tiles with one media-store scan.
+pub async fn resolve_builtin_emoticons_async(
+    names: Vec<String>,
+) -> Vec<(String, Result<Vec<u8>, String>)> {
+    let names_for_error = names.clone();
+    tokio::task::spawn_blocking(move || {
+        let source = match configured_wechat_source() {
+            Ok(source) => source,
+            Err(error) => {
+                return names
+                    .into_iter()
+                    .map(|name| (name, Err(error.clone())))
+                    .collect();
+            }
+        };
+        names
+            .into_iter()
+            .map(|name| {
+                let result = source
+                    .resolve_builtin_emoticon(&name)
+                    .map(|resolved| resolved.bytes)
+                    .map_err(|e| format!("解密内置表情失败: {e}"));
+                (name, result)
+            })
+            .collect()
+    })
+    .await
+    .unwrap_or_else(|error| {
+        let message = format!("内置表情加载任务异常: {error}");
+        names_for_error
+            .into_iter()
+            .map(|name| (name, Err(message.clone())))
+            .collect()
+    })
+}
+
+fn configured_wechat_source() -> Result<Arc<WeChatDataSource>, String> {
+    static SOURCE: OnceLock<Mutex<Option<Arc<WeChatDataSource>>>> = OnceLock::new();
+    let cache = SOURCE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some(source) = guard.as_ref()
+    {
+        return Ok(Arc::clone(source));
+    }
+    let source = Arc::new(open_configured_wechat_source()?);
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some(Arc::clone(&source));
+    }
+    Ok(source)
+}
+
+fn open_configured_wechat_source() -> Result<WeChatDataSource, String> {
+    let config_path = default_config_path();
+    let cfg = GuiConfig::load_from(&config_path).unwrap_or_default();
+    let data_dir = cfg
+        .db_path
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "config.json 未配置微信数据目录".to_string())?;
+    let mut wc_cfg = WeChatConfig::new(data_dir.trim());
+    if let Some(key) = cfg
+        .key_hex
+        .or(cfg.passphrase)
+        .filter(|s| !s.trim().is_empty())
+    {
+        wc_cfg = wc_cfg.with_db_key(key.trim());
+    }
+    if let Some(img_key) = cfg.img_key_hex.filter(|s| !s.trim().is_empty()) {
+        wc_cfg = wc_cfg.with_img_key_hex(img_key.trim());
+    }
+    WeChatDataSource::open(wc_cfg).map_err(|e| format!("打开微信数据源失败: {e}"))
 }
 
 /// Exports messages for a specific session (or `"__all__"`) with optional incremental `ExportState`.
