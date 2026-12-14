@@ -9,8 +9,8 @@ use std::time::Instant;
 use chrono::{Local, TimeZone};
 use iced::{Element, Task, Theme};
 use mosu_agent::{
-    BranchState, BranchTree, ContractEvaluationInput, ContractReport, EndpointConfig,
-    EndpointModelEntry, EvidenceItem, EvidenceScope, EvidenceSource, ModelCatalog,
+    ApiProtocol, BranchState, BranchTree, ContractEvaluationInput, ContractReport, DetectedModel,
+    EndpointConfig, EndpointModelEntry, EvidenceItem, EvidenceScope, EvidenceSource, ModelCatalog,
     NumberAuditReport, RunRecord, RunStore, RunSummary, StageModelRouting, StageModelSpec,
     audit_numbers, build_catalog, default_runs_dir, evaluate_contract,
 };
@@ -20,17 +20,18 @@ use mosu_analytics::{
     WeekdayBucket, build_user_profile, export_messages, score_texts,
 };
 use mosu_bot::{
-    CheckResult, Persona, StyleChecker, StyleRetriever, load_corpus_from_str,
+    BotReply, CheckResult, Persona, StyleChecker, StyleRetriever, load_corpus_from_str,
 };
 use mosu_channels::{is_alive, redact_secrets};
 use mosu_index::{IndexStore, ReadOnlySqlSandbox, SqlQueryResult};
 use mosu_model::{
-    Message as ChatMessage, MessageKind, SearchQuery, SearchResult, Session, SessionKind,
-    SourceKind,
+    Message as ChatMessage, MessageKind, Moment, MomentComment, SearchQuery, SearchResult, Session,
+    SessionKind, SourceKind,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::backend::{self, GuiConfig, SourceSyncResult};
 use crate::demo;
 use crate::theme::ThemeMode;
 use crate::views;
@@ -38,28 +39,36 @@ use crate::views;
 /// Default page size for message stream pagination in Browse view.
 pub const DEFAULT_BROWSE_PAGE_SIZE: usize = 30;
 
-/// Primary navigation tabs for the 7 native desktop views.
+/// Primary navigation tabs for the 11 native desktop views.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum NavTab {
     #[default]
     Home,
+    DataCenter,
     Browse,
+    Moments,
     Search,
     Analytics,
+    Export,
     Agent,
     BotChannel,
+    Mcp,
     Settings,
 }
 
 impl NavTab {
-    /// All 7 tabs in sidebar display order.
-    pub const ALL: [Self; 7] = [
+    /// All 11 tabs in sidebar display order.
+    pub const ALL: [Self; 11] = [
         Self::Home,
+        Self::DataCenter,
         Self::Browse,
+        Self::Moments,
         Self::Search,
         Self::Analytics,
+        Self::Export,
         Self::Agent,
         Self::BotChannel,
+        Self::Mcp,
         Self::Settings,
     ];
 
@@ -68,11 +77,15 @@ impl NavTab {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Home => "总览首页",
+            Self::DataCenter => "数据接入",
             Self::Browse => "聊天浏览",
+            Self::Moments => "朋友圈",
             Self::Search => "全文检索",
             Self::Analytics => "数据分析",
+            Self::Export => "导出中心",
             Self::Agent => "IM 管家",
             Self::BotChannel => "分身与通道",
+            Self::Mcp => "MCP 接入",
             Self::Settings => "系统设置",
         }
     }
@@ -82,11 +95,15 @@ impl NavTab {
     pub const fn badge(self) -> &'static str {
         match self {
             Self::Home => "HM",
+            Self::DataCenter => "DC",
             Self::Browse => "IM",
+            Self::Moments => "MM",
             Self::Search => "FT",
             Self::Analytics => "AN",
+            Self::Export => "EX",
             Self::Agent => "AI",
             Self::BotChannel => "BT",
+            Self::Mcp => "MC",
             Self::Settings => "CF",
         }
     }
@@ -135,6 +152,7 @@ pub struct LoadedSnapshot {
     pub top_keywords: Vec<KeywordCount>,
     pub sentiment_summary: SentimentSummary,
     pub user_profile: Option<UserProfile>,
+    pub moments: Vec<Moment>,
     pub run_summaries: Vec<RunSummary>,
     pub status_message: String,
 }
@@ -166,6 +184,7 @@ pub enum Message {
     // IM Butler Agent view
     AgentQuestionChanged(String),
     AskAgent,
+    AgentCompleted(Result<Box<RunRecord>, String>),
     SqlInputChanged(String),
     ExecuteSql,
     SelectSqlPreset(String),
@@ -178,13 +197,45 @@ pub enum Message {
     BotDraftChanged(String),
     RunBotStyleCheck,
     SendBotTestMessage,
+    AskBotLive,
+    BotLiveCompleted(Result<BotReply, String>),
     RefreshChannelStatus,
 
-    // Settings view
+    // Data Center view (WeChat & QQ NT onboarding)
+    WeChatKeyChanged(String),
+    WeChatImgKeyChanged(String),
+    ScanWeChatDirs,
+    SelectScannedWeChatDir(String),
+    SyncWeChat,
+    QqNtKeyChanged(String),
+    ScanQqNtDbs,
+    SelectScannedQqNtDb(String),
+    InspectQqNtDb,
+    SyncQqNt,
+    SourceSynced(Result<SourceSyncResult, String>),
+
+    // Export Center view
+    ExportSessionChanged(String),
+    ExportFormatChanged(ExportFormat),
+    ExportDirChanged(String),
+    ToggleExportIncremental,
+    StartExportCenter,
+
+    // Settings view (dsh model integration & config persistence)
     WeChatPathChanged(String),
     QqNtPathChanged(String),
     CollectModelChanged(String),
     WriteModelChanged(String),
+    BotModelChanged(String),
+    LlmBaseUrlChanged(String),
+    LlmApiKeyChanged(String),
+    LlmProtocolChanged(ApiProtocol),
+    DetectModels,
+    ModelsDetected(Result<Vec<DetectedModel>, String>),
+    AssignCollectModel(String),
+    AssignWriteModel(String),
+    AssignBotModel(String),
+    SaveConfig,
     ApplyStageRouting,
 }
 
@@ -227,6 +278,8 @@ pub struct MosuApp {
     // IM Butler Agent
     pub agent_question: String,
     pub agent_answer: String,
+    pub agent_loading: bool,
+    pub agent_error: Option<String>,
     pub sql_input: String,
     pub sql_result: Option<SqlQueryResult>,
     pub sql_error: Option<String>,
@@ -242,19 +295,49 @@ pub struct MosuApp {
     pub bot_draft_reply: String,
     pub bot_check_result: Option<CheckResult>,
     pub bot_chat_log: Vec<(String, String, bool)>,
+    pub bot_loading: bool,
+    pub bot_error: Option<String>,
     pub ilink_alive: bool,
     pub ilink_heartbeat_path: String,
     pub dispatch_state: String,
     pub dispatch_endpoint: String,
     pub dispatch_recent_logs: Vec<String>,
 
-    // Settings
+    // Data Center (WeChat & QQ NT)
+    pub wechat_key_input: String,
+    pub wechat_img_key_input: String,
+    pub wechat_scanned_dirs: Vec<PathBuf>,
+    pub wechat_syncing: bool,
+    pub wechat_sync_status: Option<String>,
+    pub qqnt_key_input: String,
+    pub qqnt_scanned_dbs: Vec<PathBuf>,
+    pub qqnt_inspect_status: Option<String>,
+    pub qqnt_syncing: bool,
+    pub qqnt_sync_status: Option<String>,
+
+    // Moments & Export Center
+    pub moments: Vec<Moment>,
+    pub export_session_id: String,
+    pub export_format: ExportFormat,
+    pub export_dir_input: String,
+    pub export_incremental: bool,
+
+    // Settings & dsh model config
+    pub config_path: PathBuf,
     pub wechat_data_path: String,
     pub qqnt_data_path: String,
     pub model_catalog: ModelCatalog,
     pub stage_routing: StageModelRouting,
     pub collect_model_input: String,
     pub write_model_input: String,
+    pub bot_model_input: String,
+    pub llm_base_url: String,
+    pub llm_api_key: String,
+    pub llm_protocol: ApiProtocol,
+    pub detected_models: Vec<DetectedModel>,
+    pub detecting_models: bool,
+    pub detect_status: Option<String>,
+    pub settings_save_status: Option<String>,
 }
 
 impl Default for MosuApp {
@@ -287,6 +370,10 @@ impl MosuApp {
         let demo_mode = demo::is_demo_env_enabled();
         let snapshot = load_snapshot(&db_path, &runs_dir);
 
+        let config_path = backend::default_config_path();
+        let loaded_cfg = GuiConfig::load_from(&config_path).unwrap_or_default();
+        let llm_cfg = loaded_cfg.llm.clone().unwrap_or_default();
+
         let selected_session_id = snapshot.sessions.first().map(|s| s.id.clone());
         let branch_tree = build_sample_branch_tree();
         let (number_audit, contract_report) = build_sample_audit_and_contract(&branch_tree);
@@ -294,13 +381,52 @@ impl MosuApp {
         let ilink_hb = default_ilink_heartbeat_path();
         let ilink_alive = is_alive(&ilink_hb, 60);
 
-        let model_catalog = build_default_model_catalog();
-        let collect_model = "deepseek-chat".to_string();
-        let write_model = "claude-sonnet-4".to_string();
+        let llm_base_url = llm_cfg.base_url.unwrap_or_default();
+        let llm_api_key = llm_cfg.api_key.unwrap_or_default();
+        let llm_protocol = llm_cfg.protocol;
+        let detected_models = llm_cfg.detected_models;
+
+        let collect_model = llm_cfg
+            .model
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "deepseek-chat".to_string());
+        let write_model = llm_cfg
+            .write_model
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "claude-sonnet-4".to_string());
+        let bot_model = llm_cfg
+            .bot_model
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| collect_model.clone());
+
+        let model_catalog = if detected_models.is_empty() {
+            build_default_model_catalog()
+        } else {
+            build_catalog_from_detected(&detected_models, !llm_api_key.trim().is_empty())
+        };
+
         let stage_routing = StageModelRouting::dual_stage(
             StageModelSpec::new(&collect_model),
             StageModelSpec::new(&write_model),
         );
+
+        let wechat_data_path = loaded_cfg
+            .db_path
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(default_wechat_dir);
+        let wechat_key_input = loaded_cfg
+            .key_hex
+            .or(loaded_cfg.passphrase)
+            .unwrap_or_default();
+        let wechat_img_key_input = loaded_cfg.img_key_hex.unwrap_or_default();
+
+        let qqnt_data_path = loaded_cfg
+            .qqnt_db_path
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(default_qqnt_dir);
+        let qqnt_key_input = loaded_cfg.qqnt_key.unwrap_or_default();
+
+        let export_dir_input = default_mosu_home().join("exports").display().to_string();
 
         let mut app = Self {
             active_tab: NavTab::Home,
@@ -329,6 +455,8 @@ impl MosuApp {
             export_status: None,
             agent_question: "帮我统计微信和 QQ NT 的消息分布，并分析深夜活跃规律".to_string(),
             agent_answer: "已完成全库只读核查：当前索引包含跨平台消息与会话，已通过数字出处审计与五环节契约校验。你可以在下方直接运行任意只读 SQL 查验原始数据。".to_string(),
+            agent_loading: false,
+            agent_error: None,
             sql_input: "SELECT source, COUNT(*) AS msg_count FROM unified_messages GROUP BY source ORDER BY msg_count DESC".to_string(),
             sql_result: None,
             sql_error: None,
@@ -345,6 +473,8 @@ impl MosuApp {
                 ("对方".to_string(), "周末有空出来喝咖啡吗".to_string(), true),
                 ("数字分身".to_string(), "行呀 周六下午应该都有空".to_string(), true),
             ],
+            bot_loading: false,
+            bot_error: None,
             ilink_alive,
             ilink_heartbeat_path: ilink_hb.display().to_string(),
             dispatch_state: "Idle".to_string(),
@@ -353,12 +483,36 @@ impl MosuApp {
                 redact_secrets("[seq=1] dispatch coordinator ready on 127.0.0.1:18790", &[]),
                 redact_secrets("[seq=2] ilink channel isolated from IM butler db", &[]),
             ],
-            wechat_data_path: default_wechat_dir(),
-            qqnt_data_path: default_qqnt_dir(),
+            wechat_key_input,
+            wechat_img_key_input,
+            wechat_scanned_dirs: Vec::new(),
+            wechat_syncing: false,
+            wechat_sync_status: None,
+            qqnt_key_input,
+            qqnt_scanned_dbs: Vec::new(),
+            qqnt_inspect_status: None,
+            qqnt_syncing: false,
+            qqnt_sync_status: None,
+            moments: snapshot.moments,
+            export_session_id: "__all__".to_string(),
+            export_format: ExportFormat::Html,
+            export_dir_input,
+            export_incremental: false,
+            config_path,
+            wechat_data_path,
+            qqnt_data_path,
             model_catalog,
             stage_routing,
             collect_model_input: collect_model,
             write_model_input: write_model,
+            bot_model_input: bot_model,
+            llm_base_url,
+            llm_api_key,
+            llm_protocol,
+            detected_models,
+            detecting_models: false,
+            detect_status: None,
+            settings_save_status: None,
         };
 
         // Run initial style check on the sample draft so the Bot view shows live results immediately.
@@ -449,7 +603,41 @@ impl MosuApp {
                 self.agent_question = q;
             }
             Message::AskAgent => {
-                self.run_local_agent_summary();
+                self.agent_loading = true;
+                self.agent_error = None;
+                let db_path = self.db_path.clone();
+                let runs_dir = self.runs_dir.clone();
+                let base_url = self.llm_base_url.clone();
+                let api_key = self.llm_api_key.clone();
+                let collect_model = self.collect_model_input.clone();
+                let write_model = self.write_model_input.clone();
+                let question = self.agent_question.clone();
+                return Task::perform(
+                    backend::ask_agent_live_async(
+                        db_path,
+                        runs_dir,
+                        base_url,
+                        api_key,
+                        collect_model,
+                        write_model,
+                        question,
+                    ),
+                    |res| Message::AgentCompleted(res.map(Box::new)),
+                );
+            }
+            Message::AgentCompleted(res) => {
+                self.agent_loading = false;
+                match res {
+                    Ok(rec) => {
+                        self.agent_error = None;
+                        self.apply_run_record(*rec);
+                        self.run_summaries =
+                            RunStore::new(&self.runs_dir).list(20).unwrap_or_default();
+                    }
+                    Err(err) => {
+                        self.agent_error = Some(err);
+                    }
+                }
             }
             Message::SqlInputChanged(sql) => {
                 self.sql_input = sql;
@@ -487,6 +675,46 @@ impl MosuApp {
             Message::SendBotTestMessage => {
                 self.send_bot_test_message();
             }
+            Message::AskBotLive => {
+                self.bot_loading = true;
+                self.bot_error = None;
+                let base_url = self.llm_base_url.clone();
+                let api_key = self.llm_api_key.clone();
+                let model = self.bot_model_input.clone();
+                let persona_id = self.bot_persona_id.clone();
+                let query = self.bot_input.clone();
+                return Task::perform(
+                    backend::chat_bot_live_async(base_url, api_key, model, persona_id, query),
+                    Message::BotLiveCompleted,
+                );
+            }
+            Message::BotLiveCompleted(res) => {
+                self.bot_loading = false;
+                match res {
+                    Ok(reply) => {
+                        self.bot_error = None;
+                        let incoming = self.bot_input.trim().to_string();
+                        if !incoming.is_empty() {
+                            self.bot_chat_log.push(("对方".to_string(), incoming, true));
+                        }
+                        self.bot_draft_reply = reply.reply.clone();
+                        self.bot_check_result = Some(CheckResult {
+                            passed: reply.passed,
+                            violations: reply.violations.clone(),
+                            feedback: if reply.passed {
+                                String::new()
+                            } else {
+                                reply.violations.join("；")
+                            },
+                        });
+                        self.bot_chat_log
+                            .push(("数字分身".to_string(), reply.reply, reply.passed));
+                    }
+                    Err(err) => {
+                        self.bot_error = Some(err);
+                    }
+                }
+            }
             Message::RefreshChannelStatus => {
                 let hb = PathBuf::from(&self.ilink_heartbeat_path);
                 self.ilink_alive = is_alive(&hb, 60);
@@ -500,6 +728,130 @@ impl MosuApp {
                     self.dispatch_recent_logs.drain(0..drop_n);
                 }
             }
+            Message::WeChatKeyChanged(k) => {
+                self.wechat_key_input = k;
+            }
+            Message::WeChatImgKeyChanged(k) => {
+                self.wechat_img_key_input = k;
+            }
+            Message::ScanWeChatDirs => {
+                let dirs = backend::scan_wechat_dirs();
+                if let Some(first) = dirs.first() {
+                    self.wechat_data_path = first.display().to_string();
+                }
+                self.wechat_sync_status = Some(if dirs.is_empty() {
+                    "未扫描到默认微信数据目录，请手动填写路径".to_string()
+                } else {
+                    format!("扫描到 {} 个微信候选目录", dirs.len())
+                });
+                self.wechat_scanned_dirs = dirs;
+            }
+            Message::SelectScannedWeChatDir(path) => {
+                self.wechat_data_path = path;
+            }
+            Message::SyncWeChat => {
+                self.wechat_syncing = true;
+                self.wechat_sync_status = Some("正在解密并同步微信数据到统一索引...".to_string());
+                let dir = self.wechat_data_path.clone();
+                let key = self.wechat_key_input.clone();
+                let img_key = self.wechat_img_key_input.clone();
+                let index_path = self.db_path.clone();
+                return Task::perform(
+                    backend::sync_wechat_source_async(dir, key, img_key, index_path),
+                    Message::SourceSynced,
+                );
+            }
+            Message::QqNtKeyChanged(k) => {
+                self.qqnt_key_input = k;
+            }
+            Message::ScanQqNtDbs => {
+                let dbs = backend::scan_qqnt_dbs();
+                if let Some(first) = dbs.first() {
+                    self.qqnt_data_path = first.display().to_string();
+                }
+                self.qqnt_inspect_status = Some(if dbs.is_empty() {
+                    "未扫描到默认 nt_msg.db，请手动填写路径".to_string()
+                } else {
+                    format!("扫描到 {} 个 QQ NT 数据库", dbs.len())
+                });
+                self.qqnt_scanned_dbs = dbs;
+            }
+            Message::SelectScannedQqNtDb(path) => {
+                self.qqnt_data_path = path;
+            }
+            Message::InspectQqNtDb => {
+                match backend::inspect_qqnt_db(&self.qqnt_data_path, &self.qqnt_key_input) {
+                    Ok(summary) => self.qqnt_inspect_status = Some(summary),
+                    Err(err) => self.qqnt_inspect_status = Some(err),
+                }
+            }
+            Message::SyncQqNt => {
+                self.qqnt_syncing = true;
+                self.qqnt_sync_status = Some("正在解密并同步 QQ NT 数据到统一索引...".to_string());
+                let path = self.qqnt_data_path.clone();
+                let key = self.qqnt_key_input.clone();
+                let index_path = self.db_path.clone();
+                return Task::perform(
+                    backend::sync_qqnt_source_async(path, key, index_path),
+                    Message::SourceSynced,
+                );
+            }
+            Message::SourceSynced(res) => {
+                self.wechat_syncing = false;
+                self.qqnt_syncing = false;
+                match res {
+                    Ok(sync) => {
+                        let summary = format!(
+                            "{} 同步完成: 联系人 {} · 会话 {} · 消息 {} · 朋友圈 {}",
+                            sync.source_label,
+                            sync.stats.contacts_upserted,
+                            sync.stats.sessions_upserted,
+                            sync.stats.messages_upserted,
+                            sync.stats.moments_upserted
+                        );
+                        if sync.source_label.contains("QQ") {
+                            self.qqnt_sync_status = Some(summary.clone());
+                        } else {
+                            self.wechat_sync_status = Some(summary.clone());
+                        }
+                        self.status_banner = Some(summary);
+                        self.save_current_config();
+                        let db_path = self.db_path.clone();
+                        let runs_dir = self.runs_dir.clone();
+                        return Task::perform(
+                            async move {
+                                tokio::task::spawn_blocking(move || {
+                                    load_snapshot(&db_path, &runs_dir)
+                                })
+                                .await
+                                .unwrap_or_else(|_| {
+                                    build_sample_snapshot("刷新索引异常，保持当前视图")
+                                })
+                            },
+                            |snap| Message::DataLoaded(Box::new(snap)),
+                        );
+                    }
+                    Err(err) => {
+                        self.wechat_sync_status = Some(err.clone());
+                        self.qqnt_sync_status = Some(err);
+                    }
+                }
+            }
+            Message::ExportSessionChanged(sid) => {
+                self.export_session_id = sid;
+            }
+            Message::ExportFormatChanged(fmt) => {
+                self.export_format = fmt;
+            }
+            Message::ExportDirChanged(dir) => {
+                self.export_dir_input = dir;
+            }
+            Message::ToggleExportIncremental => {
+                self.export_incremental = !self.export_incremental;
+            }
+            Message::StartExportCenter => {
+                self.execute_export_center();
+            }
             Message::WeChatPathChanged(p) => {
                 self.wechat_data_path = p;
             }
@@ -511,6 +863,60 @@ impl MosuApp {
             }
             Message::WriteModelChanged(m) => {
                 self.write_model_input = m;
+            }
+            Message::BotModelChanged(m) => {
+                self.bot_model_input = m;
+            }
+            Message::LlmBaseUrlChanged(url) => {
+                self.llm_base_url = url;
+            }
+            Message::LlmApiKeyChanged(key) => {
+                self.llm_api_key = key;
+            }
+            Message::LlmProtocolChanged(proto) => {
+                self.llm_protocol = proto;
+            }
+            Message::DetectModels => {
+                self.detecting_models = true;
+                self.detect_status = Some("正在从接口拉取可用模型列表...".to_string());
+                let url = self.llm_base_url.clone();
+                let key = self.llm_api_key.clone();
+                let proto = self.llm_protocol;
+                return Task::perform(
+                    backend::detect_models_async(url, key, proto),
+                    Message::ModelsDetected,
+                );
+            }
+            Message::ModelsDetected(res) => {
+                self.detecting_models = false;
+                match res {
+                    Ok(models) => {
+                        let count = models.len();
+                        self.model_catalog = build_catalog_from_detected(
+                            &models,
+                            !self.llm_api_key.trim().is_empty(),
+                        );
+                        self.detected_models = models;
+                        self.detect_status = Some(format!("已检测到 {count} 个可用模型"));
+                    }
+                    Err(err) => {
+                        self.detect_status = Some(format!("模型检测失败: {err}"));
+                    }
+                }
+            }
+            Message::AssignCollectModel(m) => {
+                self.collect_model_input = m;
+                self.apply_stage_routing();
+            }
+            Message::AssignWriteModel(m) => {
+                self.write_model_input = m;
+                self.apply_stage_routing();
+            }
+            Message::AssignBotModel(m) => {
+                self.bot_model_input = m;
+            }
+            Message::SaveConfig => {
+                self.save_current_config();
             }
             Message::ApplyStageRouting => {
                 self.apply_stage_routing();
@@ -643,7 +1049,7 @@ impl MosuApp {
     }
 
     /// Runs a deterministic local IM Butler summary with real number audit & 5-stage contract.
-    fn run_local_agent_summary(&mut self) {
+    pub fn run_local_agent_summary(&mut self) {
         let q = self.agent_question.trim();
         if q.is_empty() {
             return;
@@ -818,6 +1224,80 @@ impl MosuApp {
         });
     }
 
+    /// Executes export from the Export Center view with optional incremental `ExportState`.
+    pub fn execute_export_center(&mut self) {
+        let out_dir = PathBuf::from(self.export_dir_input.trim());
+        if out_dir.as_os_str().is_empty() {
+            self.export_status = Some("请先填写导出目录路径。".to_string());
+            return;
+        }
+        let session_name = if self.export_session_id == "__all__" {
+            "全部会话".to_string()
+        } else {
+            self.sessions
+                .iter()
+                .find(|s| s.id == self.export_session_id)
+                .map_or_else(|| self.export_session_id.clone(), |s| s.title.clone())
+        };
+        match backend::export_chat_records(
+            &self.all_messages,
+            &self.export_session_id,
+            &session_name,
+            self.export_format,
+            &out_dir,
+            self.export_incremental,
+        ) {
+            Ok(report) => {
+                self.export_status = Some(format!(
+                    "已导出 {} 条消息至 {}",
+                    report.exported_count,
+                    report.out_path.display()
+                ));
+            }
+            Err(err) => {
+                self.export_status = Some(err);
+            }
+        }
+    }
+
+    /// Saves current GUI settings into `config.json` while preserving unknown fields.
+    pub fn save_current_config(&mut self) {
+        let mut cfg = GuiConfig::load_from(&self.config_path).unwrap_or_default();
+        cfg.db_path = non_empty_opt(&self.wechat_data_path);
+        let wk = self.wechat_key_input.trim();
+        if wk.len() == 64 && wk.chars().all(|c| c.is_ascii_hexdigit()) {
+            cfg.key_hex = Some(wk.to_string());
+        } else if !wk.is_empty() {
+            cfg.passphrase = Some(wk.to_string());
+        }
+        cfg.img_key_hex = non_empty_opt(&self.wechat_img_key_input);
+        cfg.qqnt_db_path = non_empty_opt(&self.qqnt_data_path);
+        cfg.qqnt_key = non_empty_opt(&self.qqnt_key_input);
+        cfg.index_path = Some(self.db_path.display().to_string());
+
+        let mut llm = cfg.llm.unwrap_or_default();
+        llm.base_url = non_empty_opt(&self.llm_base_url);
+        llm.api_key = non_empty_opt(&self.llm_api_key);
+        llm.model = non_empty_opt(&self.collect_model_input);
+        llm.write_model = non_empty_opt(&self.write_model_input);
+        llm.bot_model = non_empty_opt(&self.bot_model_input);
+        llm.protocol = self.llm_protocol;
+        llm.detected_models = self.detected_models.clone();
+        cfg.llm = Some(llm);
+
+        match cfg.save_to(&self.config_path) {
+            Ok(()) => {
+                self.settings_save_status = Some(format!(
+                    "已保存配置至 {}",
+                    self.config_path.display()
+                ));
+            }
+            Err(err) => {
+                self.settings_save_status = Some(err);
+            }
+        }
+    }
+
     fn apply_snapshot(&mut self, snap: LoadedSnapshot) {
         self.using_demo_fallback = snap.using_demo_fallback;
         self.status_banner = Some(snap.status_message);
@@ -829,6 +1309,7 @@ impl MosuApp {
         self.top_keywords = snap.top_keywords;
         self.sentiment_summary = snap.sentiment_summary;
         self.user_profile = snap.user_profile;
+        self.moments = snap.moments;
         self.run_summaries = snap.run_summaries;
 
         if self
@@ -841,6 +1322,15 @@ impl MosuApp {
     }
 }
 
+fn non_empty_opt(s: &str) -> Option<String> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 // ============================================================================
 // Data Loading & Built-In Sample Fallback Helpers
 // ============================================================================
@@ -848,28 +1338,13 @@ impl MosuApp {
 /// Resolves `~/.mosu` (or `$MOSU_HOME`).
 #[must_use]
 pub fn default_mosu_home() -> PathBuf {
-    if let Ok(home) = std::env::var("MOSU_HOME")
-        && !home.trim().is_empty()
-    {
-        return PathBuf::from(home);
-    }
-    if let Ok(home) = std::env::var("HOME")
-        && !home.trim().is_empty()
-    {
-        return PathBuf::from(home).join(".mosu");
-    }
-    if let Ok(profile) = std::env::var("USERPROFILE")
-        && !profile.trim().is_empty()
-    {
-        return PathBuf::from(profile).join(".mosu");
-    }
-    std::env::temp_dir().join(".mosu")
+    backend::mosu_home()
 }
 
-/// Default unified SQLite index path (`~/.mosu/unified.db`).
+/// Default unified SQLite index path aligned with `mosu-cli` (`$MOSU_HOME/index.db` or legacy `unified.db`).
 #[must_use]
 pub fn default_db_path() -> PathBuf {
-    default_mosu_home().join("unified.db")
+    backend::default_index_db_path()
 }
 
 fn default_ilink_heartbeat_path() -> PathBuf {
@@ -906,7 +1381,7 @@ fn load_snapshot(db_path: &Path, runs_dir: &Path) -> LoadedSnapshot {
 
     if !db_path.exists() {
         let mut sample = build_sample_snapshot(
-            "未检测到本地 ~/.mosu/unified.db，当前展示内置双源演示样例（只读安全模式）",
+            "未检测到本地统一索引库，当前展示内置双源演示样例（可前往「数据接入」导入真实数据）",
         );
         if !run_summaries.is_empty() {
             sample.run_summaries = run_summaries;
@@ -935,6 +1410,7 @@ fn load_snapshot(db_path: &Path, runs_dir: &Path) -> LoadedSnapshot {
     let top_keywords = engine.top_keywords(None, 16).unwrap_or_default();
 
     let (sessions, all_messages) = load_sessions_and_messages_from_db(db_path);
+    let moments = backend::load_moments_from_db(db_path);
     let text_refs: Vec<&str> = all_messages.iter().map(|m| m.content.as_str()).collect();
     let sentiment_summary = score_texts(text_refs);
     let user_profile = if all_messages.is_empty() {
@@ -953,6 +1429,7 @@ fn load_snapshot(db_path: &Path, runs_dir: &Path) -> LoadedSnapshot {
         top_keywords,
         sentiment_summary,
         user_profile,
+        moments,
         run_summaries,
         status_message: format!("已加载本地统一索引: {}", db_path.display()),
     }
@@ -1341,9 +1818,52 @@ fn build_sample_snapshot(status: &str) -> LoadedSnapshot {
         top_keywords,
         sentiment_summary,
         user_profile,
+        moments: build_sample_moments(base_ts, hour),
         run_summaries: Vec::new(),
         status_message: status.to_string(),
     }
+}
+
+/// Sample Moments timeline entries used when `unified_moments` has no data.
+#[must_use]
+pub fn build_sample_moments(base_ts: i64, hour: i64) -> Vec<Moment> {
+    vec![
+        Moment {
+            id: "demo_sns_1".to_string(),
+            source: SourceKind::WeChat,
+            author_id: "wxid_alice".to_string(),
+            author_name: "林清禾".to_string(),
+            timestamp_ms: base_ts + 2 * hour,
+            content: "周末终于把纯 Rust 原生桌面端和只读 SQL 沙箱跑通了，零 WebView 启动秒开！".to_string(),
+            media: Vec::new(),
+            likes: vec!["我".to_string(), "陈明远".to_string(), "周星辰".to_string()],
+            comments: vec![
+                MomentComment {
+                    author_id: "wxid_me".to_string(),
+                    author_name: Some("我".to_string()),
+                    content: "Authorizer 硬件级只读拦截太稳了".to_string(),
+                    timestamp_ms: Some(base_ts + 2 * hour + 300_000),
+                },
+                MomentComment {
+                    author_id: "wxid_chen".to_string(),
+                    author_name: Some("陈明远".to_string()),
+                    content: "下午咖啡走起！".to_string(),
+                    timestamp_ms: Some(base_ts + 2 * hour + 600_000),
+                },
+            ],
+        },
+        Moment {
+            id: "demo_sns_2".to_string(),
+            source: SourceKind::WeChat,
+            author_id: "wxid_chen".to_string(),
+            author_name: "陈明远".to_string(),
+            timestamp_ms: base_ts + 9 * hour,
+            content: "整理了过去一年的跨平台聊天关键词分布，深夜两点依然是最有创造力的时刻。".to_string(),
+            media: Vec::new(),
+            likes: vec!["林清禾".to_string()],
+            comments: Vec::new(),
+        },
+    ]
 }
 
 /// Builds a rich multi-level sample [`BranchTree`] covering delivered, adopted,
@@ -1423,6 +1943,27 @@ fn build_sample_audit_and_contract(tree: &BranchTree) -> (NumberAuditReport, Con
     });
 
     (audit, contract)
+}
+
+fn build_catalog_from_detected(detected: &[DetectedModel], has_key: bool) -> ModelCatalog {
+    let entries: Vec<EndpointModelEntry> = detected
+        .iter()
+        .map(|m| EndpointModelEntry::new(&m.id))
+        .collect();
+    let endpoint = EndpointConfig {
+        id: "ep_detected".to_string(),
+        label: "自动检测端点".to_string(),
+        provider: "custom".to_string(),
+        base_url: String::new(),
+        api_key: if has_key {
+            "configured".to_string()
+        } else {
+            String::new()
+        },
+        enabled: true,
+        models: entries,
+    };
+    build_catalog(&[endpoint], &[])
 }
 
 fn build_default_model_catalog() -> ModelCatalog {

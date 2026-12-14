@@ -7,6 +7,9 @@ description = "Mosu pure-Rust native desktop GUI (Iced 0.13)."
 
 [dependencies]
 mosu-model.workspace = true
+mosu-crypto.workspace = true
+mosu-source-wechat.workspace = true
+mosu-source-qqnt.workspace = true
 mosu-index.workspace = true
 mosu-analytics.workspace = true
 mosu-agent.workspace = true
@@ -14,6 +17,7 @@ mosu-bot.workspace = true
 mosu-channels.workspace = true
 
 iced = { version = "0.13", features = ["tokio", "canvas", "advanced"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }

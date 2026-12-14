@@ -106,48 +106,77 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
         );
     }
 
-    let bot_card = container(
-        column![
-            row![
-                text("数字分身对话调试 & AI 腔硬校验")
-                    .size(t.font_md)
-                    .color(t.text_primary)
-                    .width(Length::Fill),
-                persona_row,
-            ]
-            .align_y(Alignment::Center),
-            text_input("模拟对方发来的消息...", &app.bot_input)
-                .on_input(Message::BotInputChanged)
-                .padding(8)
-                .size(t.font_sm)
-                .style(theme::text_input_style(t)),
-            text_input("候选分身回复（实时检测「很高兴为您」「总而言之」等禁用词）...", &app.bot_draft_reply)
-                .on_input(Message::BotDraftChanged)
-                .padding(8)
-                .size(t.font_sm)
-                .style(theme::text_input_style(t)),
-            row![
-                button(text("运行 AI 腔校验").size(t.font_xs))
-                    .padding([6, 12])
-                    .style(theme::button_secondary(t))
-                    .on_press(Message::RunBotStyleCheck),
-                button(text("写入模拟对话流").size(t.font_xs))
-                    .padding([6, 12])
-                    .style(theme::button_primary(t))
-                    .on_press(Message::SendBotTestMessage),
-            ]
-            .spacing(t.space_sm),
-            check_panel,
+    let live_btn = if app.bot_loading {
+        button(text("AI 分身生成中...").size(t.font_xs))
+            .padding([6, 12])
+            .style(theme::button_secondary(t))
+    } else {
+        button(text("AI 真实生成回复").size(t.font_xs))
+            .padding([6, 12])
+            .style(theme::button_primary(t))
+            .on_press(Message::AskBotLive)
+    };
+
+    let mut bot_col = column![
+        row![
+            text(format!("数字分身对话调试 & AI 腔硬校验（模型: {}）", app.bot_model_input))
+                .size(t.font_md)
+                .color(t.text_primary)
+                .width(Length::Fill),
+            persona_row,
+        ]
+        .align_y(Alignment::Center),
+        text_input("模拟对方发来的消息...", &app.bot_input)
+            .on_input(Message::BotInputChanged)
+            .padding(8)
+            .size(t.font_sm)
+            .style(theme::text_input_style(t)),
+        text_input("候选分身回复（实时检测「很高兴为您」「总而言之」等禁用词）...", &app.bot_draft_reply)
+            .on_input(Message::BotDraftChanged)
+            .padding(8)
+            .size(t.font_sm)
+            .style(theme::text_input_style(t)),
+        row![
+            live_btn,
+            button(text("运行 AI 腔校验").size(t.font_xs))
+                .padding([6, 12])
+                .style(theme::button_secondary(t))
+                .on_press(Message::RunBotStyleCheck),
+            button(text("写入模拟对话流").size(t.font_xs))
+                .padding([6, 12])
+                .style(theme::button_secondary(t))
+                .on_press(Message::SendBotTestMessage),
+        ]
+        .spacing(t.space_sm),
+    ]
+    .spacing(t.space_sm);
+
+    if let Some(err) = &app.bot_error {
+        bot_col = bot_col.push(
+            container(text(err).size(t.font_xs).color(t.status_warn))
+                .width(Length::Fill)
+                .padding(t.space_sm)
+                .style(theme::container_badge(
+                    Color { a: 0.14, ..t.status_warn },
+                    t.status_warn,
+                    t.radius_sm,
+                )),
+        );
+    }
+
+    bot_col = bot_col
+        .push(check_panel)
+        .push(
             container(log_col)
                 .width(Length::Fill)
                 .padding(t.space_sm)
                 .style(theme::container_elevated(t)),
-        ]
-        .spacing(t.space_sm),
-    )
-    .width(Length::Fill)
-    .padding(t.space_md)
-    .style(theme::container_card(t));
+        );
+
+    let bot_card = container(bot_col)
+        .width(Length::Fill)
+        .padding(t.space_md)
+        .style(theme::container_card(t));
 
     // Right column: WeChat iLink heartbeat & Local Dispatch status
     let ilink_color = if app.ilink_alive {

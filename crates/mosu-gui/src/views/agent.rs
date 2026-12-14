@@ -103,39 +103,78 @@ pub fn layout_branch_tree(tree: &BranchTree, width: f32, height: f32) -> Vec<Bra
 #[must_use]
 pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
     // 1. Natural language Q&A box
-    let ask_card = container(
-        column![
+    let ask_btn = if app.agent_loading {
+        button(text("AI 取证分析中...").size(t.font_sm))
+            .padding([10, 18])
+            .style(theme::button_secondary(t))
+    } else {
+        button(text("发起只读分析").size(t.font_sm))
+            .padding([10, 18])
+            .style(theme::button_primary(t))
+            .on_press(Message::AskAgent)
+    };
+
+    let mut ask_col = column![
+        row![
             text("IM 管家自然语言提问（全库只读取证）")
                 .size(t.font_md)
-                .color(t.text_primary),
-            row![
-                text_input("向 IM 管家提问（例如：统计本月聊天与深夜活跃度）...", &app.agent_question)
-                    .on_input(Message::AgentQuestionChanged)
-                    .on_submit(Message::AskAgent)
-                    .padding(10)
-                    .size(t.font_sm)
-                    .style(theme::text_input_style(t))
-                    .width(Length::Fill),
-                button(text("发起只读分析").size(t.font_sm))
-                    .padding([10, 18])
-                    .style(theme::button_primary(t))
-                    .on_press(Message::AskAgent),
-            ]
-            .spacing(t.space_sm),
-            container(
-                text(demo::mask_content(&app.agent_answer, app.demo_mode))
-                    .size(t.font_sm)
-                    .color(t.text_secondary)
-            )
-            .width(Length::Fill)
-            .padding(t.space_sm)
-            .style(theme::container_elevated(t)),
+                .color(t.text_primary)
+                .width(Length::Fill),
+            text(format!(
+                "取证: {} · 成文: {}",
+                app.collect_model_input,
+                if app.write_model_input.trim().is_empty() {
+                    "单模型"
+                } else {
+                    app.write_model_input.as_str()
+                }
+            ))
+            .size(t.font_xs)
+            .color(t.text_muted),
+        ]
+        .align_y(Alignment::Center),
+        row![
+            text_input("向 IM 管家提问（例如：统计本月聊天与深夜活跃度）...", &app.agent_question)
+                .on_input(Message::AgentQuestionChanged)
+                .on_submit(Message::AskAgent)
+                .padding(10)
+                .size(t.font_sm)
+                .style(theme::text_input_style(t))
+                .width(Length::Fill),
+            ask_btn,
         ]
         .spacing(t.space_sm),
-    )
-    .width(Length::Fill)
-    .padding(t.space_md)
-    .style(theme::container_card(t));
+    ]
+    .spacing(t.space_sm);
+
+    if let Some(err) = &app.agent_error {
+        ask_col = ask_col.push(
+            container(text(err).size(t.font_xs).color(t.status_warn))
+                .width(Length::Fill)
+                .padding(t.space_sm)
+                .style(theme::container_badge(
+                    Color { a: 0.14, ..t.status_warn },
+                    t.status_warn,
+                    t.radius_sm,
+                )),
+        );
+    }
+
+    ask_col = ask_col.push(
+        container(
+            text(demo::mask_content(&app.agent_answer, app.demo_mode))
+                .size(t.font_sm)
+                .color(t.text_secondary),
+        )
+        .width(Length::Fill)
+        .padding(t.space_sm)
+        .style(theme::container_elevated(t)),
+    );
+
+    let ask_card = container(ask_col)
+        .width(Length::Fill)
+        .padding(t.space_md)
+        .style(theme::container_card(t));
 
     // 2. Unrestricted Read-Only SQL Sandbox panel
     let sql_presets = row![

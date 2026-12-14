@@ -2,6 +2,7 @@
 //!
 //! Zero WebView, Node.js, or Python runtime dependencies.
 
+pub mod backend;
 pub mod demo;
 pub mod state;
 pub mod theme;
@@ -413,5 +414,121 @@ mod tests {
         let _ = app.update(Message::WriteModelChanged("claude-sonnet-4".to_string()));
         let _ = app.update(Message::ApplyStageRouting);
         assert!(app.stage_routing.distinct_configured_model());
+    }
+
+    #[test]
+    fn config_roundtrip_preserves_cli_and_unknown_fields() {
+        let tmp = TempWorkDir::new("config_roundtrip");
+        let cfg_path = tmp.0.join("config.json");
+        let raw = r#"{
+  "db_path": "/data/wechat",
+  "qqnt_db_path": "/data/nt_msg.db",
+  "index_path": "/data/index.db",
+  "dispatch_token": "tok-123",
+  "custom_cli_flag": true,
+  "llm": {
+    "base_url": "https://api.example.com/v1",
+    "api_key": "sk-test",
+    "model": "deepseek-chat",
+    "protocol": "anthropic_messages",
+    "bot_model": "gpt-4o-mini",
+    "legacy_llm_opt": 42
+  }
+}"#;
+        std::fs::write(&cfg_path, raw).expect("write config");
+
+        let cfg = crate::backend::GuiConfig::load_from(&cfg_path).expect("load config");
+        assert_eq!(cfg.db_path.as_deref(), Some("/data/wechat"));
+        assert_eq!(cfg.qqnt_db_path.as_deref(), Some("/data/nt_msg.db"));
+        assert_eq!(cfg.extra.get("custom_cli_flag"), Some(&serde_json::json!(true)));
+        let llm = cfg.llm.as_ref().expect("llm section");
+        assert_eq!(llm.protocol, mosu_agent::ApiProtocol::AnthropicMessages);
+        assert_eq!(llm.bot_model.as_deref(), Some("gpt-4o-mini"));
+        assert_eq!(llm.extra.get("legacy_llm_opt"), Some(&serde_json::json!(42)));
+
+        let saved_path = tmp.0.join("saved.json");
+        cfg.save_to(&saved_path).expect("save config");
+        let reloaded = crate::backend::GuiConfig::load_from(&saved_path).expect("reload");
+        assert_eq!(reloaded, cfg);
+    }
+
+    #[test]
+    fn dsh_protocol_switch_and_model_role_assignment() {
+        let tmp = TempWorkDir::new("dsh_protocol");
+        let mut app = MosuApp::with_paths(tmp.db_path(), tmp.runs_dir());
+
+        for proto in mosu_agent::ApiProtocol::ALL {
+            let _ = app.update(Message::LlmProtocolChanged(proto));
+            assert_eq!(app.llm_protocol, proto);
+        }
+
+        let detected = vec![
+            mosu_agent::DetectedModel {
+                id: "deepseek-reasoner".to_string(),
+                family: Some(mosu_agent::ModelFamilyId::DeepSeek),
+                display_name: "deepseek-reasoner".to_string(),
+            },
+            mosu_agent::DetectedModel {
+                id: "claude-sonnet-4".to_string(),
+                family: Some(mosu_agent::ModelFamilyId::Claude),
+                display_name: "claude-sonnet-4".to_string(),
+            },
+            mosu_agent::DetectedModel {
+                id: "gpt-4o-mini".to_string(),
+                family: Some(mosu_agent::ModelFamilyId::Gpt),
+                display_name: "gpt-4o-mini".to_string(),
+            },
+        ];
+        let _ = app.update(Message::ModelsDetected(Ok(detected)));
+        assert_eq!(app.detected_models.len(), 3);
+        assert_eq!(app.model_catalog.total_models, 3);
+
+        let _ = app.update(Message::AssignCollectModel("deepseek-reasoner".to_string()));
+        let _ = app.update(Message::AssignWriteModel("claude-sonnet-4".to_string()));
+        let _ = app.update(Message::AssignBotModel("gpt-4o-mini".to_string()));
+        assert_eq!(app.collect_model_input, "deepseek-reasoner");
+        assert_eq!(app.write_model_input, "claude-sonnet-4");
+        assert_eq!(app.bot_model_input, "gpt-4o-mini");
+        assert!(app.stage_routing.distinct_configured_model());
+    }
+
+    #[test]
+    fn all_eleven_tabs_navigation_and_moments_fallback() {
+        let tmp = TempWorkDir::new("tabs_moments");
+        let mut app = MosuApp::with_paths(tmp.db_path(), tmp.runs_dir());
+        assert_eq!(NavTab::ALL.len(), 11);
+
+        for tab in NavTab::ALL {
+            let _ = app.update(Message::SelectTab(tab));
+            assert_eq!(app.active_tab, tab);
+            let _ = app.view();
+        }
+
+        // Sample fallback populates moments
+        assert!(!app.moments.is_empty());
+        // Missing DB returns empty from load_moments_from_db without error
+        assert!(crate::backend::load_moments_from_db(&tmp.db_path()).is_empty());
+    }
+
+    #[test]
+    fn export_center_html_and_incremental_state() {
+        let tmp = TempWorkDir::new("export_center");
+        seed_real_index_db(&tmp.db_path());
+        let mut app = MosuApp::with_paths(tmp.db_path(), tmp.runs_dir());
+
+        let export_dir = tmp.0.join("exports");
+        let _ = app.update(Message::ExportDirChanged(export_dir.display().to_string()));
+        let _ = app.update(Message::ExportFormatChanged(mosu_analytics::ExportFormat::Html));
+        let _ = app.update(Message::StartExportCenter);
+        let status = app.export_status.as_deref().unwrap_or("");
+        assert!(status.contains("已导出 3 条消息"), "unexpected status: {status}");
+        assert!(export_dir.join("mosu_全部会话.html").exists());
+
+        // Incremental export creates .mosu_export_state.json
+        let _ = app.update(Message::ToggleExportIncremental);
+        let _ = app.update(Message::ExportFormatChanged(mosu_analytics::ExportFormat::Json));
+        let _ = app.update(Message::StartExportCenter);
+        assert!(export_dir.join(".mosu_export_state.json").exists());
+        assert!(export_dir.join("mosu_全部会话.json").exists());
     }
 }

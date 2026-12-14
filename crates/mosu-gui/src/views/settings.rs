@@ -1,21 +1,119 @@
 //! Settings view:
-//! - 9-family model catalog with three-state availability badges
-//! - Collect/Write dual-model heterogeneous cross-check indicator
-//! - WeChat / QQ NT read-only directory configuration
+//! - dsh-style Base URL / API Key / Protocol selector + async model detection
+//! - 9-family model catalog with three-state availability badges and click-to-assign role buttons
+//! - Collect/Write dual-model heterogeneous cross-check & Digital Twin Bot model assignment
+//! - Persistent `~/.mosu/config.json` saving
 //! - Light / Dark theme & Demo redaction switches
 
 use iced::widget::{Column, Row, button, column, container, row, scrollable, text, text_input};
 use iced::{Alignment, Color, Element, Length};
-use mosu_agent::{ALL_FAMILIES, ModelAvailability};
+use mosu_agent::{ALL_FAMILIES, ApiProtocol, ModelAvailability};
 
 use crate::demo;
 use crate::state::{Message, MosuApp};
 use crate::theme::{self, DesignTokens};
 
-/// Renders the Settings & Model Catalog view.
+/// Renders the Settings & dsh-style Model Catalog view.
 #[must_use]
 pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
-    // 1. 9-family model catalog (three-state display)
+    // 1. dsh-style endpoint & protocol configuration card
+    let mut proto_row = Row::new().spacing(t.space_xs);
+    for proto in ApiProtocol::ALL {
+        let active = app.llm_protocol == proto;
+        let short_label = match proto {
+            ApiProtocol::OpenAiChat => "OpenAI Chat",
+            ApiProtocol::OpenAiResponses => "OpenAI Responses",
+            ApiProtocol::AnthropicMessages => "Anthropic Messages",
+            ApiProtocol::GeminiNative => "Gemini Native",
+        };
+        proto_row = proto_row.push(
+            button(text(short_label).size(t.font_xs))
+                .padding([6, 12])
+                .style(theme::button_chip(t, active))
+                .on_press(Message::LlmProtocolChanged(proto)),
+        );
+    }
+
+    let detect_btn = if app.detecting_models {
+        button(text("正在检测模型...").size(t.font_sm))
+            .padding([8, 16])
+            .style(theme::button_secondary(t))
+    } else {
+        button(text("自动检测模型").size(t.font_sm))
+            .padding([8, 16])
+            .style(theme::button_primary(t))
+            .on_press(Message::DetectModels)
+    };
+
+    let save_btn = button(text("保存配置到 config.json").size(t.font_sm))
+        .padding([8, 16])
+        .style(theme::button_secondary(t))
+        .on_press(Message::SaveConfig);
+
+    let mut dsh_status_row = Row::new().spacing(t.space_md);
+    if let Some(msg) = &app.detect_status {
+        dsh_status_row = dsh_status_row.push(text(msg).size(t.font_xs).color(t.accent_primary));
+    }
+    if let Some(msg) = &app.settings_save_status {
+        dsh_status_row = dsh_status_row.push(text(msg).size(t.font_xs).color(t.status_ok));
+    }
+
+    let dsh_card = container(
+        column![
+            row![
+                text("dsh 风格模型接口接入（支持多协议与自动模型发现）")
+                    .size(t.font_md)
+                    .color(t.text_primary)
+                    .width(Length::Fill),
+                text(format!("配置文件: {}", demo::mask_path(&app.config_path.display().to_string(), app.demo_mode)))
+                    .size(t.font_xs)
+                    .color(t.text_muted),
+            ]
+            .align_y(Alignment::Center),
+            row![
+                column![
+                    text("Base URL").size(t.font_xs).color(t.text_muted),
+                    text_input("https://api.openai.com/v1", &app.llm_base_url)
+                        .on_input(Message::LlmBaseUrlChanged)
+                        .padding(8)
+                        .size(t.font_sm)
+                        .style(theme::text_input_style(t)),
+                ]
+                .spacing(4)
+                .width(Length::Fill),
+                column![
+                    text("API Key").size(t.font_xs).color(t.text_muted),
+                    text_input("sk-...", &app.llm_api_key)
+                        .secure(true)
+                        .on_input(Message::LlmApiKeyChanged)
+                        .padding(8)
+                        .size(t.font_sm)
+                        .style(theme::text_input_style(t)),
+                ]
+                .spacing(4)
+                .width(Length::Fill),
+            ]
+            .spacing(t.space_md),
+            row![
+                column![
+                    text("输出协议 (Protocol)").size(t.font_xs).color(t.text_muted),
+                    proto_row,
+                ]
+                .spacing(4)
+                .width(Length::Fill),
+                row![detect_btn, save_btn].spacing(t.space_sm),
+            ]
+            .spacing(t.space_md)
+            .align_y(Alignment::End),
+            dsh_status_row,
+        ]
+        .spacing(t.space_sm),
+    )
+    .width(Length::Fill)
+    .padding(t.space_md)
+    .style(theme::container_card(t));
+
+    // 2. 9-family model catalog (three-state display + click-to-assign)
     let mut catalog_grid = Column::new().spacing(t.space_sm);
     for chunk in ALL_FAMILIES.chunks(3) {
         let mut r = Row::new().spacing(t.space_sm);
@@ -29,12 +127,16 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
 
             let mut model_rows = Column::new().spacing(4);
             if let Some(g) = group {
-                for item in &g.models {
+                for item in g.models.iter().take(6) {
                     let (state_label, state_color) = match item.availability {
                         ModelAvailability::Available => ("可用", t.status_ok),
                         ModelAvailability::Disabled => ("已禁用", t.status_warn),
                         ModelAvailability::Unconfigured => ("未配 Key", t.text_muted),
                     };
+                    let is_collect = app.collect_model_input == item.model_id;
+                    let is_write = app.write_model_input == item.model_id;
+                    let is_bot = app.bot_model_input == item.model_id;
+
                     model_rows = model_rows.push(
                         row![
                             text(&item.model_id)
@@ -42,19 +144,32 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
                                 .color(t.text_primary)
                                 .width(Length::Fill),
                             container(text(state_label).size(t.font_xs))
-                                .padding([1, 6])
+                                .padding([1, 5])
                                 .style(theme::container_badge(
                                     Color { a: 0.16, ..state_color },
                                     state_color,
                                     t.radius_sm,
                                 )),
+                            button(text("取证").size(t.font_xs))
+                                .padding([2, 6])
+                                .style(theme::button_chip(t, is_collect))
+                                .on_press(Message::AssignCollectModel(item.model_id.clone())),
+                            button(text("成文").size(t.font_xs))
+                                .padding([2, 6])
+                                .style(theme::button_chip(t, is_write))
+                                .on_press(Message::AssignWriteModel(item.model_id.clone())),
+                            button(text("分身").size(t.font_xs))
+                                .padding([2, 6])
+                                .style(theme::button_chip(t, is_bot))
+                                .on_press(Message::AssignBotModel(item.model_id.clone())),
                         ]
+                        .spacing(4)
                         .align_y(Alignment::Center),
                     );
                 }
             } else {
                 model_rows = model_rows.push(
-                    text("未配置模型").size(t.font_xs).color(t.text_muted),
+                    text("未检测到该家族模型").size(t.font_xs).color(t.text_muted),
                 );
             }
 
@@ -85,7 +200,7 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
     let catalog_card = container(
         column![
             row![
-                text("9 大家族模型目录（三态显示）")
+                text("9 大家族模型目录（三态显示 · 点选指派角色）")
                     .size(t.font_md)
                     .color(t.text_primary)
                     .width(Length::Fill),
@@ -105,7 +220,7 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
     .padding(t.space_md)
     .style(theme::container_card(t));
 
-    // 2. Collect / Write dual-model heterogeneous cross-check
+    // 3. Collect / Write / Bot model assignment
     let routing_color = if app.stage_routing.distinct_configured_model() {
         t.status_ok
     } else if app.stage_routing.same_model_configured() {
@@ -117,7 +232,7 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
     let routing_card = container(
         column![
             row![
-                text("取证 / 成文双模型交叉核验")
+                text("取证 / 成文双模型交叉核验 & 数字分身模型指定")
                     .size(t.font_md)
                     .color(t.text_primary)
                     .width(Length::Fill),
@@ -132,7 +247,7 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
             .align_y(Alignment::Center),
             row![
                 column![
-                    text("取证模型 (Collect)").size(t.font_xs).color(t.text_muted),
+                    text("IM 管家取证模型 (Collect)").size(t.font_xs).color(t.text_muted),
                     text_input("例如 deepseek-chat", &app.collect_model_input)
                         .on_input(Message::CollectModelChanged)
                         .padding(8)
@@ -142,9 +257,19 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
                 .spacing(4)
                 .width(Length::Fill),
                 column![
-                    text("成文复核模型 (Write，留空则单模型)").size(t.font_xs).color(t.text_muted),
+                    text("IM 管家成文模型 (Write，留空则单模型)").size(t.font_xs).color(t.text_muted),
                     text_input("例如 claude-sonnet-4", &app.write_model_input)
                         .on_input(Message::WriteModelChanged)
+                        .padding(8)
+                        .size(t.font_sm)
+                        .style(theme::text_input_style(t)),
+                ]
+                .spacing(4)
+                .width(Length::Fill),
+                column![
+                    text("数字分身模型 (Bot)").size(t.font_xs).color(t.text_muted),
+                    text_input("例如 gpt-4o-mini", &app.bot_model_input)
+                        .on_input(Message::BotModelChanged)
                         .padding(8)
                         .size(t.font_sm)
                         .style(theme::text_input_style(t)),
@@ -165,41 +290,7 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
     .padding(t.space_md)
     .style(theme::container_card(t));
 
-    // 3. WeChat / QQ NT read-only paths + Appearance controls
-    let paths_card = container(
-        column![
-            text("微信 / QQ NT 只读数据源路径配置")
-                .size(t.font_md)
-                .color(t.text_primary),
-            text("微信只读目录（仅读取解密副本，绝不修改客户端原始数据库）")
-                .size(t.font_xs)
-                .color(t.text_muted),
-            text_input(
-                "微信数据路径...",
-                &demo::mask_path(&app.wechat_data_path, app.demo_mode)
-            )
-            .on_input(Message::WeChatPathChanged)
-            .padding(8)
-            .size(t.font_sm)
-            .style(theme::text_input_style(t)),
-            text("QQ NT 只读目录")
-                .size(t.font_xs)
-                .color(t.text_muted),
-            text_input(
-                "QQ NT 数据路径...",
-                &demo::mask_path(&app.qqnt_data_path, app.demo_mode)
-            )
-            .on_input(Message::QqNtPathChanged)
-            .padding(8)
-            .size(t.font_sm)
-            .style(theme::text_input_style(t)),
-        ]
-        .spacing(t.space_xs),
-    )
-    .width(Length::Fill)
-    .padding(t.space_md)
-    .style(theme::container_card(t));
-
+    // 4. Appearance & privacy controls
     let appearance_card = container(
         row![
             column![
@@ -233,7 +324,7 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
     .padding(t.space_md)
     .style(theme::container_card(t));
 
-    let body = column![catalog_card, routing_card, paths_card, appearance_card]
+    let body = column![dsh_card, catalog_card, routing_card, appearance_card]
         .spacing(t.space_md)
         .width(Length::Fill);
 

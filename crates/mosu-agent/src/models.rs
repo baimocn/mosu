@@ -626,3 +626,180 @@ impl StageModelRouting {
         }
     }
 }
+
+/// Supported LLM API wire protocols / output formats (dsh-style configuration).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiProtocol {
+    #[default]
+    OpenAiChat,
+    OpenAiResponses,
+    AnthropicMessages,
+    GeminiNative,
+}
+
+impl ApiProtocol {
+    pub const ALL: [Self; 4] = [
+        Self::OpenAiChat,
+        Self::OpenAiResponses,
+        Self::AnthropicMessages,
+        Self::GeminiNative,
+    ];
+
+    /// Human-readable label for UI selection.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::OpenAiChat => "OpenAI Chat (/v1/chat/completions)",
+            Self::OpenAiResponses => "OpenAI Responses (/v1/responses)",
+            Self::AnthropicMessages => "Anthropic Messages (/v1/messages)",
+            Self::GeminiNative => "Gemini Native (/v1beta/models)",
+        }
+    }
+
+    /// Short tag for compact badges.
+    #[must_use]
+    pub const fn short_name(self) -> &'static str {
+        match self {
+            Self::OpenAiChat => "openai_chat",
+            Self::OpenAiResponses => "openai_responses",
+            Self::AnthropicMessages => "anthropic",
+            Self::GeminiNative => "gemini",
+        }
+    }
+
+    /// Builds the model-listing URL for this protocol given a user-supplied `base_url`.
+    #[must_use]
+    pub fn models_url(self, base_url: &str, api_key: &str) -> String {
+        let trimmed = base_url.trim().trim_end_matches('/');
+        match self {
+            Self::OpenAiChat | Self::OpenAiResponses => {
+                if trimmed.ends_with("/v1") {
+                    format!("{trimmed}/models")
+                } else {
+                    format!("{trimmed}/v1/models")
+                }
+            }
+            Self::AnthropicMessages => {
+                if trimmed.ends_with("/v1") {
+                    format!("{trimmed}/models")
+                } else {
+                    format!("{trimmed}/v1/models")
+                }
+            }
+            Self::GeminiNative => {
+                let root = if trimmed.contains("/v1beta") {
+                    format!("{trimmed}/models")
+                } else {
+                    format!("{trimmed}/v1beta/models")
+                };
+                if api_key.trim().is_empty() {
+                    root
+                } else {
+                    format!("{root}?key={}", api_key.trim())
+                }
+            }
+        }
+    }
+}
+
+/// A model entry discovered from an endpoint's model-listing API.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetectedModel {
+    pub id: String,
+    pub family: Option<ModelFamilyId>,
+    pub display_name: String,
+}
+
+/// Parses model IDs from OpenAI (`/v1/models`), Anthropic (`/v1/models`), or Gemini (`/v1beta/models`) JSON payloads.
+#[must_use]
+pub fn parse_detected_models_json(body: &str) -> Vec<DetectedModel> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let mut ids: Vec<String> = Vec::new();
+
+    if let Some(arr) = val.get("data").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+                ids.push(id.to_string());
+            }
+        }
+    } else if let Some(arr) = val.get("models").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(name) = item.get("name").and_then(|v| v.as_str()) {
+                let clean = name.strip_prefix("models/").unwrap_or(name);
+                ids.push(clean.to_string());
+            } else if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+                ids.push(id.to_string());
+            }
+        }
+    }
+
+    ids.sort();
+    ids.dedup();
+    ids.into_iter()
+        .map(|id| {
+            let family = classify_model_family("", &id, "").map(|info| info.id);
+            let display_name = id.clone();
+            DetectedModel {
+                id,
+                family,
+                display_name,
+            }
+        })
+        .collect()
+}
+
+/// Queries a remote endpoint for available models using the selected [`ApiProtocol`].
+pub async fn detect_models_from_endpoint(
+    base_url: &str,
+    api_key: &str,
+    protocol: ApiProtocol,
+) -> std::result::Result<Vec<DetectedModel>, String> {
+    let base = base_url.trim();
+    if base.is_empty() {
+        return Err("Base URL 不能为空".to_string());
+    }
+    let url = protocol.models_url(base, api_key);
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))?;
+
+    let mut req = client.get(&url);
+    match protocol {
+        ApiProtocol::OpenAiChat | ApiProtocol::OpenAiResponses => {
+            if !api_key.trim().is_empty() {
+                req = req.bearer_auth(api_key.trim());
+            }
+        }
+        ApiProtocol::AnthropicMessages => {
+            if !api_key.trim().is_empty() {
+                req = req
+                    .header("x-api-key", api_key.trim())
+                    .header("anthropic-version", "2023-06-01");
+            }
+        }
+        ApiProtocol::GeminiNative => {}
+    }
+
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("请求模型列表失败 ({url}): {e}"))?;
+    let status = resp.status();
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| format!("读取响应失败: {e}"))?;
+    if !status.is_success() {
+        let preview: String = text.chars().take(180).collect();
+        return Err(format!("HTTP {status}: {preview}"));
+    }
+    let models = parse_detected_models_json(&text);
+    if models.is_empty() {
+        return Err("接口返回成功，但未解析到可用模型列表".to_string());
+    }
+    Ok(models)
+}

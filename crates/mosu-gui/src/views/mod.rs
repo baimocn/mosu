@@ -1,10 +1,14 @@
-//! Root layout shell (sidebar + top bar + active view router) and the 7 native views.
+//! Root layout shell (sidebar + top bar + active view router) and the 11 native views.
 
 pub mod agent;
 pub mod analytics;
 pub mod bot_channel;
 pub mod browse;
+pub mod data_center;
+pub mod export;
 pub mod home;
+pub mod mcp;
+pub mod moments;
 pub mod search;
 pub mod settings;
 
@@ -24,11 +28,15 @@ pub fn view(app: &MosuApp) -> Element<'_, Message> {
 
     let body: Element<'_, Message> = match app.active_tab {
         NavTab::Home => home::view(app, t),
+        NavTab::DataCenter => data_center::view(app, t),
         NavTab::Browse => browse::view(app, t),
+        NavTab::Moments => moments::view(app, t),
         NavTab::Search => search::view(app, t),
         NavTab::Analytics => analytics::view(app, t),
+        NavTab::Export => export::view(app, t),
         NavTab::Agent => agent::view(app, t),
         NavTab::BotChannel => bot_channel::view(app, t),
+        NavTab::Mcp => mcp::view(app, t),
         NavTab::Settings => settings::view(app, t),
     };
 
@@ -60,7 +68,7 @@ fn build_sidebar(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
     ]
     .spacing(2);
 
-    let mut nav_col = Column::new().spacing(t.space_xs);
+    let mut nav_col = Column::new().spacing(4);
     for tab in NavTab::ALL {
         let active = app.active_tab == tab;
         let badge_bg = if active {
@@ -81,7 +89,7 @@ fn build_sidebar(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
 
         let nav_btn = button(item_content)
             .width(Length::Fill)
-            .padding([10, 12])
+            .padding([7, 10])
             .style(theme::button_nav(t, active))
             .on_press(Message::SelectTab(tab));
 
