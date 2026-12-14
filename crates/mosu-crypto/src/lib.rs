@@ -7,8 +7,9 @@ pub mod spec;
 pub const CRATE_NAME: &str = "mosu-crypto";
 
 pub use engine::{
-    DecryptStats, Key, MAGIC, VerifyReport, decrypt_file, decrypt_page, derive_keys, first_page,
-    page_mac, parse_key, read_salt, verify_key, verify_key_with_options, verify_page,
+    DecryptStats, Key, MAGIC, VerifyReport, WAL_FRAME_HEADER_SIZE, WAL_HEADER_SIZE, decrypt_file,
+    decrypt_page, decrypt_wal, derive_keys, first_page, page_mac, parse_key, read_salt, verify_key,
+    verify_key_with_options, verify_page,
 };
 pub use error::CryptoError;
 pub use spec::{CipherSpec, HashAlg, PRESETS, QQ_NT, WECHAT_PC, spec_by_name};

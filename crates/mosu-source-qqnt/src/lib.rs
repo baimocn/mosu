@@ -9,8 +9,8 @@ pub const CRATE_NAME: &str = "mosu-source-qqnt";
 
 pub use dataset::{QqNtConfig, QqNtDataSource};
 pub use locate::{
-    DB_NAME, DEFAULT_ALLOW_MISMATCH, DbInfo, UnlockReport, default_db_dirs, info, locate, unlock,
-    verify,
+    DB_NAME, DEFAULT_ALLOW_MISMATCH, DbInfo, LoginAccount, QQNT_LOGIN_DB_KEY, UnlockReport,
+    default_db_dirs, find_login_db_for_account, info, locate, login_accounts, unlock, verify,
 };
 pub use protobuf::{FieldValue, ParsedMessageBody, RawField, decode_fields, parse_message_blob};
 pub use wrapper::{HEADER_LEN, QQ_MAGIC, QQ_TAG, QQHeader, SQLITE_MAGIC, is_qqnt, sniff};
@@ -18,7 +18,7 @@ pub use wrapper::{HEADER_LEN, QQ_MAGIC, QQ_TAG, QQHeader, SQLITE_MAGIC, is_qqnt,
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     use aes::Aes256;
     use cbc::Encryptor;
@@ -146,33 +146,48 @@ mod tests {
                 is_group INTEGER DEFAULT 0
             );
             CREATE TABLE recent_contact_v3_table (
-                peer_uid TEXT PRIMARY KEY,
-                peer_name TEXT,
-                chat_type INTEGER,
-                last_msg_time INTEGER,
+                "40021" TEXT PRIMARY KEY,
+                "40095" TEXT,
+                "40010" INTEGER,
+                "40050" INTEGER,
                 msg_preview TEXT,
                 unread_cnt INTEGER,
                 is_top INTEGER
             );
+            -- Real QQ NT numeric schema (c2c_msg_table): 40013=direction,
+            -- 40020=sender uid, 40021=peer uid, 40033=sender QQ, 40093=nickname.
             CREATE TABLE c2c_msg_table (
                 "40001" TEXT PRIMARY KEY,
-                "40021" TEXT,
-                "40020" TEXT,
-                "40033" TEXT,
-                "40050" INTEGER,
+                "40010" INTEGER,
                 "40011" INTEGER,
-                "40800" BLOB,
-                "40093" INTEGER
+                "40013" INTEGER,
+                "40020" TEXT,
+                "40021" TEXT,
+                "40027" INTEGER,
+                "40030" INTEGER,
+                "40033" INTEGER,
+                "40050" INTEGER,
+                "40058" INTEGER,
+                "40093" TEXT,
+                "40800" BLOB
             );
+            -- Real QQ NT numeric schema (group_msg_table): 40090=group card,
+            -- 40093=default nickname.
             CREATE TABLE group_msg_table (
-                msg_id TEXT PRIMARY KEY,
-                group_uin TEXT,
-                sender_uid TEXT,
-                sender_name TEXT,
-                msg_time INTEGER,
-                msg_type INTEGER,
-                msg_content BLOB,
-                is_self INTEGER
+                "40001" TEXT PRIMARY KEY,
+                "40003" INTEGER,
+                "40010" INTEGER,
+                "40011" INTEGER,
+                "40013" INTEGER,
+                "40020" TEXT,
+                "40021" TEXT,
+                "40027" INTEGER,
+                "40030" INTEGER,
+                "40033" INTEGER,
+                "40050" INTEGER,
+                "40090" TEXT,
+                "40093" TEXT,
+                "40800" BLOB
             );
             "#,
         )
@@ -190,12 +205,13 @@ mod tests {
         .unwrap();
         conn.execute(
             "INSERT INTO profile_info(uid, nick, remark, qid, is_group) VALUES (?1, ?2, ?3, ?4, 1)",
-            ("g_rust", "Rust Study Group", "", ""),
+            ("90001", "Rust Study Group", "", ""),
         )
         .unwrap();
 
         conn.execute(
-            "INSERT INTO recent_contact_v3_table VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            r#"INSERT INTO recent_contact_v3_table("40021","40095","40010","40050",msg_preview,unread_cnt,is_top)
+               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"#,
             ("u_alice", "Alice (Work)", 1, 1_734_160_100i64, "See photo", 1, 1),
         )
         .unwrap();
@@ -207,22 +223,37 @@ mod tests {
         let img_pb = pb_bytes(1, &img_elem);
 
         conn.execute(
-            r#"INSERT INTO c2c_msg_table("40001","40021","40020","40033","40050","40011","40800","40093")
-               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"#,
-            ("c2c_1", "u_alice", "u_alice", "Alice", 1_734_160_000i64, 2, &text_pb, 0),
+            r#"INSERT INTO c2c_msg_table("40001","40010","40011","40013","40020","40021","40027","40030","40033","40050","40058","40093","40800")
+               VALUES (?1, 1, 2, 0, ?2, ?3, 1, 10001, 10001, ?4, ?4, ?5, ?6)"#,
+            ("c2c_1", "u_alice", "u_alice", 1_734_160_000i64, "Alice", &text_pb),
         )
         .unwrap();
         conn.execute(
-            r#"INSERT INTO c2c_msg_table("40001","40021","40020","40033","40050","40011","40800","40093")
-               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"#,
-            ("c2c_2", "u_alice", "u_me", "Me", 1_734_160_100i64, 2, &img_pb, 1),
+            r#"INSERT INTO c2c_msg_table("40001","40010","40011","40013","40020","40021","40027","40030","40033","40050","40058","40093","40800")
+               VALUES (?1, 1, 2, 1, ?2, ?3, 1, 10001, 20002, ?4, ?4, ?5, ?6)"#,
+            ("c2c_2", "u_me", "u_alice", 1_734_160_100i64, "Me", &img_pb),
         )
         .unwrap();
 
         let group_pb = pb_bytes(1, &pb_bytes(2, "cargo test 全部通过".as_bytes()));
         conn.execute(
-            "INSERT INTO group_msg_table VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            ("grp_1", "g_rust", "u_bob", "Bob", 1_734_160_200i64, 2, &group_pb, 0),
+            r#"INSERT INTO group_msg_table("40001","40003","40010","40011","40013","40020","40021","40027","40030","40033","40050","40090","40093","40800")
+               VALUES (?1, 1, 2, 2, 0, ?2, ?3, 1, 90001, 10001, ?4, ?5, ?6, ?7)"#,
+            (
+                "grp_1",
+                "u_bob",
+                "90001",
+                1_734_160_200i64,
+                "Bob",
+                "BobNick",
+                &group_pb,
+            ),
+        )
+        .unwrap();
+        conn.execute(
+            r#"INSERT INTO group_msg_table("40001","40003","40010","40011","40013","40020","40021","40027","40030","40033","40050","40090","40093","40800")
+               VALUES (?1, 2, 2, 2, 3, '', ?2, 2, 90001, 0, ?3, '', '', NULL)"#,
+            ("grp_2", "90001", 1_734_160_300i64),
         )
         .unwrap();
     }
@@ -365,6 +396,34 @@ mod tests {
         assert_eq!(m.local_path.as_deref(), Some("voice_01.silk"));
         assert_eq!(m.size_bytes, Some(12_345));
 
+        // 3b. QQ gray-tip and legacy-forward element types
+        let system_blob = pb_bytes(1, &pb_varint(45002, 8));
+        let parsed_system = parse_message_blob(&system_blob);
+        assert!(parsed_system.has_system);
+        assert_eq!(parsed_system.kind_hint, Some(MessageKind::System));
+        assert_eq!(parsed_system.text, "[系统消息]");
+
+        let forward_blob = pb_bytes(1, &pb_varint(45002, 16));
+        let parsed_forward = parse_message_blob(&forward_blob);
+        assert!(parsed_forward.has_forward);
+        assert_eq!(parsed_forward.kind_hint, Some(MessageKind::Forward));
+        assert_eq!(parsed_forward.text, "[聊天记录]");
+
+        // 3c. Reply block: quote text goes after `> `, transport UID is skipped.
+        let mut quoted_content = pb_varint(45002, 1);
+        quoted_content.extend(pb_bytes(45101, "被引用的原消息".as_bytes()));
+        let mut quote_block = pb_varint(45002, 7);
+        quote_block.extend(pb_bytes(40020, b"u_quotedSenderUID123456"));
+        quote_block.extend(pb_bytes(47423, &quoted_content));
+        let mut reply_content = pb_varint(45002, 1);
+        reply_content.extend(pb_bytes(45101, "我的回复".as_bytes()));
+        let mut quote_body = pb_bytes(40800, &quote_block);
+        quote_body.extend(pb_bytes(40800, &reply_content));
+        let parsed_quote = parse_message_blob(&quote_body);
+        assert_eq!(parsed_quote.kind_hint, Some(MessageKind::Quote));
+        assert_eq!(parsed_quote.text, "我的回复\n> 被引用的原消息");
+        assert!(!parsed_quote.text.contains("u_quotedSenderUID"));
+
         // 4. Malformed / truncated / garbage bytes must never panic
         for garbage in [
             &[][..],
@@ -406,29 +465,46 @@ mod tests {
         assert_eq!(sessions[0].message_count, 2);
         assert_eq!(sessions[0].title, "Alice (Work)");
 
-        assert_eq!(sessions[1].id, "g_rust");
+        assert_eq!(sessions[1].id, "90001");
         assert_eq!(sessions[1].kind, SessionKind::Group);
-        assert_eq!(sessions[1].message_count, 1);
+        assert_eq!(sessions[1].message_count, 2);
         assert_eq!(sessions[1].title, "Rust Study Group");
 
         // list_contacts (profile_info + discovered Bob)
         let contacts = ds.list_contacts().unwrap();
         assert!(contacts.iter().any(|c| c.id == "u_alice" && c.display_name() == "Alice (Work)"));
-        assert!(contacts.iter().any(|c| c.id == "g_rust" && c.is_group));
+        assert!(contacts.iter().any(|c| c.id == "90001" && c.is_group));
         assert!(contacts.iter().any(|c| c.id == "u_bob" && c.nickname == "Bob"));
 
         // query_messages (all)
         let all_msgs = ds.query_messages(&MessageQuery::default()).unwrap();
-        assert_eq!(all_msgs.len(), 3);
+        assert_eq!(all_msgs.len(), 4);
         assert_eq!(all_msgs[0].content, "你好，QQ NT！");
         assert_eq!(all_msgs[0].timestamp_ms, 1_734_160_000_000);
+        assert_eq!(all_msgs[0].sender_name, "Alice");
         assert!(!all_msgs[0].is_self);
 
         assert_eq!(all_msgs[1].kind, MessageKind::Image);
+        assert_eq!(all_msgs[1].sender_name, "Me");
         assert!(all_msgs[1].is_self);
 
-        assert_eq!(all_msgs[2].session_id, "g_rust");
+        assert_eq!(all_msgs[2].session_id, "90001");
+        assert_eq!(all_msgs[2].sender_name, "Bob");
         assert_eq!(all_msgs[2].content, "cargo test 全部通过");
+        assert!(!all_msgs[2].is_self);
+
+        assert_eq!(all_msgs[3].session_id, "90001");
+        assert_eq!(all_msgs[3].kind, MessageKind::System);
+        assert_eq!(all_msgs[3].content, "[系统消息]");
+        assert_eq!(all_msgs[3].sender_name, "系统消息");
+        assert!(!all_msgs[3].is_self);
+
+        let paged_group = ds
+            .query_messages(&MessageQuery::for_session("90001").with_pagination(1, 1))
+            .unwrap();
+        assert_eq!(paged_group.len(), 1);
+        assert_eq!(paged_group[0].id, "grp_2");
+        assert_eq!(paged_group[0].kind, MessageKind::System);
 
         // query_messages filtered by session & kind
         let alice_images = ds
@@ -447,6 +523,70 @@ mod tests {
         let resolved_missing =
             ChatDataSource::resolve_media(&ds, &MediaRef::new(MediaKind::File).with_local_path("nope.pdf"));
         assert!(matches!(resolved_missing, Err(MosuError::NotFound(_))));
+    }
+
+    /// Opt-in real-data gate for QQ images/emoticons. Set `MOSU_QQ_REAL_DB`
+    /// to the real `nt_msg.db`; the test reads `qqnt_key` from the local config
+    /// but never prints it.
+    #[test]
+    fn real_qq_media_resolves_when_configured() {
+        let Some(db_path) = std::env::var_os("MOSU_QQ_REAL_DB").map(PathBuf::from) else {
+            eprintln!("skip: MOSU_QQ_REAL_DB is not set");
+            return;
+        };
+        if !db_path.is_file() {
+            eprintln!("skip: {} does not exist", db_path.display());
+            return;
+        }
+        let config_path = std::env::var_os("MOSU_CONFIG")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .map(|home| home.join(".mosu/config.json"))
+            })
+            .expect("config path");
+        let config: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(config_path).unwrap()).unwrap();
+        let key = config["qqnt_key"].as_str().expect("qqnt_key in config");
+        let ds = QqNtDataSource::open(QqNtConfig::new(&db_path).with_key(key)).unwrap();
+        let sessions = ds.list_sessions().unwrap();
+
+        let mut resolved = 0usize;
+        let mut missing = 0usize;
+        for session in sessions.iter().take(12) {
+            let images = ds
+                .query_messages(
+                    &MessageQuery::for_session(&session.id)
+                        .with_kinds(vec![MessageKind::Image])
+                        .with_pagination(5_000, 0),
+                )
+                .unwrap();
+            for message in images {
+                let Some(media) = message.media else {
+                    continue;
+                };
+                match MediaResolver::resolve_media(&ds, &media) {
+                    Ok(media) => {
+                        assert!(!media.bytes.is_empty());
+                        resolved += 1;
+                    }
+                    Err(MosuError::NotFound(_)) => missing += 1,
+                    Err(error) => panic!("unexpected QQ media error: {error}"),
+                }
+                if resolved >= 3 {
+                    break;
+                }
+            }
+            if resolved >= 3 {
+                break;
+            }
+        }
+        assert!(
+            resolved > 0,
+            "no real QQ image could be resolved (missing={missing})"
+        );
+        println!("resolved={resolved} missing={missing}");
     }
 
     #[test]

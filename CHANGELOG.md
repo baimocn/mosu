@@ -7,6 +7,16 @@
 
 ### 新增
 
+- **QQ NT 真机解密与统一浏览完成**（2026-12-14）
+  - 真实 `nt_msg.db` 120,682 页解密、0 HMAC 失配、27 个 WAL 帧合并；
+    `login.db` 固定密钥解密、`profile_info.db` / `group_info.db` 账号与群资料接入。
+  - 真实 `c2c_msg_table` / `group_msg_table` 数值列适配；方向、发送者、
+    群名片、昵称、Unix 秒时间与图片/表情/引用/合并转发 Protobuf 清洗。
+  - QQ 定向分页使用 `40027` 索引；媒体按本地 `Pic/Emoji/Ptt/File/Video`
+    一次性建索引，真实图片解析成功。
+  - 聊天浏览默认一次加载 **200 条**，按真实 `SourceKind` 区分微信/QQ，
+    上滑再取 200 条；搜索结果跳转上下文保持 source 一致。
+
 - **QQ NT 数据库解密**（`mosu qq`）：SQLCipher 层参数化，微信与 QQ 共用同一份
   页处理与 HMAC 代码
   - `core/sqlcipher/`：`CipherSpec` 承载 header_len / page_size / reserve /
@@ -248,6 +258,13 @@
 - `gui/assets/`：前端拆分模块（theme/app.css + core/views/app.js），无构建链
 
 ### 修复
+
+- QQ 会话被错误当成微信源查询，导致 QQ 浏览空白 → GUI 消息页现在携带
+  `SourceKind`，微信/QQ 同 ID 也不会串源。
+- QQ 转发消息泄露原始 XML、图片泄露下载 token、系统消息泄露裸 NT UID、
+  Ark/JSON 卡片显示 JSON 原文 → 统一清洗为占位符或 `prompt/title/desc` 可读文本。
+- 群聊按会话反复全表扫描 → 先用 `40027` 索引定向过滤并分页，472MB 真机库
+  可稳定同步与浏览。
 
 - `/api/status` 的 `data.ready` 误用懒加载状态（进程刚启动必然 false，
   导致每次重启都误弹首启向导）→ 改为判定配置链（密钥+目录）

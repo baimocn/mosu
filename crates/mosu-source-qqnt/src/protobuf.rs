@@ -45,6 +45,8 @@ pub struct ParsedMessageBody {
     pub has_video: bool,
     pub has_file: bool,
     pub has_emoticon: bool,
+    pub has_system: bool,
+    pub has_forward: bool,
 }
 
 fn read_varint(data: &[u8], pos: &mut usize) -> Option<u64> {
@@ -202,6 +204,9 @@ struct WalkState {
     has_file: bool,
     has_emoticon: bool,
     has_quote: bool,
+    has_system: bool,
+    has_forward: bool,
+    quote_segments: Vec<String>,
 }
 
 impl WalkState {
@@ -215,7 +220,7 @@ impl WalkState {
         }
     }
 
-    fn inspect_string(&mut self, s: &str) {
+    fn inspect_string(&mut self, s: &str, in_quote: bool) {
         let trimmed = s.trim();
         if trimmed.is_empty() {
             return;
@@ -272,18 +277,36 @@ impl WalkState {
             return;
         }
 
-        if !self.segments.iter().any(|existing| existing == s) {
-            self.segments.push(s.to_owned());
+        let target = if in_quote {
+            &mut self.quote_segments
+        } else {
+            &mut self.segments
+        };
+        if !target.iter().any(|existing| existing == s) {
+            target.push(s.to_owned());
         }
     }
 }
 
-fn walk_fields(fields: &[RawField<'_>], depth: usize, state: &mut WalkState) {
+fn is_non_content_string_field(field_number: u32) -> bool {
+    matches!(
+        field_number,
+        40001 | 40002 | 40003 | 40020 | 40021 | 40027 | 40030 | 40033 | 40050 | 40058
+            | 45503 | 45504 | 47402 | 47403 | 47404 | 48601
+    )
+}
+
+fn walk_fields(
+    fields: &[RawField<'_>],
+    depth: usize,
+    state: &mut WalkState,
+    in_quote: bool,
+) {
     if depth >= MAX_RECURSION_DEPTH {
         return;
     }
 
-    // Track whether this sub-message contains a media filename/md5 so we can pick up a size varint.
+    let mut local_quote = in_quote;
     let mut local_size_candidate: Option<u64> = None;
     let prev_hints_len = state.media_hints.len();
 
@@ -293,22 +316,25 @@ fn walk_fields(fields: &[RawField<'_>], depth: usize, state: &mut WalkState) {
                 if bytes.is_empty() {
                     continue;
                 }
+                let field_is_quote_body = field.field_number == 47423;
+                let nested_quote = local_quote || field_is_quote_body;
                 if looks_like_nested_message(bytes) {
                     if let Some(nested) = decode_fields(bytes) {
-                        walk_fields(&nested, depth + 1, state);
+                        walk_fields(&nested, depth + 1, state, nested_quote);
                     }
                 } else if is_clean_utf8(bytes)
                     && let Ok(s) = std::str::from_utf8(bytes)
                 {
-                    state.inspect_string(s);
+                    if !is_non_content_string_field(field.field_number) {
+                        state.inspect_string(s, local_quote);
+                    }
                 } else if let Some(nested) = decode_fields(bytes)
                     && !nested.is_empty()
                 {
-                    walk_fields(&nested, depth + 1, state);
+                    walk_fields(&nested, depth + 1, state, nested_quote);
                 }
             }
             FieldValue::Varint(v) => {
-                // Common QQ NT MsgElement.elementType tags when stored at field 1/45002.
                 if field.field_number == 45002 {
                     match v {
                         2 => state.has_image = true,
@@ -316,7 +342,12 @@ fn walk_fields(fields: &[RawField<'_>], depth: usize, state: &mut WalkState) {
                         4 => state.has_voice = true,
                         5 => state.has_video = true,
                         6 | 11 => state.has_emoticon = true,
-                        7 => state.has_quote = true,
+                        7 => {
+                            state.has_quote = true;
+                            local_quote = true;
+                        }
+                        8 => state.has_system = true,
+                        16 => state.has_forward = true,
                         _ => {}
                     }
                 } else if (16..=10_000_000_000).contains(&v) && local_size_candidate.is_none() {
@@ -330,6 +361,47 @@ fn walk_fields(fields: &[RawField<'_>], depth: usize, state: &mut WalkState) {
     if state.media_hints.len() > prev_hints_len && state.size_bytes.is_none() {
         state.size_bytes = local_size_candidate;
     }
+}
+
+fn looks_like_media_token(s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.len() < 24 || trimmed.chars().any(char::is_whitespace) {
+        return false;
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return false;
+    }
+    trimmed.bytes().all(|b| {
+        b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'_' | b'-' | b'=')
+    })
+}
+
+fn looks_like_media_payload(s: &str) -> bool {
+    let lower = s.trim().to_ascii_lowercase();
+    lower.starts_with("/download?")
+        || lower.starts_with("/storage/emulated/")
+        || lower.starts_with("file://")
+        || lower.contains("fileid=")
+        || lower.contains("appid=1407")
+        || lower.starts_with("&spec=")
+        || lower.contains("rkey=")
+        || lower.contains("multimedia.nt.qq.com.cn")
+        || lower.contains("&fileid=")
+        || lower.contains("&appid=")
+        || ((lower.starts_with("http://") || lower.starts_with("https://"))
+            && (lower.contains("qpic.cn")
+                || lower.contains("qlogo.cn")
+                || lower.contains("photo.store.qq.com")
+                || lower.contains("/download?")))
+}
+
+fn looks_like_raw_xml(s: &str) -> bool {
+    let trimmed = s.trim_start();
+    trimmed.starts_with("<?xml")
+        || trimmed.contains("<msg ")
+        || trimmed.contains("<appmsg")
+        || trimmed.contains("<refermsg")
+        || trimmed.contains("<forwardmsg")
 }
 
 /// Parses a QQ NT Protobuf message body into structured text and media hints.
@@ -349,15 +421,15 @@ pub fn parse_message_blob(data: &[u8]) -> ParsedMessageBody {
         // Guard against a plain UTF-8 string that happened to be valid protobuf wire bytes.
         if is_clean_utf8(data) && !looks_like_nested_message(data) {
             if let Ok(s) = std::str::from_utf8(data) {
-                state.inspect_string(s);
+                state.inspect_string(s, false);
             }
         } else {
-            walk_fields(&fields, 0, &mut state);
+            walk_fields(&fields, 0, &mut state, false);
         }
     } else if is_clean_utf8(data)
         && let Ok(s) = std::str::from_utf8(data)
     {
-        state.inspect_string(s);
+        state.inspect_string(s, false);
     }
 
     let primary_media_kind = if state.has_image {
@@ -388,25 +460,69 @@ pub fn parse_message_blob(data: &[u8]) -> ParsedMessageBody {
         m
     });
 
-    let mut text = state.segments.join("\n");
-    if text.is_empty()
-        && let Some(kind) = primary_media_kind
-    {
-        let label = match kind {
-            MediaKind::Image | MediaKind::Thumbnail => "[图片]",
-            MediaKind::Voice => "[语音]",
-            MediaKind::Video => "[视频]",
-            MediaKind::File | MediaKind::Other => "[文件]",
-            MediaKind::Emoticon => "[表情]",
-        };
-        if let Some(path) = state.local_path.as_deref() {
-            text = format!("{label} {path}");
-        } else {
-            text = label.to_owned();
-        }
+    let media_label = primary_media_kind.map(|kind| match kind {
+        MediaKind::Image | MediaKind::Thumbnail => "[图片]",
+        MediaKind::Voice => "[语音]",
+        MediaKind::Video => "[视频]",
+        MediaKind::File | MediaKind::Other => "[文件]",
+        MediaKind::Emoticon => "[表情]",
+    });
+
+    let mut segments = state.segments;
+    if state.has_forward {
+        // Legacy forward XML contains a raw transport token and the full XML
+        // payload. Never surface either in the chat stream.
+        segments = vec!["[聊天记录]".to_owned()];
+    } else if primary_media_kind.is_some() {
+        segments.retain(|segment| {
+            !looks_like_media_token(segment)
+                && !looks_like_media_payload(segment)
+                && !looks_like_raw_xml(segment)
+        });
     }
 
-    let kind_hint = if state.has_quote {
+    let mut text = segments.join("\n");
+    if state.has_forward {
+        text = "[聊天记录]".to_owned();
+    } else if state.has_quote {
+        let mut quote_text = state.quote_segments.join("\n");
+        if quote_text.trim().is_empty() {
+            quote_text = "[引用消息]".to_owned();
+        }
+        let quote_text = quote_text
+            .lines()
+            .map(|line| format!("> {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        text = if text.trim().is_empty() {
+            quote_text
+        } else {
+            format!("{text}\n{quote_text}")
+        };
+        segments = vec![text.clone()];
+    } else if let Some(label) = media_label {
+        if text.is_empty() {
+            text = match primary_media_kind {
+                Some(MediaKind::Voice | MediaKind::Video | MediaKind::File | MediaKind::Other) => {
+                    state.local_path.as_deref().map_or_else(
+                        || label.to_owned(),
+                        |path| format!("{label} {path}"),
+                    )
+                }
+                _ => label.to_owned(),
+            };
+        } else if !text.trim_start().starts_with(label) {
+            text = format!("{label} {text}");
+        }
+    } else if text.is_empty() && state.has_system {
+        text = "[系统消息]".to_owned();
+    }
+
+    let kind_hint = if state.has_system {
+        Some(MessageKind::System)
+    } else if state.has_forward {
+        Some(MessageKind::Forward)
+    } else if state.has_quote {
         Some(MessageKind::Quote)
     } else if state.has_image {
         Some(MessageKind::Image)
@@ -426,7 +542,7 @@ pub fn parse_message_blob(data: &[u8]) -> ParsedMessageBody {
 
     ParsedMessageBody {
         text,
-        segments: state.segments,
+        segments,
         kind_hint,
         media,
         media_hints: state.media_hints,
@@ -435,5 +551,7 @@ pub fn parse_message_blob(data: &[u8]) -> ParsedMessageBody {
         has_video: state.has_video,
         has_file: state.has_file,
         has_emoticon: state.has_emoticon,
+        has_system: state.has_system,
+        has_forward: state.has_forward,
     }
 }

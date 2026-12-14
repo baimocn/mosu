@@ -16,7 +16,9 @@ use mosu_bot::{
     load_corpus_from_str,
 };
 use mosu_index::{IndexStore, IngestStats, ReadOnlySqlSandbox};
-use mosu_model::{MediaRef, Message as ChatMessage, Moment, MomentComment, SourceKind};
+use mosu_model::{
+    MediaRef, MediaResolver, Message as ChatMessage, Moment, MomentComment, SourceKind,
+};
 use mosu_source_qqnt::{QqNtConfig, QqNtDataSource};
 use mosu_source_wechat::{WeChatConfig, WeChatDataSource};
 use serde::{Deserialize, Serialize};
@@ -49,6 +51,7 @@ pub enum SessionPageKind {
 #[derive(Debug, Clone)]
 pub struct SessionMessagePage {
     pub session_id: String,
+    pub source: SourceKind,
     pub messages: Vec<ChatMessage>,
     pub total: usize,
     pub kind: SessionPageKind,
@@ -565,6 +568,7 @@ pub fn load_moments_from_db(db_path: &Path) -> Vec<Moment> {
 pub async fn load_session_messages_async(
     db_path: PathBuf,
     session_id: String,
+    source: SourceKind,
     offset: usize,
     limit: usize,
     kind: SessionPageKind,
@@ -573,13 +577,14 @@ pub async fn load_session_messages_async(
         let store =
             IndexStore::open_readonly(&db_path).map_err(|e| format!("打开只读索引失败: {e}"))?;
         let total = store
-            .count_messages_for_session(SourceKind::WeChat, &session_id)
+            .count_messages_for_session(source, &session_id)
             .map_err(|e| format!("统计会话消息失败: {e}"))?;
         let messages = store
-            .messages_for_session(SourceKind::WeChat, &session_id, limit, offset)
+            .messages_for_session(source, &session_id, limit, offset)
             .map_err(|e| format!("读取会话消息失败: {e}"))?;
         Ok(SessionMessagePage {
             session_id,
+            source,
             messages,
             total,
             kind,
@@ -593,6 +598,7 @@ pub async fn load_session_messages_async(
 pub async fn load_message_context_async(
     db_path: PathBuf,
     session_id: String,
+    source: SourceKind,
     message_id: String,
     before: usize,
     after: usize,
@@ -601,13 +607,14 @@ pub async fn load_message_context_async(
         let store =
             IndexStore::open_readonly(&db_path).map_err(|e| format!("打开只读索引失败: {e}"))?;
         let total = store
-            .count_messages_for_session(SourceKind::WeChat, &session_id)
+            .count_messages_for_session(source, &session_id)
             .map_err(|e| format!("统计会话消息失败: {e}"))?;
         let messages = store
-            .messages_around(SourceKind::WeChat, &session_id, &message_id, before, after)
+            .messages_around(source, &session_id, &message_id, before, after)
             .map_err(|e| format!("读取消息上下文失败: {e}"))?;
         Ok(SessionMessagePage {
             session_id,
+            source,
             messages,
             total,
             kind: SessionPageKind::Context,
@@ -617,13 +624,18 @@ pub async fn load_message_context_async(
     .map_err(|e| format!("消息上下文任务异常: {e}"))?
 }
 
-/// Resolves a WeChat media reference (image / emoticon / voice / file) to raw bytes.
-pub async fn resolve_media_bytes_async(media: MediaRef) -> Result<Vec<u8>, String> {
+/// Resolves a WeChat or QQ NT media reference (image / emoticon / voice / file)
+/// to raw bytes using the source that produced the message.
+pub async fn resolve_media_bytes_async(source: SourceKind, media: MediaRef) -> Result<Vec<u8>, String> {
     tokio::task::spawn_blocking(move || {
-        let source = configured_wechat_source()?;
-        let resolved = source
-            .resolve_media(&media)
-            .map_err(|e| format!("解密媒体失败: {e}"))?;
+        let resolved = match source {
+            SourceKind::WeChat => configured_wechat_source()?
+                .resolve_media(&media)
+                .map_err(|e| format!("解密微信媒体失败: {e}"))?,
+            SourceKind::QqNt => configured_qqnt_source()?
+                .resolve_media(&media)
+                .map_err(|e| format!("解密 QQ NT 媒体失败: {e}"))?,
+        };
         Ok(resolved.bytes)
     })
     .await
@@ -664,6 +676,36 @@ pub async fn resolve_builtin_emoticons_async(
             .map(|name| (name, Err(message.clone())))
             .collect()
     })
+}
+
+fn configured_qqnt_source() -> Result<Arc<QqNtDataSource>, String> {
+    static SOURCE: OnceLock<Mutex<Option<Arc<QqNtDataSource>>>> = OnceLock::new();
+    let cache = SOURCE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some(source) = guard.as_ref()
+    {
+        return Ok(Arc::clone(source));
+    }
+    let source = Arc::new(open_configured_qqnt_source()?);
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some(Arc::clone(&source));
+    }
+    Ok(source)
+}
+
+fn open_configured_qqnt_source() -> Result<QqNtDataSource, String> {
+    let config_path = default_config_path();
+    let cfg = GuiConfig::load_from(&config_path).unwrap_or_default();
+    let db_path = cfg
+        .qqnt_db_path
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "config.json 未配置 QQ NT nt_msg.db 路径".to_string())?;
+    let key = cfg
+        .qqnt_key
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "config.json 未配置 qqnt_key".to_string())?;
+    let qq_cfg = QqNtConfig::new(db_path.trim()).with_key(key.trim());
+    QqNtDataSource::open(qq_cfg).map_err(|e| format!("打开 QQ NT 数据源失败: {e}"))
 }
 
 fn configured_wechat_source() -> Result<Arc<WeChatDataSource>, String> {

@@ -1,0 +1,48 @@
+{
+  "title": "QQ NT 真机解密、媒体解析与统一索引验收",
+  "level": "L3",
+  "date": "2026-12-14",
+  "environment": {
+    "qq_version": "3.2.36-55173",
+    "nt_msg_db": "/home/baimo/.config/QQ/nt_qq_69fa750ea7fb2ad2e4d34a5d4a00818a/nt_db/nt_msg.db",
+    "unified_index": "/home/baimo/.mosu/index.db"
+  },
+  "claims": [
+    {
+      "text": "真实 QQ NT 主库页 HMAC 验真通过，解密 120,682 页且 0 页失配",
+      "evidence": "mosu-cli qq unlock: pages=120682, mismatched=0, wal_frames=27, wal_warning=null"
+    },
+    {
+      "text": "真实 login.db 使用固定预登录密钥解密并合并 15 个 WAL 帧，SQLite integrity_check=ok",
+      "evidence": "MOSU_QQ_LOGIN_DB=... cargo test -p mosu-source-qqnt real_login_db_wal_and_account_mapping_when_configured"
+    },
+    {
+      "text": "真实消息表结构已核对：c2c_msg_table 6,491 行、group_msg_table 361,841 行、recent_contact_v3_table 237 行",
+      "evidence": "sqlite3 -readonly nt_msg_plain.db"
+    },
+    {
+      "text": "profile_info.db 与 group_info.db 已解密并接入备注、群名、群名片",
+      "evidence": "profile_info_v6 4,340 行、group_detail_info_ver1 51 行、group_member3 5,073 行"
+    },
+    {
+      "text": "统一索引已包含微信与 QQ NT：677,232 条消息、561 个会话",
+      "evidence": "wechat=308886 messages/200 sessions; qqnt=368346 messages/280 sessions"
+    },
+    {
+      "text": "QQ 数据质量门禁：空 sender_name=0、sender_name=sender_id=0、空 content=0、XML 泄露=0、图片传输 token 泄露=0、JSON 原文=0",
+      "evidence": "sqlite3 SQL assertions on ~/.mosu/index.db"
+    },
+    {
+      "text": "真实 QQ 媒体可解析：至少 3 张本地图片成功解析；未下载媒体安全返回 NotFound",
+      "evidence": "MOSU_QQ_REAL_DB=... cargo test -p mosu-source-qqnt real_qq_media_resolves_when_configured -- --nocapture; resolved=3 missing=7"
+    },
+    {
+      "text": "真实索引分页 200 条门禁：随机 10 个微信会话 + 10 个 QQ 会话，每会话连续两页各 200 条，顺序正确且无重复",
+      "evidence": "MOSU_REAL_INDEX_DB=... cargo test -p mosu-gui real_index_session_pages_are_200_and_non_overlapping_when_configured -- --nocapture"
+    },
+    {
+      "text": "全工作区测试、Clippy 与 release 构建通过",
+      "evidence": "cargo test --workspace; cargo clippy --workspace --all-targets -- -D warnings; cargo build --release -p mosu-cli -p mosu-gui"
+    }
+  ]
+}

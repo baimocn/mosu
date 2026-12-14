@@ -37,7 +37,7 @@ use crate::theme::ThemeMode;
 use crate::views;
 
 /// Default page size for message stream pagination in Browse view.
-pub const DEFAULT_BROWSE_PAGE_SIZE: usize = 30;
+pub const DEFAULT_BROWSE_PAGE_SIZE: usize = 200;
 
 /// Primary navigation tabs for the 11 native desktop views.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -171,7 +171,10 @@ pub enum Message {
     BrowseSourceChanged(SourceFilter),
     SessionFilterChanged(String),
     ToggleShowEmptySessions,
-    SelectSession(String),
+    SelectSession {
+        session_id: String,
+        source: SourceKind,
+    },
     LoadMoreMessages,
     SessionMessagesLoaded(Box<backend::SessionMessagePage>),
     SessionMessagesLoadFailed(String),
@@ -266,6 +269,7 @@ pub struct MosuApp {
     pub sessions: Vec<Session>,
     pub all_messages: Vec<ChatMessage>,
     pub selected_session_id: Option<String>,
+    pub selected_session_source: Option<SourceKind>,
     pub message_page_limit: usize,
     pub show_empty_sessions: bool,
     pub session_messages: Vec<ChatMessage>,
@@ -399,18 +403,22 @@ impl MosuApp {
             .ok()
             .and_then(|value| nav_tab_from_env(&value))
             .unwrap_or_default();
-        let selected_session_id = std::env::var("MOSU_GUI_START_SESSION")
+        let requested_session = std::env::var("MOSU_GUI_START_SESSION")
             .ok()
             .map(|value| value.trim().to_string())
-            .filter(|id| snapshot.sessions.iter().any(|s| s.id == *id))
+            .filter(|id| !id.is_empty());
+        let initial_session = requested_session
+            .as_deref()
+            .and_then(|id| snapshot.sessions.iter().find(|s| s.id == id))
             .or_else(|| {
                 snapshot
                     .sessions
                     .iter()
                     .find(|s| s.message_count > 0 && s.kind != SessionKind::Official)
-                    .map(|s| s.id.clone())
             })
-            .or_else(|| snapshot.sessions.first().map(|s| s.id.clone()));
+            .or_else(|| snapshot.sessions.first());
+        let selected_session_id = initial_session.map(|s| s.id.clone());
+        let selected_session_source = initial_session.map(|s| s.source);
         let branch_tree = build_sample_branch_tree();
         let (number_audit, contract_report) = build_sample_audit_and_contract(&branch_tree);
 
@@ -478,6 +486,7 @@ impl MosuApp {
             sessions: snapshot.sessions,
             all_messages: snapshot.all_messages,
             selected_session_id,
+            selected_session_source,
             message_page_limit: DEFAULT_BROWSE_PAGE_SIZE,
             show_empty_sessions: false,
             session_messages: Vec::new(),
@@ -621,11 +630,14 @@ impl MosuApp {
             }
             Message::DataLoaded(snap) => {
                 self.apply_snapshot(*snap);
-                if let Some(session_id) = self.selected_session_id.clone() {
+                if let (Some(session_id), Some(source)) =
+                    (self.selected_session_id.clone(), self.selected_session_source)
+                {
                     self.session_messages_loading = true;
                     return load_session_page_task(
                         &self.db_path,
                         session_id,
+                        source,
                         0,
                         DEFAULT_BROWSE_PAGE_SIZE,
                         backend::SessionPageKind::Latest,
@@ -635,14 +647,19 @@ impl MosuApp {
             Message::BrowseSourceChanged(filter) => {
                 self.browse_source = filter;
                 self.message_page_limit = DEFAULT_BROWSE_PAGE_SIZE;
-                let first_matching = self.filtered_sessions().first().map(|s| s.id.clone());
-                self.selected_session_id = first_matching.clone();
+                let first_matching = self
+                    .filtered_sessions()
+                    .first()
+                    .map(|s| (s.id.clone(), s.source));
+                self.selected_session_id = first_matching.as_ref().map(|(id, _)| id.clone());
+                self.selected_session_source = first_matching.as_ref().map(|(_, source)| *source);
                 self.reset_session_stream();
-                if let Some(session_id) = first_matching {
+                if let Some((session_id, source)) = first_matching {
                     self.session_messages_loading = true;
                     return load_session_page_task(
                         &self.db_path,
                         session_id,
+                        source,
                         0,
                         DEFAULT_BROWSE_PAGE_SIZE,
                         backend::SessionPageKind::Latest,
@@ -657,16 +674,27 @@ impl MosuApp {
                 let still_visible = self
                     .selected_session_id
                     .as_deref()
-                    .is_some_and(|id| self.filtered_sessions().iter().any(|s| s.id == id));
+                    .zip(self.selected_session_source)
+                    .is_some_and(|(id, source)| {
+                        self.filtered_sessions()
+                            .iter()
+                            .any(|s| s.id == id && s.source == source)
+                    });
                 if !still_visible {
-                    let first_matching = self.filtered_sessions().first().map(|s| s.id.clone());
-                    self.selected_session_id = first_matching.clone();
+                    let first_matching = self
+                        .filtered_sessions()
+                        .first()
+                        .map(|s| (s.id.clone(), s.source));
+                    self.selected_session_id = first_matching.as_ref().map(|(id, _)| id.clone());
+                    self.selected_session_source =
+                        first_matching.as_ref().map(|(_, source)| *source);
                     self.reset_session_stream();
-                    if let Some(session_id) = first_matching {
+                    if let Some((session_id, source)) = first_matching {
                         self.session_messages_loading = true;
                         return load_session_page_task(
                             &self.db_path,
                             session_id,
+                            source,
                             0,
                             DEFAULT_BROWSE_PAGE_SIZE,
                             backend::SessionPageKind::Latest,
@@ -674,21 +702,29 @@ impl MosuApp {
                     }
                 }
             }
-            Message::SelectSession(session_id) => {
+            Message::SelectSession {
+                session_id,
+                source,
+            } => {
                 self.selected_session_id = Some(session_id.clone());
+                self.selected_session_source = Some(source);
                 self.message_page_limit = DEFAULT_BROWSE_PAGE_SIZE;
                 self.reset_session_stream();
                 self.session_messages_loading = true;
                 return load_session_page_task(
                     &self.db_path,
                     session_id,
+                    source,
                     0,
                     DEFAULT_BROWSE_PAGE_SIZE,
                     backend::SessionPageKind::Latest,
                 );
             }
             Message::LoadMoreMessages => {
-                let Some(session_id) = self.selected_session_id.clone() else {
+                let (Some(session_id), Some(source)) = (
+                    self.selected_session_id.clone(),
+                    self.selected_session_source,
+                ) else {
                     return Task::none();
                 };
                 if self.session_messages_loading
@@ -704,6 +740,7 @@ impl MosuApp {
                 return load_session_page_task(
                     &self.db_path,
                     session_id,
+                    source,
                     offset,
                     DEFAULT_BROWSE_PAGE_SIZE,
                     backend::SessionPageKind::Older,
@@ -711,7 +748,9 @@ impl MosuApp {
             }
             Message::SessionMessagesLoaded(page) => {
                 let page = *page;
-                if self.selected_session_id.as_deref() != Some(page.session_id.as_str()) {
+                if self.selected_session_id.as_deref() != Some(page.session_id.as_str())
+                    || self.selected_session_source != Some(page.source)
+                {
                     return Task::none();
                 }
                 self.session_messages_loading = false;
@@ -738,8 +777,10 @@ impl MosuApp {
             }
             Message::OpenSearchHit(hit) => {
                 let message = hit.message;
+                let source = message.source;
                 self.active_tab = NavTab::Browse;
                 self.reset_session_stream();
+                self.selected_session_source = Some(source);
                 self.selected_session_id = Some(message.session_id.clone());
                 self.highlighted_message_id = Some(message.id.clone());
                 self.session_messages_loading = true;
@@ -747,6 +788,7 @@ impl MosuApp {
                 return load_message_context_task(
                     &self.db_path,
                     message.session_id,
+                    source,
                     message.id,
                     15,
                     15,
@@ -1181,7 +1223,7 @@ impl MosuApp {
                 self.media_loading.insert(message.id.clone());
                 let message_id = message.id.clone();
                 tasks.push(Task::perform(
-                    backend::resolve_media_bytes_async(media),
+                    backend::resolve_media_bytes_async(message.source, media),
                     move |result| match result {
                         Ok(bytes) => Message::MediaLoaded {
                             message_id: message_id.clone(),
@@ -1557,13 +1599,20 @@ impl MosuApp {
         let selected_visible = self
             .selected_session_id
             .as_deref()
-            .is_some_and(|id| self.filtered_sessions().iter().any(|s| s.id == id));
+            .zip(self.selected_session_source)
+            .is_some_and(|(id, source)| {
+                self.filtered_sessions()
+                    .iter()
+                    .any(|s| s.id == id && s.source == source)
+            });
         if !selected_visible {
-            self.selected_session_id = self
+            let fallback = self
                 .filtered_sessions()
                 .first()
-                .map(|s| s.id.clone())
-                .or_else(|| self.sessions.first().map(|s| s.id.clone()));
+                .map(|s| (s.id.clone(), s.source))
+                .or_else(|| self.sessions.first().map(|s| (s.id.clone(), s.source)));
+            self.selected_session_id = fallback.as_ref().map(|(id, _)| id.clone());
+            self.selected_session_source = fallback.as_ref().map(|(_, source)| *source);
             self.reset_session_stream();
         }
     }
@@ -1644,13 +1693,14 @@ fn is_non_emoji_token(name: &str) -> bool {
 fn load_session_page_task(
     db_path: &Path,
     session_id: String,
+    source: SourceKind,
     offset: usize,
     limit: usize,
     kind: backend::SessionPageKind,
 ) -> Task<Message> {
     let db_path = db_path.to_path_buf();
     Task::perform(
-        backend::load_session_messages_async(db_path, session_id, offset, limit, kind),
+        backend::load_session_messages_async(db_path, session_id, source, offset, limit, kind),
         |result| match result {
             Ok(page) => Message::SessionMessagesLoaded(Box::new(page)),
             Err(error) => Message::SessionMessagesLoadFailed(error),
@@ -1661,13 +1711,21 @@ fn load_session_page_task(
 fn load_message_context_task(
     db_path: &Path,
     session_id: String,
+    source: SourceKind,
     message_id: String,
     before: usize,
     after: usize,
 ) -> Task<Message> {
     let db_path = db_path.to_path_buf();
     Task::perform(
-        backend::load_message_context_async(db_path, session_id, message_id, before, after),
+        backend::load_message_context_async(
+            db_path,
+            session_id,
+            source,
+            message_id,
+            before,
+            after,
+        ),
         |result| match result {
             Ok(page) => Message::SessionMessagesLoaded(Box::new(page)),
             Err(error) => Message::SessionMessagesLoadFailed(error),

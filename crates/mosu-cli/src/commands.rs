@@ -382,6 +382,20 @@ fn handle_key(action: KeyCommands, config_path: &Path, format: OutputFormat) -> 
     }
 }
 
+fn resolve_qqnt_key(cli_key: Option<String>, config_key: Option<String>) -> Result<String> {
+    cli_key
+        .or(config_key)
+        .or_else(|| std::env::var("MOSU_QQNT_KEY").ok())
+        .map(|key| key.trim().to_string())
+        .filter(|key| !key.is_empty())
+        .ok_or_else(|| {
+            MosuError::InvalidArgument(
+                "missing 16-character QQ NT key: pass --key, set qqnt_key in config.json, or set MOSU_QQNT_KEY"
+                    .to_string(),
+            )
+        })
+}
+
 fn handle_qq(action: QqCommands, config_path: &Path, format: OutputFormat) -> Result<Option<String>> {
     let cfg = MosuConfig::load_from(config_path)?;
     match action {
@@ -418,11 +432,7 @@ fn handle_qq(action: QqCommands, config_path: &Path, format: OutputFormat) -> Re
                         "missing --db path (and qqnt_db_path not set in config.json)".to_string(),
                     )
                 })?;
-            let key_str = key.or(cfg.qqnt_key).ok_or_else(|| {
-                MosuError::InvalidArgument(
-                    "missing --key (and qqnt_key not set in config.json)".to_string(),
-                )
-            })?;
+            let key_str = resolve_qqnt_key(key, cfg.qqnt_key)?;
             let rep = qq_verify(&db_path, &key_str)?;
             let out = json!({
                 "db": db_path.display().to_string(),
@@ -446,11 +456,7 @@ fn handle_qq(action: QqCommands, config_path: &Path, format: OutputFormat) -> Re
                         "missing --db path (and qqnt_db_path not set in config.json)".to_string(),
                     )
                 })?;
-            let key_str = key.or(cfg.qqnt_key).ok_or_else(|| {
-                MosuError::InvalidArgument(
-                    "missing --key (and qqnt_key not set in config.json)".to_string(),
-                )
-            })?;
+            let key_str = resolve_qqnt_key(key, cfg.qqnt_key)?;
             let report = qq_unlock(&db_path, &key_str, &out, allow_mismatch)?;
             let val = json!({
                 "src": db_path.display().to_string(),
@@ -459,6 +465,8 @@ fn handle_qq(action: QqCommands, config_path: &Path, format: OutputFormat) -> Re
                 "pages": report.pages,
                 "mismatched": report.mismatched,
                 "bytes": report.bytes,
+                "wal_frames": report.wal_frames,
+                "wal_warning": report.wal_warning,
             });
             Ok(Some(render_value(&val, format)))
         }
@@ -513,7 +521,10 @@ fn handle_index(
                 && let Some(db) = qqnt_db.or_else(|| cfg.qqnt_db_path.clone().map(PathBuf::from))
             {
                 let mut qq_cfg = QqNtConfig::new(db);
-                if let Some(k) = qqnt_key.or_else(|| cfg.qqnt_key.clone()) {
+                if let Some(k) = qqnt_key
+                    .or_else(|| cfg.qqnt_key.clone())
+                    .or_else(|| std::env::var("MOSU_QQNT_KEY").ok())
+                {
                     qq_cfg = qq_cfg.with_key(k);
                 }
                 let ds = QqNtDataSource::open(qq_cfg)?;

@@ -4,12 +4,18 @@
 
 use std::collections::HashSet;
 use std::env;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use mosu_crypto::{QQ_NT, VerifyReport, decrypt_file, parse_key, verify_key};
+use mosu_crypto::{
+    QQ_NT, VerifyReport, WAL_FRAME_HEADER_SIZE, WAL_HEADER_SIZE, decrypt_file, decrypt_wal,
+    first_page, parse_key, verify_key,
+};
 use mosu_model::{MosuError, Result};
+use rusqlite::{Connection, OpenFlags, types::ValueRef};
 use serde::{Deserialize, Serialize};
+use tempfile::TempDir;
 
 use crate::wrapper::sniff;
 
@@ -18,6 +24,9 @@ pub const DB_NAME: &str = "nt_msg.db";
 
 /// Default HMAC mismatch tolerance when unlocking a QQ NT database.
 pub const DEFAULT_ALLOW_MISMATCH: usize = 2;
+
+/// Fixed passphrase QQ NT bakes into the client for the global `login.db`.
+pub const QQNT_LOGIN_DB_KEY: &str = "BD156D6710D54D8782F4";
 
 /// Metadata summary returned by [`info`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,6 +55,106 @@ pub struct UnlockReport {
     pub spec: String,
     pub header_len: usize,
     pub salt: String,
+    /// Number of plaintext WAL frames folded into the output.
+    pub wal_frames: usize,
+    /// Present when a non-empty `-wal` sidecar existed but could not be replayed.
+    pub wal_warning: Option<String>,
+}
+
+/// Cached QQ account identity read from the fixed-key global `login.db`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoginAccount {
+    pub uin: String,
+    pub uid: String,
+    pub nick: String,
+    /// Cached local avatar path from `login_table.1011`.
+    pub avatar: Option<String>,
+    /// QQ instance directory name (`nt_qq_<hash>`) parsed from the avatar path.
+    pub instance: Option<String>,
+}
+
+fn value_to_string(value: ValueRef<'_>) -> String {
+    match value {
+        ValueRef::Null => String::new(),
+        ValueRef::Integer(i) => i.to_string(),
+        ValueRef::Real(f) => f.to_string(),
+        ValueRef::Text(bytes) | ValueRef::Blob(bytes) => {
+            String::from_utf8_lossy(bytes).into_owned()
+        }
+    }
+}
+
+fn instance_from_avatar_path(path: &str) -> Option<String> {
+    let start = path.find("nt_qq_")?;
+    let rest = &path[start..];
+    let end = rest.find(['/', '\\']).unwrap_or(rest.len());
+    let instance = &rest[..end];
+    (!instance.is_empty()).then(|| instance.to_owned())
+}
+
+/// Finds the global `login.db` that corresponds to an account `nt_msg.db`.
+///
+/// Layouts handled:
+/// - Linux: `~/.config/QQ/nt_qq_<hash>/nt_db/nt_msg.db` -> `~/.config/QQ/global/nt_db/login.db`
+/// - Windows: `.../QQNT/nt_qq_<hash>/nt_db/nt_msg.db` -> `.../QQNT/global/nt_db/login.db`
+#[must_use]
+pub fn find_login_db_for_account(db_path: impl AsRef<Path>) -> Option<PathBuf> {
+    let db_path = db_path.as_ref();
+    let account_root = db_path.parent()?.parent()?;
+    let qq_root = account_root.parent()?;
+    let candidate = qq_root.join("global").join("nt_db").join("login.db");
+    candidate.is_file().then_some(candidate)
+}
+
+/// Decrypts the global `login.db` (including its WAL) and returns cached account identities.
+///
+/// This is disk-only: the passphrase is QQ's fixed public pre-login key and the
+/// source database is never modified.
+pub fn login_accounts(login_db: impl AsRef<Path>) -> Result<Vec<LoginAccount>> {
+    let src = login_db.as_ref();
+    if !src.is_file() {
+        return Err(MosuError::NotFound(format!(
+            "QQ NT login.db 不存在: {}",
+            src.display()
+        )));
+    }
+    let temp = TempDir::new()?;
+    let plain = temp.path().join("login_plain.db");
+    unlock(src, QQNT_LOGIN_DB_KEY, &plain, DEFAULT_ALLOW_MISMATCH)?;
+
+    let conn = Connection::open_with_flags(&plain, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| MosuError::Database(format!("打开解密后的 login.db 失败: {e}")))?;
+    let mut stmt = conn
+        .prepare(r#"SELECT "1000", "1001", "1007", "1011" FROM login_table"#)
+        .map_err(|e| MosuError::Database(format!("查询 login_table 失败: {e}")))?;
+    let mut rows = stmt
+        .query([])
+        .map_err(|e| MosuError::Database(format!("读取 login_table 失败: {e}")))?;
+    let mut accounts = Vec::new();
+    while let Some(row) = rows
+        .next()
+        .map_err(|e| MosuError::Database(format!("遍历 login_table 失败: {e}")))?
+    {
+        let column = |idx| {
+            row.get_ref(idx)
+                .map_err(|e| MosuError::Database(format!("读取 login_table 列失败: {e}")))
+        };
+        let uin = value_to_string(column(0)?);
+        let uid = value_to_string(column(1)?);
+        let nick = value_to_string(column(2)?);
+        let avatar = value_to_string(column(3)?);
+        if uid.is_empty() {
+            continue;
+        }
+        accounts.push(LoginAccount {
+            uin,
+            uid,
+            nick,
+            instance: instance_from_avatar_path(&avatar),
+            avatar: (!avatar.is_empty()).then_some(avatar),
+        });
+    }
+    Ok(accounts)
 }
 
 fn home_dir() -> Option<PathBuf> {
@@ -203,6 +312,120 @@ fn is_same_path(src: &Path, dst: &Path) -> bool {
     false
 }
 
+fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+#[cfg(unix)]
+fn set_private_permissions(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+}
+
+#[cfg(not(unix))]
+fn set_private_permissions(_path: &Path) {}
+
+/// Cleans the transient plaintext `.part`, `-wal`, and `-shm` files on failure.
+struct UnlockPartGuard {
+    db: PathBuf,
+    armed: bool,
+}
+
+impl UnlockPartGuard {
+    fn new(db: PathBuf) -> Self {
+        Self { db, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    fn cleanup(&self) {
+        for path in [
+            self.db.clone(),
+            sidecar_path(&self.db, "-wal"),
+            sidecar_path(&self.db, "-shm"),
+        ] {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+impl Drop for UnlockPartGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.cleanup();
+        }
+    }
+}
+
+fn normalize_rollback_header(path: &Path) -> Result<()> {
+    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+    file.seek(SeekFrom::Start(18))?;
+    let mut versions = [0u8; 2];
+    file.read_exact(&mut versions)?;
+    // SQLite writes 2/2 for WAL mode. A decrypted checkpoint with no sidecar
+    // is self-contained, so mark it as rollback-journal mode. Leave synthetic
+    // or already-normalized headers untouched.
+    if versions == [2, 2] {
+        file.seek(SeekFrom::Start(18))?;
+        file.write_all(&[1, 1])?;
+        file.sync_all()?;
+    }
+    Ok(())
+}
+
+fn replay_plain_wal(db_path: &Path, plain_wal: &[u8]) -> Result<()> {
+    let wal_path = sidecar_path(db_path, "-wal");
+    fs::write(&wal_path, plain_wal)?;
+    set_private_permissions(&wal_path);
+
+    let conn = rusqlite::Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+    )
+    .map_err(|e| MosuError::Database(format!("打开 WAL 回放临时库失败: {e}")))?;
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+        .map_err(|e| MosuError::Database(format!("回放 QQ NT WAL 失败: {e}")))?;
+    let mode: String = conn
+        .query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))
+        .map_err(|e| MosuError::Database(format!("切换临时库日志模式失败: {e}")))?;
+    drop(conn);
+    if !mode.eq_ignore_ascii_case("delete") {
+        return Err(MosuError::Database(format!(
+            "WAL 回放后未能切换到 DELETE 日志模式（当前 {mode}）"
+        )));
+    }
+
+    for path in [
+        wal_path,
+        sidecar_path(db_path, "-shm"),
+    ] {
+        let _ = fs::remove_file(path);
+    }
+    Ok(())
+}
+
+fn install_part(part_path: &Path, out_path: &Path) -> Result<()> {
+    set_private_permissions(part_path);
+    match fs::rename(part_path, out_path) {
+        Ok(()) => Ok(()),
+        Err(first_error) => {
+            // Windows does not atomically replace an existing target. The part
+            // file is already complete and flushed, so only replace at this point.
+            if out_path.exists() {
+                fs::remove_file(out_path)?;
+                fs::rename(part_path, out_path)?;
+                Ok(())
+            } else {
+                Err(first_error.into())
+            }
+        }
+    }
+}
+
 /// Decrypts an encrypted QQ NT database to `out_path` as a standard plaintext SQLite file.
 ///
 /// Refuses to overwrite the source file in place. Atomic write and `.part` cleanup are handled
@@ -229,16 +452,127 @@ pub fn unlock(
     }
 
     let key = parse_key(key_text).map_err(|e| MosuError::Crypto(e.to_string()))?;
-    let stats = decrypt_file(src, dst, &key, &QQ_NT, allow_mismatch)
+    let part_path = sidecar_path(dst, ".part");
+    let mut guard = UnlockPartGuard::new(part_path.clone());
+    guard.cleanup();
+
+    // Decrypt the database stream into a same-directory part file. The original
+    // file is never opened for writing.
+    let stats = decrypt_file(src, &part_path, &key, &QQ_NT, allow_mismatch)
         .map_err(|e| MosuError::Crypto(e.to_string()))?;
+
+    let wal_path = sidecar_path(src, "-wal");
+    let encrypted_wal = match fs::read(&wal_path) {
+        Ok(bytes) if bytes.len() > WAL_HEADER_SIZE => Some(bytes),
+        Ok(_) => None,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(MosuError::Crypto(format!(
+                "读取 QQ NT WAL 失败 {}: {error}",
+                wal_path.display()
+            )));
+        }
+    };
+
+    let mut wal_frames = 0usize;
+    let mut wal_warning = None;
+    if let Some(wal_bytes) = encrypted_wal {
+        let page1 = first_page(src, &QQ_NT).map_err(|e| MosuError::Crypto(e.to_string()))?;
+        match decrypt_wal(&wal_bytes, &page1, &key, &QQ_NT) {
+            Ok(Some(plain_wal)) => {
+                wal_frames = (plain_wal.len().saturating_sub(WAL_HEADER_SIZE))
+                    / (WAL_FRAME_HEADER_SIZE + QQ_NT.page_size());
+                if wal_frames > 0 {
+                    replay_plain_wal(&part_path, &plain_wal)?;
+                } else {
+                    normalize_rollback_header(&part_path)?;
+                }
+            }
+            Ok(None) => {
+                normalize_rollback_header(&part_path)?;
+                wal_warning = Some(
+                    "WAL 头部或帧校验未通过，已使用主库最后一次检查点".to_owned(),
+                );
+            }
+            Err(error) => {
+                normalize_rollback_header(&part_path)?;
+                wal_warning = Some(format!(
+                    "WAL 无法回放（{error}），已使用主库最后一次检查点"
+                ));
+            }
+        }
+    } else {
+        // A WAL-mode SQLite header without a sidecar would make read-only
+        // consumers attempt to create -shm/-wal. The plaintext output is now a
+        // self-contained checkpoint, so mark it as rollback-journal mode.
+        normalize_rollback_header(&part_path)?;
+    }
+
+    let bytes = fs::metadata(&part_path)?.len();
+    install_part(&part_path, dst)?;
+    guard.disarm();
 
     Ok(UnlockReport {
         out: dst.to_path_buf(),
-        pages: stats.pages,
+        pages: usize::try_from(bytes / QQ_NT.page_size() as u64).unwrap_or(stats.pages),
         mismatched: stats.mismatched,
-        bytes: stats.bytes,
+        bytes,
         spec: stats.spec.to_owned(),
         header_len: header.header_len,
         salt: header.salt_hex(),
+        wal_frames,
+        wal_warning,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Opt-in real-data gate: set `MOSU_QQ_LOGIN_DB` to the actual global
+    /// `~/.config/QQ/global/nt_db/login.db` before running tests.
+    #[test]
+    fn real_login_db_wal_and_account_mapping_when_configured() {
+        let Some(login_db) = std::env::var_os("MOSU_QQ_LOGIN_DB").map(PathBuf::from) else {
+            eprintln!("skip: MOSU_QQ_LOGIN_DB is not set");
+            return;
+        };
+        if !login_db.is_file() {
+            eprintln!("skip: {} does not exist", login_db.display());
+            return;
+        }
+
+        let temp = TempDir::new().unwrap();
+        let plain = temp.path().join("login_plain.db");
+        let report = unlock(&login_db, QQNT_LOGIN_DB_KEY, &plain, DEFAULT_ALLOW_MISMATCH)
+            .expect("real login.db unlock");
+        assert_eq!(report.mismatched, 0);
+        assert_eq!(report.wal_warning, None);
+        let wal_path = sidecar_path(&login_db, "-wal");
+        if fs::metadata(&wal_path).is_ok_and(|meta| meta.len() > WAL_HEADER_SIZE as u64) {
+            assert!(
+                report.wal_frames > 0,
+                "real login.db has a non-empty WAL but no frames were replayed"
+            );
+        }
+
+        let conn = Connection::open_with_flags(&plain, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .expect("open decrypted login.db");
+        let integrity: String = conn
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .expect("integrity_check");
+        assert_eq!(integrity, "ok");
+
+        let accounts = login_accounts(&login_db).expect("read real login accounts");
+        assert!(!accounts.is_empty());
+        assert!(accounts.iter().all(|account| {
+            !account.uin.is_empty() && !account.uid.is_empty() && !account.nick.is_empty()
+        }));
+        assert!(
+            accounts
+                .iter()
+                .any(|account| account.instance.as_deref().is_some_and(|s| s.starts_with("nt_qq_"))),
+            "at least one account should map to an nt_qq_* instance"
+        );
+    }
 }

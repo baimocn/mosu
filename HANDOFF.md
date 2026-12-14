@@ -17,7 +17,7 @@
 | **用户配置** | `~/.mosu/config.json`（旧版 camelCase 格式：`accounts[current].{dbPath, keyHex, imgKeyHex}` + `llm.{baseUrl, apiKey, model}`；注意 `keyHex` 在 Linux 微信 4.1.13+ 上实为 **32 字节 passphrase**，需走 PBKDF2-SHA512 × 256000） |
 | **已同步的真实索引库** | `~/.mosu/index.db`（已由 `mosu-cli index sync` 同步完成：`unified_contacts` 3,053 / `unified_sessions` 276 / `unified_messages` 308,896 / `unified_moments` 56） |
 | **微信真实库目录** | `/home/baimo/文档/xwechat_files/wxid_qscqqvaviqat22_e027`（已解密缓存位于该目录 `.mosu_cache/`，约 181MB） |
-| **QQ NT 真实库文件** | `/home/baimo/.config/QQ/nt_qq_69fa750ea7fb2ad2e4d34a5d4a00818a/nt_db/nt_msg.db`（5.2MB，`SQLite header 3` + `QQ_NT DB` + `HMAC_SHA1` + `salt=98398cf3a4df439aa69eff7c4baf0665`；**尚未获取 16 字符口令，未做真机表结构验证**） |
+| **QQ NT 真实库文件** | `/home/baimo/.config/QQ/nt_qq_69fa750ea7fb2ad2e4d34a5d4a00818a/nt_db/nt_msg.db`（约 494MB，已真机解密：120,682 页、0 HMAC 失配、27 个 WAL 帧；统一索引已合并 368k QQ 消息 / 280 会话） |
 | **备注（QQ 冲突已解）** | 本机原 `napcat-qq` Docker 容器与 `napcat-onebot-logger.service` 已停用并取消自启。**红线：严禁注入/干涉微信或 QQ 进程，保持纯磁盘只读。** |
 
 ---
@@ -76,8 +76,8 @@
   2. 需要用 `~/.mosu/config.json` 中用户已配的真实端点（注意不要把密钥打印或提交进仓库）做端到端实测：自动检测模型 → 选择模型 → IM 管家真实查 `~/.mosu/index.db`（验证只读 SQL 沙箱与防编造数字审计）→ 数字分身真实回复与 AI 腔校验。
 
 ### P1-2：QQ NT 真机表结构与接入闭环
-- **现状**：`mosu-source-qqnt` 已打通 1024B 头识别 + `HMAC_SHA1` 解密算法（合成库测试通过），本机已定位到 `/home/baimo/.config/QQ/nt_qq_69fa750ea7fb2ad2e4d34a5d4a00818a/nt_db/nt_msg.db`。
-- **待办**：向用户获取 16 字符 QQ NT 口令后，用 `mosu-cli qq verify` / `unlock` 解开真机 `nt_msg.db`，**实测核对真实表名、列名、时间戳单位、群/私聊发送者字段与 Protobuf 元素结构**，修准 `crates/mosu-source-qqnt/src/dataset.rs` 与 `protobuf.rs`，同步入 `~/.mosu/index.db` 完成跨平台（微信 + QQ）联合浏览与检索。
+- **现状（已完成）**：真实 `nt_msg.db` 已验真并解密，`c2c_msg_table` 6,491 行、`group_msg_table` 361k 行、`recent_contact_v3_table` 237 行；`profile_info.db` 与 `group_info.db` 也已解密并接入联系/群名/群名片。统一索引实测 QQ 约 368k 条消息、280 个会话；`sender_name` 空值/裸 UID/XML 泄露/图片 token 泄露均为 0。
+- **已验收**：真实图片媒体解析 `resolved=3 missing=0`；真实索引随机 10 个微信 + 10 个 QQ、每会话两页各 200 条，全部顺序正确、无重复。QQ 定向分页使用 `40027` 索引。
 
 ### P1-3：GUI 信息架构与视觉体验重构（对标 CipherTalk）
 - **当前问题**：

@@ -6,17 +6,20 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 use mosu_model::{
     Account, ChatDataSource, Contact, MediaKind, MediaRef, MediaResolver, Message, MessageKind,
     MessageQuery, MosuError, ResolvedMedia, Result, Session, SessionKind, SourceKind,
 };
-use rusqlite::types::ValueRef;
-use rusqlite::{Connection, OpenFlags, Row};
+use rusqlite::types::{Value, ValueRef};
+use rusqlite::{Connection, OpenFlags, Row, params_from_iter};
 use serde::{Deserialize, Serialize};
 
-use crate::locate::{DEFAULT_ALLOW_MISMATCH, unlock};
+use crate::locate::{
+    DEFAULT_ALLOW_MISMATCH, LoginAccount, find_login_db_for_account, login_accounts, unlock,
+};
 use crate::protobuf::parse_message_blob;
 use crate::wrapper::{is_qqnt, sniff};
 
@@ -97,11 +100,15 @@ struct MessageTableSchema {
     session_kind: SessionKind,
     id_col: Option<String>,
     session_col: Option<String>,
-    sender_id_col: Option<String>,
+    session_key_col: Option<String>,
+    sender_uid_col: Option<String>,
+    sender_uin_col: Option<String>,
     sender_name_col: Option<String>,
+    sender_name_fallback_col: Option<String>,
     time_col: Option<String>,
     type_col: Option<String>,
     content_col: Option<String>,
+    direction_col: Option<String>,
     is_self_col: Option<String>,
 }
 
@@ -139,17 +146,500 @@ struct DetectedSchema {
     profile_table: Option<ProfileTableSchema>,
 }
 
+#[derive(Debug, Clone, Default)]
+struct ExternalMetadata {
+    contacts: HashMap<String, Contact>,
+    group_titles: HashMap<String, String>,
+    group_member_names: HashMap<(String, String), String>,
+}
+
+fn decrypt_sibling_plain(
+    db_path: &Path,
+    key: &str,
+    cache_dir: &Path,
+    allow_mismatch: usize,
+) -> Result<Option<PathBuf>> {
+    if !db_path.is_file() {
+        return Ok(None);
+    }
+    if !is_qqnt(db_path) {
+        return Ok(Some(db_path.to_path_buf()));
+    }
+    let header = sniff(db_path)?;
+    let stem = db_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("qqnt");
+    let cached = cache_dir.join(format!("{stem}_{}_plain.db", &header.salt_hex()[..8]));
+    unlock(db_path, key, &cached, allow_mismatch)?;
+    Ok(Some(cached))
+}
+
+fn load_external_metadata(
+    config: &QqNtConfig,
+    key: &str,
+    cache_dir: &Path,
+) -> Result<ExternalMetadata> {
+    let Some(account_db_dir) = config.db_path.parent() else {
+        return Ok(ExternalMetadata::default());
+    };
+    let mut metadata = ExternalMetadata::default();
+
+    let profile_path = account_db_dir.join("profile_info.db");
+    if let Some(plain) = decrypt_sibling_plain(
+        &profile_path,
+        key,
+        cache_dir,
+        config.allow_mismatch,
+    )? {
+        let conn = Connection::open_with_flags(
+            &plain,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| MosuError::Database(format!("打开 profile_info.db 失败: {e}")))?;
+        let sql = r#"SELECT "1000","1002","20002","20009","1001","20004" FROM profile_info_v6"#;
+        if let Ok(mut stmt) = conn.prepare(sql)
+            && let Ok(mut rows) = stmt.query([])
+        {
+            while let Ok(Some(row)) = rows.next() {
+                let uid = col_to_string(row, 0)
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_default();
+                if uid.is_empty() {
+                    continue;
+                }
+                let uin = col_to_string(row, 1)
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                let nickname = col_to_string(row, 2).unwrap_or_default();
+                let remark = col_to_string(row, 3).filter(|s| !s.trim().is_empty());
+                let qid = col_to_string(row, 4).filter(|s| !s.trim().is_empty());
+                let avatar = col_to_string(row, 5).filter(|s| !s.trim().is_empty());
+                let contact = Contact {
+                    id: uid.clone(),
+                    source: SourceKind::QqNt,
+                    nickname,
+                    remark,
+                    alias: qid.or(uin.clone()),
+                    avatar,
+                    is_group: false,
+                };
+                metadata.contacts.insert(uid, contact.clone());
+                if let Some(uin) = uin
+                    && !uin.is_empty()
+                {
+                    metadata.contacts.insert(uin, contact);
+                }
+            }
+        }
+    }
+
+    let group_path = account_db_dir.join("group_info.db");
+    if let Some(plain) = decrypt_sibling_plain(
+        &group_path,
+        key,
+        cache_dir,
+        config.allow_mismatch,
+    )? {
+        let conn = Connection::open_with_flags(
+            &plain,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| MosuError::Database(format!("打开 group_info.db 失败: {e}")))?;
+
+        for table in ["group_detail_info_ver1", "group_list"] {
+            let sql = format!(
+                r#"SELECT "60001","60007","60026" FROM {}"#,
+                quote_ident(table)
+            );
+            if let Ok(mut stmt) = conn.prepare(&sql)
+                && let Ok(mut rows) = stmt.query([])
+            {
+                while let Ok(Some(row)) = rows.next() {
+                    let Some(group_id) = col_to_string(row, 0)
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    let name = col_to_string(row, 1).unwrap_or_default();
+                    let remark = col_to_string(row, 2).unwrap_or_default();
+                    let title = if !remark.trim().is_empty() {
+                        remark.trim().to_owned()
+                    } else if !name.trim().is_empty() {
+                        name.trim().to_owned()
+                    } else {
+                        continue;
+                    };
+                    metadata.group_titles.entry(group_id).or_insert(title);
+                }
+            }
+        }
+
+        let sql = r#"SELECT "60001","1000","64003","20002" FROM group_member3"#;
+        if let Ok(mut stmt) = conn.prepare(sql)
+            && let Ok(mut rows) = stmt.query([])
+        {
+            while let Ok(Some(row)) = rows.next() {
+                let group_id = col_to_string(row, 0)
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                let uid = col_to_string(row, 1)
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                let (Some(group_id), Some(uid)) = (group_id, uid) else {
+                    continue;
+                };
+                let card = col_to_string(row, 2).unwrap_or_default();
+                let nick = col_to_string(row, 3).unwrap_or_default();
+                let display = if !card.trim().is_empty() {
+                    card.trim().to_owned()
+                } else if !nick.trim().is_empty() {
+                    nick.trim().to_owned()
+                } else {
+                    continue;
+                };
+                metadata
+                    .group_member_names
+                    .insert((group_id, uid), display);
+            }
+        }
+    }
+
+    Ok(metadata)
+}
+
+fn message_select_cols(tbl: &MessageTableSchema) -> [Option<&str>; 11] {
+    [
+        tbl.id_col.as_deref(),
+        tbl.session_col.as_deref(),
+        tbl.sender_uid_col.as_deref(),
+        tbl.sender_uin_col.as_deref(),
+        tbl.sender_name_col.as_deref(),
+        tbl.sender_name_fallback_col.as_deref(),
+        tbl.time_col.as_deref(),
+        tbl.type_col.as_deref(),
+        tbl.content_col.as_deref(),
+        tbl.direction_col.as_deref(),
+        tbl.is_self_col.as_deref(),
+    ]
+}
+
+fn looks_like_bare_nt_uid(value: &str) -> bool {
+    let trimmed = value.trim();
+    trimmed.starts_with("u_") && trimmed.len() >= 20 && !trimmed.chars().any(char::is_whitespace)
+}
+
+fn sanitize_system_content(content: &str) -> String {
+    let cleaned = content
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !looks_like_bare_nt_uid(line))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if cleaned.is_empty()
+        || cleaned.contains("<gtip")
+        || cleaned.contains("<?xml")
+        || cleaned.contains("<msg ")
+    {
+        "[系统消息]".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+fn json_display_text(value: &serde_json::Value, depth: usize) -> Option<String> {
+    if depth > 4 {
+        return None;
+    }
+    if let Some(object) = value.as_object() {
+        for key in ["prompt", "title", "desc", "summary", "wording", "text"] {
+            if let Some(text) = object.get(key).and_then(|value| value.as_str()) {
+                let text = text.trim();
+                if !text.is_empty() && !looks_like_bare_nt_uid(text) {
+                    return Some(text.to_owned());
+                }
+            }
+        }
+        for child in object.values() {
+            if let Some(text) = json_display_text(child, depth + 1) {
+                return Some(text);
+            }
+        }
+        Some("[卡片消息]".to_owned())
+    } else if let Some(array) = value.as_array() {
+        array
+            .iter()
+            .find_map(|child| json_display_text(child, depth + 1))
+    } else {
+        None
+    }
+}
+
+fn json_summary_regex() -> &'static regex::Regex {
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        regex::Regex::new(
+            r#""(?:prompt|title|desc|summary|wording|text)"\s*:\s*"((?:\\.|[^"\\])*)""#,
+        )
+        .expect("valid JSON display regex")
+    })
+}
+
+fn summarize_json_content(content: &str) -> Option<String> {
+    let trimmed = content.trim();
+    let looks_like_json_object = trimmed.starts_with('{')
+        || (trimmed.starts_with('[')
+            && trimmed
+                .get(1..)
+                .map(str::trim_start)
+                .is_some_and(|rest| rest.starts_with('{') || rest.starts_with('[') || rest.starts_with('"')));
+    if !looks_like_json_object {
+        return None;
+    }
+    if let Some(summary) = serde_json::from_str::<serde_json::Value>(trimmed)
+        .ok()
+        .and_then(|value| json_display_text(&value, 0))
+    {
+        return Some(summary);
+    }
+    // Some QQ Ark payloads contain an unescaped newline in `extra`, so strict
+    // JSON parsing fails even though prompt/desc are readable.
+    for capture in json_summary_regex().captures_iter(trimmed) {
+        let raw = capture.get(1)?.as_str();
+        let decoded = serde_json::from_str::<String>(&format!("\"{raw}\""))
+            .unwrap_or_else(|_| raw.to_owned());
+        let decoded = decoded.trim();
+        if !decoded.is_empty() {
+            return Some(decoded.to_owned());
+        }
+    }
+    Some("[卡片消息]".to_owned())
+}
+
+fn sanitize_emoticon_content(content: &str) -> String {
+    let mut lines = content
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            !line.is_empty()
+                && *line != "nt_1"
+                && !line.chars().all(|ch| ch.is_ascii_digit())
+                && !(line.len() >= 24
+                    && line
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'_' | b'-' | b'=')))
+        })
+        .collect::<Vec<_>>();
+    if lines.is_empty() {
+        return "[表情]".to_owned();
+    }
+    if !lines[0].starts_with("[表情]") {
+        lines.insert(0, "[表情]");
+    }
+    lines.join("\n")
+}
+
+fn sanitize_bare_uid_lines(content: &str) -> String {
+    content
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| {
+            let trimmed = line.trim();
+            let without_quote = trimmed.trim_start_matches('>').trim();
+            !trimmed.is_empty() && !looks_like_bare_nt_uid(without_quote)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn placeholder_for_kind(kind: MessageKind) -> &'static str {
+    match kind {
+        MessageKind::Voice => "[语音]",
+        MessageKind::Video => "[视频]",
+        MessageKind::File => "[文件]",
+        MessageKind::Emoticon => "[表情]",
+        MessageKind::Image => "[图片]",
+        MessageKind::System => "[系统消息]",
+        MessageKind::Forward => "[聊天记录]",
+        MessageKind::Quote => "[引用消息]",
+        MessageKind::Text | MessageKind::Unknown => "[消息]",
+    }
+}
+
+fn message_from_row(
+    row: &Row<'_>,
+    tbl: &MessageTableSchema,
+    seq: u64,
+    contacts: &HashMap<String, Contact>,
+    group_member_names: &HashMap<(String, String), String>,
+    self_uid: Option<&str>,
+) -> Result<Message> {
+    let id = col_to_string(row, 0)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("{}_{}", tbl.table, seq));
+    let sender_uin = col_to_string(row, 3)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let sender_id = col_to_string(row, 2)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| sender_uin.clone())
+        .unwrap_or_default();
+    let session_id = col_to_string(row, 1)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| sender_id.clone());
+
+    let raw_ts = col_to_i64(row, 6).unwrap_or(0);
+    let timestamp_ms = normalize_timestamp_ms(raw_ts);
+    let raw_type = col_to_i64(row, 7).unwrap_or(0) as i32;
+    let direction = col_to_i64(row, 9);
+    let is_system = direction == Some(3);
+
+    let is_self = if tbl.is_self_col.is_some() {
+        col_to_bool(row, 10)
+    } else if direction.is_some() {
+        // Real NTQQ direction (40013): 0=received, 1/2=self, 3=system.
+        matches!(direction, Some(1 | 2))
+    } else if let Some(self_uid) = self_uid {
+        !sender_id.is_empty() && sender_id == self_uid
+    } else {
+        false
+    };
+
+    let mut sender_name = col_to_string(row, 4)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            col_to_string(row, 5)
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            contacts
+                .get(&sender_id)
+                .map(|c| c.display_name().to_owned())
+        })
+        .or_else(|| {
+            sender_uin
+                .as_deref()
+                .and_then(|uin| contacts.get(uin))
+                .map(|c| c.display_name().to_owned())
+        })
+        .or_else(|| {
+            if tbl.session_kind == SessionKind::Group && !sender_id.is_empty() {
+                group_member_names
+                    .get(&(session_id.clone(), sender_id.clone()))
+                    .cloned()
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| {
+            if is_system {
+                "系统消息".to_owned()
+            } else if is_self {
+                "我".to_owned()
+            } else if !sender_id.is_empty() && sender_id != "0" {
+                sender_id.clone()
+            } else {
+                "QQ用户".to_owned()
+            }
+        });
+    if is_system && sender_name.is_empty() {
+        sender_name = "系统消息".to_owned();
+    }
+
+    let (mut content, media, kind_hint) = extract_content_col(row, 8);
+    if let Some(summary) = summarize_json_content(&content) {
+        content = summary;
+    }
+    let mut kind = if is_system {
+        MessageKind::System
+    } else {
+        map_message_kind(raw_type, kind_hint)
+    };
+    if raw_type == 11 && content.starts_with("[聊天记录]") {
+        kind = MessageKind::Forward;
+    }
+    let bare_sender_name = sender_name.trim().is_empty()
+        || sender_name == sender_id
+        || looks_like_bare_nt_uid(&sender_name);
+    if kind == MessageKind::System {
+        if bare_sender_name {
+            sender_name = "系统消息".to_owned();
+        }
+        content = sanitize_system_content(&content);
+    } else if bare_sender_name {
+        sender_name = if tbl.session_kind == SessionKind::Group {
+            "群成员".to_owned()
+        } else {
+            "QQ用户".to_owned()
+        };
+    }
+    if kind == MessageKind::Emoticon {
+        content = sanitize_emoticon_content(&content);
+    } else {
+        content = sanitize_bare_uid_lines(&content);
+    }
+    if content.trim().is_empty() {
+        content = placeholder_for_kind(kind).to_owned();
+    }
+
+    Ok(Message {
+        id,
+        session_id,
+        source: SourceKind::QqNt,
+        kind,
+        timestamp_ms,
+        is_self,
+        sender_id,
+        sender_name,
+        content,
+        media,
+        raw_type,
+    })
+}
+
 /// Read-only QQ NT data source implementing [`ChatDataSource`] and [`MediaResolver`].
 pub struct QqNtDataSource {
     config: QqNtConfig,
+    login_account: Option<LoginAccount>,
+    external_contacts: HashMap<String, Contact>,
+    group_titles: HashMap<String, String>,
+    group_member_names: HashMap<(String, String), String>,
     plain_db_path: PathBuf,
     conn: Mutex<Connection>,
     schema: DetectedSchema,
+    /// `(table, session_id)` -> indexed local session key(s) from `40027`.
+    session_keys: Mutex<HashMap<(String, String), Vec<String>>>,
+    /// Lazily built `token -> local media file` index under `nt_data`.
+    media_index: Mutex<Option<HashMap<String, PathBuf>>>,
+}
+
+fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn source_modified_at(path: &Path) -> Option<SystemTime> {
+    fs::metadata(path).ok().and_then(|meta| meta.modified().ok())
+}
+
+fn default_cache_dir() -> PathBuf {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    home.join(".mosu").join("qqnt-cache")
 }
 
 impl QqNtDataSource {
     /// Opens a QQ NT database (plaintext or encrypted with on-demand unlock to cache).
-    pub fn open(config: QqNtConfig) -> Result<Self> {
+    pub fn open(mut config: QqNtConfig) -> Result<Self> {
         if !config.db_path.exists() {
             return Err(MosuError::NotFound(format!(
                 "QQ NT 数据库不存在: {}",
@@ -157,17 +647,54 @@ impl QqNtDataSource {
             )));
         }
 
+        // `global/nt_db/login.db` uses a fixed public key and is safe to read
+        // from disk. It lets us map the instance directory to the QQ account
+        // without touching the running client.
+        let login_account = find_login_db_for_account(&config.db_path)
+            .and_then(|login_db| login_accounts(login_db).ok())
+            .and_then(|accounts| {
+                let instance = config.db_path.ancestors().find_map(|path| {
+                    let name = path.file_name()?.to_str()?;
+                    name.starts_with("nt_qq_").then_some(name)
+                });
+                instance
+                    .and_then(|instance| {
+                        accounts
+                            .iter()
+                            .find(|account| account.instance.as_deref() == Some(instance))
+                            .cloned()
+                    })
+                    .or_else(|| (accounts.len() == 1).then(|| accounts[0].clone()))
+            });
+        if config.self_uid.is_none() {
+            config.self_uid = login_account.as_ref().map(|account| account.uid.clone());
+        }
+        if config.media_root.is_none()
+            && let Some(account_root) = config.db_path.parent().and_then(Path::parent)
+        {
+            config.media_root = Some(account_root.join("nt_data"));
+        }
+
+        let cache_dir = config
+            .cache_dir
+            .clone()
+            .unwrap_or_else(default_cache_dir);
+        let cache_existed = cache_dir.exists();
+        fs::create_dir_all(&cache_dir)?;
+        #[cfg(unix)]
+        if !cache_existed {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&cache_dir, fs::Permissions::from_mode(0o700));
+        }
+
         let plain_db_path = if is_qqnt(&config.db_path) {
             let key = config.key.as_deref().ok_or_else(|| {
-                MosuError::Crypto("检测到加密 QQ NT 数据库，但未提供解密密钥".to_owned())
+                MosuError::Crypto(
+                    "检测到加密 QQ NT 数据库，但未提供解密密钥。QQ NT 主库密钥只存在于已登录 QQ 进程内存或需在线换取，无法从 key_meta 离线推导；请通过 --key、qqnt_key 或 MOSU_QQNT_KEY 提供（mosu 保持纯磁盘只读）"
+                        .to_owned(),
+                )
             })?;
             let header = sniff(&config.db_path)?;
-            let cache_dir = config
-                .cache_dir
-                .clone()
-                .unwrap_or_else(|| std::env::temp_dir().join("mosu-qqnt-cache"));
-            fs::create_dir_all(&cache_dir)?;
-
             let stem = config
                 .db_path
                 .file_stem()
@@ -176,29 +703,46 @@ impl QqNtDataSource {
             let salt_prefix = &header.salt_hex()[..8];
             let cached = cache_dir.join(format!("{stem}_{salt_prefix}_plain.db"));
 
-            let needs_unlock = match (fs::metadata(&config.db_path), fs::metadata(&cached)) {
-                (Ok(src_m), Ok(dst_m)) => match (src_m.modified(), dst_m.modified()) {
-                    (Ok(src_t), Ok(dst_t)) => src_t > dst_t,
-                    _ => false,
-                },
-                _ => true,
+            // Always verify the caller-provided key. A stale plaintext cache
+            // must never make a wrong key look successful.
+            let report = crate::locate::verify(&config.db_path, key)?;
+            if !report.valid {
+                return Err(MosuError::Crypto(
+                    report
+                        .error
+                        .unwrap_or_else(|| "QQ NT 数据库密钥校验失败".to_owned()),
+                ));
+            }
+
+            let db_mtime = source_modified_at(&config.db_path);
+            let wal_mtime = source_modified_at(&sidecar_path(&config.db_path, "-wal"));
+            let cached_mtime = source_modified_at(&cached);
+            let source_mtime = match (db_mtime, wal_mtime) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            let needs_unlock = match (source_mtime, cached_mtime) {
+                (Some(src_t), Some(dst_t)) => src_t > dst_t,
+                (Some(_), None) => true,
+                _ => !cached.exists(),
             };
 
             if needs_unlock {
-                let report = crate::locate::verify(&config.db_path, key)?;
-                if !report.valid {
-                    return Err(MosuError::Crypto(
-                        report
-                            .error
-                            .unwrap_or_else(|| "QQ NT 数据库密钥校验失败".to_owned()),
-                    ));
-                }
                 unlock(&config.db_path, key, &cached, config.allow_mismatch)?;
             }
             cached
         } else {
             config.db_path.clone()
         };
+
+        let external_metadata = load_external_metadata(
+            &config,
+            config.key.as_deref().unwrap_or_default(),
+            &cache_dir,
+        )
+        .unwrap_or_default();
 
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn = Connection::open_with_flags(&plain_db_path, flags)
@@ -210,9 +754,15 @@ impl QqNtDataSource {
 
         Ok(Self {
             config,
+            login_account,
+            external_contacts: external_metadata.contacts,
+            group_titles: external_metadata.group_titles,
+            group_member_names: external_metadata.group_member_names,
             plain_db_path,
             conn: Mutex::new(conn),
             schema,
+            session_keys: Mutex::new(HashMap::new()),
+            media_index: Mutex::new(None),
         })
     }
 
@@ -229,7 +779,7 @@ impl QqNtDataSource {
     }
 
     fn load_profile_map(&self, conn: &Connection) -> Result<HashMap<String, Contact>> {
-        let mut map = HashMap::new();
+        let mut map = self.external_contacts.clone();
         let Some(prof) = &self.schema.profile_table else {
             return Ok(map);
         };
@@ -287,16 +837,7 @@ impl QqNtDataSource {
         tbl: &MessageTableSchema,
         contacts: &HashMap<String, Contact>,
     ) -> Result<Vec<Message>> {
-        let select_cols = [
-            tbl.id_col.as_deref(),
-            tbl.session_col.as_deref(),
-            tbl.sender_id_col.as_deref(),
-            tbl.sender_name_col.as_deref(),
-            tbl.time_col.as_deref(),
-            tbl.type_col.as_deref(),
-            tbl.content_col.as_deref(),
-            tbl.is_self_col.as_deref(),
-        ];
+        let select_cols = message_select_cols(tbl);
         let sql = build_select_sql(&tbl.table, &select_cols);
         let mut stmt = conn
             .prepare(&sql)
@@ -307,60 +848,138 @@ impl QqNtDataSource {
 
         let mut out = Vec::new();
         let mut seq = 0u64;
-
         while let Some(row) = rows
             .next()
             .map_err(|e| MosuError::Database(format!("遍历消息表 {} 失败: {e}", tbl.table)))?
         {
             seq += 1;
-            let id = col_to_string(row, 0)
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| format!("{}_{}", tbl.table, seq));
-            let sender_id = col_to_string(row, 2).unwrap_or_default();
-            let session_id = col_to_string(row, 1)
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| sender_id.clone());
+            out.push(message_from_row(
+                row,
+                tbl,
+                seq,
+                contacts,
+                &self.group_member_names,
+                self.config.self_uid.as_deref(),
+            )?);
+        }
+        Ok(out)
+    }
 
-            let raw_ts = col_to_i64(row, 4).unwrap_or(0);
-            let timestamp_ms = normalize_timestamp_ms(raw_ts);
-            let raw_type = col_to_i64(row, 5).unwrap_or(0) as i32;
+    fn read_messages_for_indexed_session(
+        &self,
+        conn: &Connection,
+        tbl: &MessageTableSchema,
+        contacts: &HashMap<String, Contact>,
+        session_id: &str,
+        session_keys: &[String],
+        query: &MessageQuery,
+    ) -> Result<Vec<Message>> {
+        let session_col = tbl.session_col.as_deref().ok_or_else(|| {
+            MosuError::Database(format!("消息表 {} 缺少会话 ID 列", tbl.table))
+        })?;
+        let mut where_parts = Vec::new();
+        let mut params = Vec::new();
 
-            let is_self = if tbl.is_self_col.is_some() {
-                col_to_bool(row, 7)
-            } else if let Some(self_uid) = self.config.self_uid.as_deref() {
-                !sender_id.is_empty() && sender_id == self_uid
-            } else {
-                false
-            };
-
-            let sender_name = col_to_string(row, 3)
-                .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    contacts
-                        .get(&sender_id)
-                        .map(|c| c.display_name().to_owned())
-                })
-                .unwrap_or_else(|| sender_id.clone());
-
-            let (content, media, kind_hint) = extract_content_col(row, 6);
-            let kind = map_message_kind(raw_type, kind_hint);
-
-            out.push(Message {
-                id,
-                session_id,
-                source: SourceKind::QqNt,
-                kind,
-                timestamp_ms,
-                is_self,
-                sender_id,
-                sender_name,
-                content,
-                media,
-                raw_type,
-            });
+        if let (Some(key_col), false) = (tbl.session_key_col.as_deref(), session_keys.is_empty()) {
+            let placeholders = vec!["?"; session_keys.len()].join(", ");
+            where_parts.push(format!(
+                "{} IN ({placeholders})",
+                quote_ident(key_col)
+            ));
+            for key in session_keys {
+                params.push(Value::Text(key.clone()));
+            }
+            // Keep the semantic session-id predicate as a guard in case the
+            // cached local key map is stale.
+            where_parts.push(format!("{} = ?", quote_ident(session_col)));
+            params.push(Value::Text(session_id.to_owned()));
+        } else {
+            where_parts.push(format!("{} = ?", quote_ident(session_col)));
+            params.push(Value::Text(session_id.to_owned()));
         }
 
+        if let Some(time_col) = tbl.time_col.as_deref() {
+            let to_db_ts = |ts_ms: i64| {
+                if time_col == "40050" {
+                    ts_ms.div_euclid(1_000)
+                } else {
+                    ts_ms
+                }
+            };
+            if let Some(start) = query.start_ts_ms {
+                where_parts.push(format!("{} >= ?", quote_ident(time_col)));
+                params.push(Value::Integer(to_db_ts(start)));
+            }
+            if let Some(end) = query.end_ts_ms {
+                where_parts.push(format!("{} <= ?", quote_ident(time_col)));
+                params.push(Value::Integer(to_db_ts(end)));
+            }
+        }
+
+        let mut sql = format!(
+            "SELECT {} FROM {} WHERE {}",
+            message_select_cols(tbl)
+                .iter()
+                .map(|col| col.map_or_else(|| "NULL".to_owned(), quote_ident))
+                .collect::<Vec<_>>()
+                .join(", "),
+            quote_ident(&tbl.table),
+            where_parts.join(" AND ")
+        );
+        let order = match (tbl.time_col.as_deref(), tbl.id_col.as_deref()) {
+            (Some(time), Some(id)) => Some(format!("{}, {}", quote_ident(time), quote_ident(id))),
+            (Some(time), None) => Some(quote_ident(time)),
+            (None, Some(id)) => Some(quote_ident(id)),
+            (None, None) => None,
+        };
+        if let Some(order) = order {
+            sql.push_str(" ORDER BY ");
+            sql.push_str(&order);
+        }
+        if query.limit > 0 {
+            sql.push_str(" LIMIT ? OFFSET ?");
+            params.push(Value::Integer(usize_to_i64(query.limit)));
+            params.push(Value::Integer(usize_to_i64(query.offset)));
+        }
+
+        let mut stmt = conn.prepare(&sql).map_err(|e| {
+            MosuError::Database(format!("定向查询消息表 {} 失败: {e}", tbl.table))
+        })?;
+        let mut rows = stmt
+            .query(params_from_iter(params.iter()))
+            .map_err(|e| MosuError::Database(format!("执行定向消息查询失败: {e}")))?;
+        let mut out = Vec::new();
+        let mut seq = 0u64;
+        while let Some(row) = rows.next().map_err(|e| {
+            MosuError::Database(format!("遍历定向消息查询失败: {e}"))
+        })? {
+            seq += 1;
+            let message = message_from_row(
+                row,
+                tbl,
+                seq,
+                contacts,
+                &self.group_member_names,
+                self.config.self_uid.as_deref(),
+            )?;
+            if query.kinds.is_empty() || query.kinds.contains(&message.kind) {
+                out.push(message);
+            }
+        }
         Ok(out)
+    }
+
+    fn find_media_by_token(&self, token: &str) -> Option<PathBuf> {
+        let token = token.trim().to_ascii_lowercase();
+        if token.is_empty() {
+            return None;
+        }
+        let mut guard = self.media_index.lock().ok()?;
+        if guard.is_none() {
+            let root = self.config.media_root.as_deref()?;
+            *guard = Some(build_media_index(root));
+        }
+        guard.as_ref()?.get(&token).cloned()
     }
 
     fn resolve_media_inner(&self, media: &MediaRef) -> Result<ResolvedMedia> {
@@ -388,10 +1007,26 @@ impl QqNtDataSource {
             }
         }
 
-        if let (Some(md5), Some(root)) = (
-            media.md5.as_deref().filter(|s| !s.is_empty()),
-            self.config.media_root.as_deref(),
-        ) && let Some(found) = find_file_by_token(root, &md5.to_ascii_lowercase())
+        let token = media
+            .md5
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase())
+            .or_else(|| {
+                media.local_path.as_deref().and_then(|raw| {
+                    let stem = Path::new(raw)
+                        .file_stem()
+                        .and_then(|s| s.to_str())?
+                        .to_ascii_lowercase();
+                    if stem.len() == 32 && stem.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        Some(stem)
+                    } else {
+                        stem.split('_').next().map(str::to_owned)
+                    }
+                })
+            });
+        if let Some(token) = token
+            && let Some(found) = self.find_media_by_token(&token)
         {
             let bytes = fs::read(&found)?;
             let mime_type = guess_mime(&found, &bytes, media.kind);
@@ -460,10 +1095,20 @@ impl ChatDataSource for QqNtDataSource {
                     100 | 101 => SessionKind::System,
                     _ => SessionKind::Direct,
                 };
-                let title = col_to_string(row, 1)
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| contacts.get(&id).map(|c| c.display_name().to_owned()))
-                    .unwrap_or_else(|| id.clone());
+                let title = if kind == SessionKind::Group {
+                    // recent_contact 的 40093/40095 是最后发送者昵称，
+                    // 不是群名。优先使用解密后的 group_info.db 群名/备注。
+                    self.group_titles
+                        .get(&id)
+                        .cloned()
+                        .or_else(|| contacts.get(&id).map(|c| c.display_name().to_owned()))
+                        .unwrap_or_else(|| id.clone())
+                } else {
+                    col_to_string(row, 1)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| contacts.get(&id).map(|c| c.display_name().to_owned()))
+                        .unwrap_or_else(|| id.clone())
+                };
                 let last_message_ts_ms = col_to_i64(row, 3)
                     .filter(|&v| v > 0)
                     .map(normalize_timestamp_ms);
@@ -503,21 +1148,64 @@ impl ChatDataSource for QqNtDataSource {
         .collect();
 
         for tbl in msg_tables {
-            let msgs = self.read_messages_from_table(&conn, tbl, &contacts)?;
-            for msg in msgs {
-                if msg.session_id.is_empty() {
+            let Some(session_col) = tbl.session_col.as_deref() else {
+                continue;
+            };
+            let session_col = quote_ident(session_col);
+            let key_expr = tbl
+                .session_key_col
+                .as_deref()
+                .map(|col| format!("GROUP_CONCAT(DISTINCT {})", quote_ident(col)))
+                .unwrap_or_else(|| "NULL".to_string());
+            let max_expr = tbl
+                .time_col
+                .as_deref()
+                .map(|col| format!("MAX({})", quote_ident(col)))
+                .unwrap_or_else(|| "NULL".to_string());
+            let table = quote_ident(&tbl.table);
+            let sql = format!(
+                "SELECT {session_col}, {key_expr}, COUNT(*), {max_expr}                  FROM {table}                  WHERE {session_col} IS NOT NULL AND {session_col} != ''                  GROUP BY {session_col}"
+            );
+            let mut stmt = conn.prepare(&sql).map_err(|e| {
+                MosuError::Database(format!("聚合消息表 {} 会话失败: {e}", tbl.table))
+            })?;
+            let mut rows = stmt.query([]).map_err(|e| {
+                MosuError::Database(format!("读取消息表 {} 会话聚合失败: {e}", tbl.table))
+            })?;
+            while let Some(row) = rows.next().map_err(|e| {
+                MosuError::Database(format!("遍历消息表 {} 会话聚合失败: {e}", tbl.table))
+            })? {
+                let session_id = col_to_string(row, 0)
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_default();
+                if session_id.is_empty() {
                     continue;
                 }
-                let entry = sessions.entry(msg.session_id.clone()).or_insert_with(|| {
+                if let Some(keys) = col_to_string(row, 1)
+                    && let Ok(mut cache) = self.session_keys.lock()
+                {
+                    let cached = cache
+                        .entry((tbl.table.clone(), session_id.clone()))
+                        .or_default();
+                    for key in keys.split(',').map(str::trim).filter(|key| !key.is_empty()) {
+                        if !cached.iter().any(|existing| existing == key) {
+                            cached.push(key.to_owned());
+                        }
+                    }
+                }
+                let message_count = col_to_i64(row, 2).unwrap_or(0).max(0) as u64;
+                let last_ts_ms = col_to_i64(row, 3)
+                    .filter(|&ts| ts > 0)
+                    .map(normalize_timestamp_ms);
+                let entry = sessions.entry(session_id.clone()).or_insert_with(|| {
                     let title = contacts
-                        .get(&msg.session_id)
+                        .get(&session_id)
                         .map(|c| c.display_name().to_owned())
-                        .unwrap_or_else(|| msg.session_id.clone());
-                    let avatar = contacts
-                        .get(&msg.session_id)
-                        .and_then(|c| c.avatar.clone());
+                        .unwrap_or_else(|| session_id.clone());
+                    let avatar = contacts.get(&session_id).and_then(|c| c.avatar.clone());
                     Session {
-                        id: msg.session_id.clone(),
+                        id: session_id.clone(),
                         source: SourceKind::QqNt,
                         kind: tbl.session_kind,
                         title,
@@ -530,19 +1218,16 @@ impl ChatDataSource for QqNtDataSource {
                         avatar,
                     }
                 });
-
-                entry.message_count += 1;
+                entry.message_count = entry.message_count.saturating_add(message_count);
                 if tbl.session_kind == SessionKind::Group {
                     entry.kind = SessionKind::Group;
                 }
-                if entry
-                    .last_message_ts_ms
-                    .is_none_or(|prev| msg.timestamp_ms >= prev)
+                if let Some(last_ts_ms) = last_ts_ms
+                    && entry
+                        .last_message_ts_ms
+                        .is_none_or(|previous| last_ts_ms >= previous)
                 {
-                    entry.last_message_ts_ms = Some(msg.timestamp_ms);
-                    if !msg.content.is_empty() {
-                        entry.last_message_preview = Some(msg.content);
-                    }
+                    entry.last_message_ts_ms = Some(last_ts_ms);
                 }
             }
         }
@@ -561,7 +1246,8 @@ impl ChatDataSource for QqNtDataSource {
         let conn = self.lock_conn()?;
         let mut contacts = self.load_profile_map(&conn)?;
 
-        // Supplement with peers/senders discovered in message tables when not already in profile_info.
+        // Supplement with senders discovered in message tables. Aggregate in
+        // SQL instead of materializing every message just to learn identities.
         let msg_tables: Vec<&MessageTableSchema> = [
             self.schema.c2c_table.as_ref(),
             self.schema.group_table.as_ref(),
@@ -571,34 +1257,105 @@ impl ChatDataSource for QqNtDataSource {
         .flatten()
         .collect();
 
-        for tbl in msg_tables {
-            let msgs = self.read_messages_from_table(&conn, tbl, &contacts)?;
-            for msg in msgs {
-                if !msg.sender_id.is_empty() {
-                    contacts
-                        .entry(msg.sender_id.clone())
-                        .or_insert_with(|| Contact {
-                            id: msg.sender_id.clone(),
-                            source: SourceKind::QqNt,
-                            nickname: msg.sender_name.clone(),
-                            remark: None,
-                            alias: None,
-                            avatar: None,
-                            is_group: false,
-                        });
+        for tbl in &msg_tables {
+            let uid_col = tbl.sender_uid_col.as_deref();
+            let uin_col = tbl.sender_uin_col.as_deref();
+            let (Some(uid_col), Some(session_col)) = (uid_col, tbl.session_col.as_deref()) else {
+                continue;
+            };
+            let name_expr = tbl
+                .sender_name_col
+                .as_deref()
+                .map(|col| format!("MIN(NULLIF(TRIM({}), ''))", quote_ident(col)))
+                .unwrap_or_else(|| "NULL".to_string());
+            let fallback_expr = tbl
+                .sender_name_fallback_col
+                .as_deref()
+                .map(|col| format!("MIN(NULLIF(TRIM({}), ''))", quote_ident(col)))
+                .unwrap_or_else(|| "NULL".to_string());
+            let uin_expr = uin_col
+                .map(quote_ident)
+                .unwrap_or_else(|| "NULL".to_string());
+            let sql = format!(
+                "SELECT {uid}, {uin}, {name_expr}, {fallback_expr}                  FROM {table}                  WHERE {uid} IS NOT NULL AND TRIM({uid}) != ''                  GROUP BY {uid}, {uin}",
+                uid = quote_ident(uid_col),
+                uin = uin_expr,
+                table = quote_ident(&tbl.table),
+            );
+            let mut stmt = conn.prepare(&sql).map_err(|e| {
+                MosuError::Database(format!("聚合消息表 {} 发送者失败: {e}", tbl.table))
+            })?;
+            let mut rows = stmt.query([]).map_err(|e| {
+                MosuError::Database(format!("读取消息表 {} 发送者失败: {e}", tbl.table))
+            })?;
+            while let Some(row) = rows.next().map_err(|e| {
+                MosuError::Database(format!("遍历消息表 {} 发送者失败: {e}", tbl.table))
+            })? {
+                let sender_uid = col_to_string(row, 0)
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_default();
+                let sender_uin = col_to_string(row, 1)
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_default();
+                let sender_id = if sender_uid.is_empty() {
+                    sender_uin.clone()
+                } else {
+                    sender_uid
+                };
+                if sender_id.is_empty() {
+                    continue;
                 }
-                if tbl.session_kind == SessionKind::Group && !msg.session_id.is_empty() {
-                    contacts
-                        .entry(msg.session_id.clone())
-                        .or_insert_with(|| Contact {
-                            id: msg.session_id.clone(),
-                            source: SourceKind::QqNt,
-                            nickname: msg.session_id.clone(),
-                            remark: None,
-                            alias: None,
-                            avatar: None,
-                            is_group: true,
-                        });
+                let nickname = col_to_string(row, 2)
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        col_to_string(row, 3)
+                            .map(|s| s.trim().to_owned())
+                            .filter(|s| !s.is_empty())
+                    })
+                    .unwrap_or_else(|| sender_id.clone());
+                contacts.entry(sender_id.clone()).or_insert(Contact {
+                    id: sender_id,
+                    source: SourceKind::QqNt,
+                    nickname,
+                    remark: None,
+                    alias: None,
+                    avatar: None,
+                    is_group: false,
+                });
+            }
+
+            if tbl.session_kind == SessionKind::Group {
+                let sql = format!(
+                    "SELECT DISTINCT {} FROM {} WHERE {} IS NOT NULL AND TRIM({}) != ''",
+                    quote_ident(session_col),
+                    quote_ident(&tbl.table),
+                    quote_ident(session_col),
+                    quote_ident(session_col)
+                );
+                let mut stmt = conn.prepare(&sql).map_err(|e| {
+                    MosuError::Database(format!("读取群会话列表失败: {e}"))
+                })?;
+                let session_ids = stmt
+                    .query_map([], |row| row.get::<_, String>(0))
+                    .map_err(|e| MosuError::Database(format!("查询群会话失败: {e}")))?;
+                for session_id in session_ids.flatten() {
+                    let nickname = self
+                        .group_titles
+                        .get(&session_id)
+                        .cloned()
+                        .unwrap_or_else(|| session_id.clone());
+                    contacts.entry(session_id.clone()).or_insert(Contact {
+                        id: session_id.clone(),
+                        source: SourceKind::QqNt,
+                        nickname,
+                        remark: None,
+                        alias: None,
+                        avatar: None,
+                        is_group: true,
+                    });
                 }
             }
         }
@@ -626,6 +1383,34 @@ impl ChatDataSource for QqNtDataSource {
         .into_iter()
         .flatten()
         .collect();
+
+        if let Some(session_id) = query.session_id.as_deref() {
+            let cache = self
+                .session_keys
+                .lock()
+                .map_err(|_| MosuError::Database("QQ 会话索引缓存锁已污染".to_owned()))?;
+            let indexed_tables: Vec<(&MessageTableSchema, Vec<String>)> = msg_tables
+                .iter()
+                .filter_map(|tbl| {
+                    let keys = cache
+                        .get(&(tbl.table.clone(), session_id.to_owned()))?
+                        .clone();
+                    (!keys.is_empty()).then_some((*tbl, keys))
+                })
+                .collect();
+            drop(cache);
+            if indexed_tables.len() == 1 {
+                let (tbl, keys) = &indexed_tables[0];
+                return self.read_messages_for_indexed_session(
+                    &conn,
+                    tbl,
+                    &contacts,
+                    session_id,
+                    keys,
+                    query,
+                );
+            }
+        }
 
         let mut all = Vec::new();
         for tbl in msg_tables {
@@ -671,17 +1456,35 @@ impl ChatDataSource for QqNtDataSource {
     }
 
     fn account(&self) -> Result<Option<Account>> {
-        let Some(uid) = self.config.self_uid.clone() else {
+        let uid = self
+            .config
+            .self_uid
+            .clone()
+            .or_else(|| self.login_account.as_ref().map(|account| account.uid.clone()));
+        let Some(uid) = uid else {
             return Ok(None);
         };
         let conn = self.lock_conn()?;
         let contacts = self.load_profile_map(&conn)?;
-        let display_name = contacts
-            .get(&uid)
-            .map(|c| c.display_name().to_owned())
+        let login = self.login_account.as_ref().filter(|account| account.uid == uid);
+        let display_name = login
+            .map(|account| account.nick.trim())
+            .filter(|nick| !nick.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                contacts
+                    .get(&uid)
+                    .map(|c| c.display_name().to_owned())
+            })
             .unwrap_or_else(|| uid.clone());
-        let alias = contacts.get(&uid).and_then(|c| c.alias.clone());
-        let avatar = contacts.get(&uid).and_then(|c| c.avatar.clone());
+        let alias = login
+            .map(|account| account.uin.trim())
+            .filter(|uin| !uin.is_empty())
+            .map(str::to_owned)
+            .or_else(|| contacts.get(&uid).and_then(|c| c.alias.clone()));
+        let avatar = login
+            .and_then(|account| account.avatar.clone())
+            .or_else(|| contacts.get(&uid).and_then(|c| c.avatar.clone()));
         Ok(Some(Account {
             id: uid,
             source: SourceKind::QqNt,
@@ -777,17 +1580,18 @@ fn probe_message_table(
     let cols = table_columns(conn, table)?;
     let session_candidates: &[&str] = match session_kind {
         SessionKind::Group => &[
-            "40027",
+            "40021",
+            "40030",
             "group_uin",
             "group_code",
             "group_id",
             "peer_uid",
-            "40021",
             "session_id",
             "chat_id",
         ],
         _ => &[
             "40021",
+            "40030",
             "peer_uid",
             "peer_uin",
             "peer",
@@ -797,39 +1601,57 @@ fn probe_message_table(
             "sender_uid",
         ],
     };
+    let sender_name_candidates: &[&str] = match session_kind {
+        // Real QQ NT group rows store the group card in 40090 and the default
+        // nickname in 40093. Prefer the card, then fall back to nickname.
+        SessionKind::Group => &[
+            "40090",
+            "40093",
+            "send_member_name",
+            "send_nick_name",
+            "sender_name",
+            "nick_name",
+            "nickname",
+        ],
+        _ => &[
+            "40093",
+            "send_nick_name",
+            "sender_name",
+            "nick_name",
+            "nickname",
+            "40090",
+        ],
+    };
+    let sender_name_fallback_candidates: &[&str] = match session_kind {
+        SessionKind::Group => &["40093", "send_nick_name", "sender_name", "nickname"],
+        _ => &["send_nick_name", "sender_name", "nickname", "40090"],
+    };
 
     Ok(MessageTableSchema {
         table: table.to_owned(),
         session_kind,
         id_col: pick_col(&cols, &["40001", "msg_id", "id", "msg_seq", "40003"]),
         session_col: pick_col(&cols, session_candidates),
-        sender_id_col: pick_col(
+        session_key_col: pick_col(&cols, &["40027", "session_key"]),
+        sender_uid_col: pick_col(
             &cols,
             &[
                 "40020",
-                "40030",
                 "sender_uid",
-                "sender_uin",
                 "sender_id",
                 "sender",
                 "from_uid",
             ],
         ),
-        sender_name_col: pick_col(
-            &cols,
-            &[
-                "40033",
-                "send_nick_name",
-                "sender_name",
-                "nick_name",
-                "nickname",
-                "send_member_name",
-            ],
-        ),
+        sender_uin_col: pick_col(&cols, &["40033", "sender_uin"]),
+        sender_name_col: pick_col(&cols, sender_name_candidates),
+        sender_name_fallback_col: pick_col(&cols, sender_name_fallback_candidates),
+        // 40050 is the real Unix-second send time in both c2c_msg_table and
+        // group_msg_table. Do not put 40051 here: recent_contact uses it for a
+        // protobuf preview, not a timestamp.
         time_col: pick_col(
             &cols,
             &[
-                "40051",
                 "40050",
                 "msg_time_ms",
                 "timestamp_ms",
@@ -851,7 +1673,9 @@ fn probe_message_table(
                 "payload",
             ],
         ),
-        is_self_col: pick_col(&cols, &["40093", "is_self", "is_send", "from_self"]),
+        direction_col: pick_col(&cols, &["40013", "direction", "msg_direction"]),
+        // 40093 is a nickname in real tables, never a boolean is_self column.
+        is_self_col: pick_col(&cols, &["is_self", "is_send", "from_self"]),
     })
 }
 
@@ -891,9 +1715,11 @@ fn detect_schema(conn: &Connection) -> Result<DetectedSchema> {
                 title_col: pick_col(
                     &cols,
                     &[
-                        "40033",
-                        "peer_name",
+                        "40095",
+                        "40093",
+                        "40090",
                         "remark",
+                        "peer_name",
                         "nick_name",
                         "nickname",
                         "title",
@@ -903,7 +1729,6 @@ fn detect_schema(conn: &Connection) -> Result<DetectedSchema> {
                 last_time_col: pick_col(
                     &cols,
                     &[
-                        "40051",
                         "40050",
                         "last_msg_time",
                         "msg_time",
@@ -997,6 +1822,10 @@ fn extract_content_col(row: &Row<'_>, idx: usize) -> (String, Option<MediaRef>, 
     }
 }
 
+fn usize_to_i64(value: usize) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
 const fn normalize_timestamp_ms(ts: i64) -> i64 {
     if ts == 0 {
         return 0;
@@ -1015,37 +1844,86 @@ fn map_message_kind(raw_type: i32, kind_hint: Option<MessageKind>) -> MessageKin
         return hint;
     }
     match raw_type {
-        1 | 2 => kind_hint.unwrap_or(MessageKind::Text),
-        3 => MessageKind::File,
+        1 | 2 | 11 => kind_hint.unwrap_or(MessageKind::Text),
+        3 => kind_hint.unwrap_or(MessageKind::File),
         5 => MessageKind::System,
-        6 => MessageKind::Voice,
-        7 => MessageKind::Video,
+        6 => kind_hint.unwrap_or(MessageKind::Voice),
+        7 => kind_hint.unwrap_or(MessageKind::Video),
         8 => MessageKind::Forward,
         9 => MessageKind::Quote,
-        11 => MessageKind::Emoticon,
         _ => kind_hint.unwrap_or(MessageKind::Unknown),
     }
 }
 
-fn find_file_by_token(dir: &Path, token_lower: &str) -> Option<PathBuf> {
-    let entries = fs::read_dir(dir).ok()?;
+fn media_preference(path: &Path) -> u8 {
+    let text = path.to_string_lossy();
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("/thumb/") || lower.contains("_720") || lower.contains("_198") {
+        3
+    } else if lower.contains("/ori/") || lower.contains("_0.") {
+        2
+    } else {
+        1
+    }
+}
+
+fn media_token_from_file(name: &str) -> Option<String> {
+    let stem = name
+        .rsplit_once('.')
+        .map_or(name, |(stem, _)| stem)
+        .to_ascii_lowercase();
+    if stem.len() == 32 && stem.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Some(stem);
+    }
+    let token = stem.split('_').next()?;
+    (token.len() == 32 && token.bytes().all(|b| b.is_ascii_hexdigit())).then(|| token.to_owned())
+}
+
+fn collect_media_index(dir: &Path, out: &mut HashMap<String, (u8, PathBuf)>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
     for entry in entries.flatten() {
         let path = entry.path();
-        let Ok(ft) = entry.file_type() else {
+        let Ok(file_type) = entry.file_type() else {
             continue;
         };
-        if ft.is_dir() {
-            if let Some(found) = find_file_by_token(&path, token_lower) {
-                return Some(found);
+        if file_type.is_dir() {
+            collect_media_index(&path, out);
+            continue;
+        }
+        if !file_type.is_file() {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let Some(token) = media_token_from_file(name) else {
+            continue;
+        };
+        let score = media_preference(&path);
+        match out.get(&token) {
+            Some((previous_score, _)) if *previous_score > score => {}
+            _ => {
+                out.insert(token, (score, path));
             }
-        } else if ft.is_file()
-            && let Some(name) = entry.file_name().to_str()
-            && name.to_ascii_lowercase().contains(token_lower)
-        {
-            return Some(path);
         }
     }
-    None
+}
+
+fn build_media_index(root: &Path) -> HashMap<String, PathBuf> {
+    let mut scored = HashMap::new();
+    for name in ["Pic", "Emoji", "Ptt", "Video", "File", "dataline"] {
+        let candidate = root.join(name);
+        if candidate.is_dir() {
+            collect_media_index(&candidate, &mut scored);
+        }
+    }
+    scored
+        .into_iter()
+        .map(|(token, (_score, path))| (token, path))
+        .collect()
 }
 
 fn guess_mime(path: &Path, bytes: &[u8], kind: MediaKind) -> Option<String> {

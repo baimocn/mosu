@@ -34,7 +34,7 @@ mod tests {
 
     use crate::backend::{SessionMessagePage, SessionPageKind};
     use mosu_agent::LANE_COLORS;
-    use mosu_index::IndexStore;
+    use mosu_index::{IndexStore, ReadOnlySqlSandbox};
     use mosu_model::{
         ChatDataSource, Contact, MediaRef, Message as ChatMessage, MessageKind, MessageQuery,
         ResolvedMedia, Result, SearchHit, Session, SessionKind, SourceKind,
@@ -307,13 +307,16 @@ mod tests {
     #[test]
     fn browse_pagination_and_search_jump_state() {
         let tmp = TempWorkDir::new("browse_state");
+        assert_eq!(crate::state::DEFAULT_BROWSE_PAGE_SIZE, 200);
         let mut app = MosuApp::with_paths(tmp.db_path(), tmp.runs_dir());
         app.selected_session_id = Some("wxid_alice".into());
+        app.selected_session_source = Some(SourceKind::WeChat);
         app.session_message_total = 60;
         app.session_messages = vec![browse_message("wx_3", 3), browse_message("wx_4", 4)];
 
         let page = SessionMessagePage {
             session_id: "wxid_alice".into(),
+            source: SourceKind::WeChat,
             messages: vec![browse_message("wx_1", 1), browse_message("wx_2", 2)],
             total: 60,
             kind: SessionPageKind::Older,
@@ -331,9 +334,208 @@ mod tests {
         let _ = app.update(Message::OpenSearchHit(Box::new(hit)));
         assert_eq!(app.active_tab, NavTab::Browse);
         assert_eq!(app.selected_session_id.as_deref(), Some("wxid_alice"));
+        assert_eq!(app.selected_session_source, Some(SourceKind::WeChat));
         assert_eq!(app.highlighted_message_id.as_deref(), Some("wx_4"));
         assert!(app.session_messages.is_empty());
         assert!(app.session_messages_loading);
+
+        let mut qq_hit_msg = browse_message("qq_5", 5);
+        qq_hit_msg.source = SourceKind::QqNt;
+        qq_hit_msg.session_id = "qq_group_1".into();
+        let _ = app.update(Message::OpenSearchHit(Box::new(SearchHit {
+            message: qq_hit_msg,
+            snippet: None,
+            score: None,
+        })));
+        assert_eq!(app.selected_session_id.as_deref(), Some("qq_group_1"));
+        assert_eq!(app.selected_session_source, Some(SourceKind::QqNt));
+    }
+
+    #[tokio::test]
+    async fn session_pagination_is_source_aware_and_200_wide() {
+        let tmp = TempWorkDir::new("page200");
+        let session_id = "shared_session".to_string();
+        let make_source = |source: SourceKind, base_ts: i64, tag: &str| {
+            let messages = (0..450)
+                .map(|idx| ChatMessage {
+                    id: format!("m_{idx:04}"),
+                    session_id: session_id.clone(),
+                    source,
+                    kind: MessageKind::Text,
+                    timestamp_ms: base_ts + i64::from(idx) * 1_000,
+                    is_self: false,
+                    sender_id: format!("{tag}_sender"),
+                    sender_name: tag.to_string(),
+                    content: format!("{tag} message {idx}"),
+                    media: None,
+                    raw_type: 1,
+                })
+                .collect::<Vec<_>>();
+            MockSource {
+                kind: source,
+                contacts: Vec::new(),
+                sessions: vec![Session {
+                    id: session_id.clone(),
+                    source,
+                    kind: SessionKind::Direct,
+                    title: tag.to_string(),
+                    last_message_ts_ms: messages.last().map(|m| m.timestamp_ms),
+                    last_message_preview: messages.last().map(|m| m.content.clone()),
+                    message_count: messages.len() as u64,
+                    unread_count: 0,
+                    is_pinned: false,
+                    is_muted: false,
+                    avatar: None,
+                }],
+                messages,
+            }
+        };
+
+        let mut store = IndexStore::open(tmp.db_path()).expect("open index");
+        store
+            .ingest_source(&make_source(SourceKind::WeChat, 1_740_000_000_000, "wechat"))
+            .expect("ingest wechat");
+        store
+            .ingest_source(&make_source(SourceKind::QqNt, 1_750_000_000_000, "qq"))
+            .expect("ingest qq");
+        drop(store);
+
+        let latest = crate::backend::load_session_messages_async(
+            tmp.db_path(),
+            session_id.clone(),
+            SourceKind::QqNt,
+            0,
+            200,
+            SessionPageKind::Latest,
+        )
+        .await
+        .expect("load latest qq page");
+        assert_eq!(latest.total, 450);
+        assert_eq!(latest.source, SourceKind::QqNt);
+        assert_eq!(latest.messages.len(), 200);
+        assert!(latest.messages.iter().all(|m| m.source == SourceKind::QqNt));
+        assert!(
+            latest
+                .messages
+                .windows(2)
+                .all(|pair| pair[0].timestamp_ms <= pair[1].timestamp_ms)
+        );
+        assert_eq!(latest.messages.first().unwrap().timestamp_ms, 1_750_000_250_000);
+        assert_eq!(latest.messages.last().unwrap().timestamp_ms, 1_750_000_449_000);
+
+        let older = crate::backend::load_session_messages_async(
+            tmp.db_path(),
+            session_id,
+            SourceKind::QqNt,
+            200,
+            200,
+            SessionPageKind::Older,
+        )
+        .await
+        .expect("load older qq page");
+        assert_eq!(older.messages.len(), 200);
+        assert!(older.messages.iter().all(|m| m.source == SourceKind::QqNt));
+        assert_eq!(older.messages.first().unwrap().timestamp_ms, 1_750_000_050_000);
+        assert_eq!(older.messages.last().unwrap().timestamp_ms, 1_750_000_249_000);
+
+        let combined: std::collections::HashSet<_> = latest
+            .messages
+            .iter()
+            .chain(older.messages.iter())
+            .map(|m| m.id.clone())
+            .collect();
+        assert_eq!(combined.len(), 400, "pages must not repeat messages");
+
+        let wechat = crate::backend::load_session_messages_async(
+            tmp.db_path(),
+            "shared_session".into(),
+            SourceKind::WeChat,
+            0,
+            200,
+            SessionPageKind::Latest,
+        )
+        .await
+        .expect("load wechat page");
+        assert!(wechat.messages.iter().all(|m| m.source == SourceKind::WeChat));
+        assert_eq!(wechat.messages.first().unwrap().timestamp_ms, 1_740_000_250_000);
+    }
+
+    #[test]
+    fn real_index_session_pages_are_200_and_non_overlapping_when_configured() {
+        let Some(path) = std::env::var_os("MOSU_REAL_INDEX_DB").map(PathBuf::from) else {
+            eprintln!("skip: MOSU_REAL_INDEX_DB is not set");
+            return;
+        };
+        if !path.is_file() {
+            eprintln!("skip: {} does not exist", path.display());
+            return;
+        }
+        let store = IndexStore::open_readonly(&path).expect("open real index");
+        let sandbox = ReadOnlySqlSandbox::open(&path).expect("open read-only sandbox");
+        for (source_name, source) in [
+            ("wechat", SourceKind::WeChat),
+            ("qqnt", SourceKind::QqNt),
+        ] {
+            let sql = format!(
+                "SELECT source, session_id, COUNT(*) AS n \
+                 FROM unified_messages \
+                 WHERE source = '{source_name}' \
+                 GROUP BY source, session_id \
+                 HAVING n >= 450 \
+                 ORDER BY RANDOM() LIMIT 10"
+            );
+            let result = sandbox
+                .execute_readonly_sql(&sql, 10)
+                .expect("sample real sessions");
+            assert_eq!(
+                result.rows.len(),
+                10,
+                "need 10 {source_name} sessions with >=450 messages"
+            );
+
+            for row in result.rows {
+                let row_source = match row[0].as_str().unwrap_or_default() {
+                    "qqnt" => SourceKind::QqNt,
+                    "wechat" => SourceKind::WeChat,
+                    other => panic!("unknown source {other}"),
+                };
+                assert_eq!(row_source, source);
+                let session_id = row[1].as_str().expect("session id").to_owned();
+                let first = store
+                    .messages_for_session(source, &session_id, 200, 0)
+                    .expect("first real page");
+                let second = store
+                    .messages_for_session(source, &session_id, 200, 200)
+                    .expect("second real page");
+                assert_eq!(first.len(), 200, "{source:?}/{session_id} first page");
+                assert_eq!(second.len(), 200, "{source:?}/{session_id} second page");
+                assert!(
+                    first
+                        .windows(2)
+                        .all(|pair| pair[0].timestamp_ms <= pair[1].timestamp_ms),
+                    "{source:?}/{session_id} first page order"
+                );
+                assert!(
+                    second
+                        .windows(2)
+                        .all(|pair| pair[0].timestamp_ms <= pair[1].timestamp_ms),
+                    "{source:?}/{session_id} second page order"
+                );
+                let first_ids: std::collections::HashSet<_> =
+                    first.iter().map(|message| message.id.as_str()).collect();
+                assert!(
+                    second
+                        .iter()
+                        .all(|message| !first_ids.contains(message.id.as_str())),
+                    "{source:?}/{session_id} pages overlap"
+                );
+                assert!(
+                    second.last().unwrap().timestamp_ms <= first.first().unwrap().timestamp_ms,
+                    "{source:?}/{session_id} older page boundary"
+                );
+                println!("{source_name} {session_id}: two 200-message pages OK");
+            }
+        }
     }
 
     fn browse_message(id: &str, minute: i64) -> ChatMessage {

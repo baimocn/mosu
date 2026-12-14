@@ -10,7 +10,7 @@
 
 - **双源只读解密（微信 + QQ NT）**
   - **微信 PC / Linux**：自研参数化 SQLCipher 4 引擎（`rayon` 多核并行解密），支持 64 位 raw key 与 4.1.13+ passphrase；支持 V0/V2 图片、三级 seed 自定义表情、zstd/protobuf/XML 全消息类型与朋友圈。
-  - **QQ NT**：零进程干涉纯磁盘只读，剥离 1024 字节私有头并按 `4096/48 · PBKDF2-SHA512×4000 · HMAC-SHA1` 逐页校验解密，支持 `nt_msg.db` 表结构自适应解析与统一入库。
+  - **QQ NT**：零进程干涉纯磁盘只读，剥离 1024 字节私有头并按 `4096/48 · PBKDF2-SHA512×4000 · HMAC-SHA1` 逐页校验解密，支持 WAL 合并、`profile_info.db`/`group_info.db` 群资料、真实 `c2c/group_msg_table`、图片/表情本地索引与统一入库。主库 16 字符口令需通过 `--key` / `qqnt_key` / `MOSU_QQNT_KEY` 提供，应用自身不读取进程内存。
 - **跨平台 FTS5 全文检索 & 只读 SQL 沙箱**
   - 统一将微信与 QQ NT 同步至本地 `~/.mosu/index.db`（SQLite FTS5 `trigram` 倒排索引），20 万+ 消息毫秒级检索。
   - 硬件级只读 SQL 沙箱（`SQLITE_OPEN_READ_ONLY` + `query_only` + SQLite Authorizer 拦截一切写入/DDL/ATTACH/PRAGMA）。
@@ -18,7 +18,7 @@
   - **IM 管家 Agent (`mosu-agent`)**：全放开只读 SQL 沙箱 + 高层分析工具、多代理分支树泳道与三层子树结算、分池数字审计、五环节契约与 9 大家族模型目录（支持 dsh 风格 `Base URL` + `API Key` + 4 协议自动检测模型）。
   - **数字分身 Bot (`mosu-bot`)**：个人发言语料 BM25 RAG + 多风格 Persona + AI 腔硬校验与自动反馈重写，对接微信 iLink 通道。
 - **纯 Rust 三端原生桌面端 (`mosu-gui`)**
-  - 基于 **Iced 0.13**（Linux / Windows / macOS 同步编译），内置 11 个核心视图：总览首页、聊天浏览、全文检索、数据分析、朋友圈、IM 管家、分身与通道、导出中心（HTML/JSON/CSV/TXT 增量续跑）、数据接入中心、MCP 接入与诊断、系统设置。
+  - 基于 **Iced 0.13**（Linux / Windows / macOS 同步编译），内置 11 个核心视图：总览首页、聊天浏览（微信/QQ 一次性加载 200 条，按 source 分页）、全文检索、数据分析、朋友圈、IM 管家、分身与通道、导出中心（HTML/JSON/CSV/TXT 增量续跑）、数据接入中心、MCP 接入与诊断、系统设置。
 
 ---
 

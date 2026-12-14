@@ -289,6 +289,149 @@ pub fn decrypt_page(
     Ok(out)
 }
 
+/// SQLite WAL header length in bytes.
+pub const WAL_HEADER_SIZE: usize = 32;
+/// SQLite WAL frame header length in bytes.
+pub const WAL_FRAME_HEADER_SIZE: usize = 24;
+
+fn wal_checksum(
+    seed: [u32; 2],
+    first: &[u8],
+    second: &[u8],
+    little_endian: bool,
+) -> [u32; 2] {
+    let word = |bytes: &[u8]| -> u32 {
+        let arr: [u8; 4] = bytes
+            .try_into()
+            .expect("SQLite WAL checksum chunks are 8-byte aligned");
+        if little_endian {
+            u32::from_le_bytes(arr)
+        } else {
+            u32::from_be_bytes(arr)
+        }
+    };
+    let mut state = seed;
+    for src in [first, second] {
+        let (pairs, _) = src.as_chunks::<8>();
+        for pair in pairs {
+            let w0 = word(&pair[..4]);
+            let w1 = word(&pair[4..]);
+            state[0] = state[0].wrapping_add(w0).wrapping_add(state[1]);
+            state[1] = state[1].wrapping_add(w1).wrapping_add(state[0]);
+        }
+    }
+    state
+}
+
+fn be_u32(bytes: &[u8]) -> Option<u32> {
+    Some(u32::from_be_bytes(bytes.try_into().ok()?))
+}
+
+/// Decrypt the encrypted pages of a SQLite WAL belonging to a QQ NT database.
+///
+/// The WAL header and frame headers stay plaintext; each frame carries one
+/// SQLCipher page. SQLite computes frame checksums over the stored ciphertext,
+/// so after decrypting pages this function rebuilds the rolling checksum chain
+/// over the plaintext pages. Only the intact prefix is returned; a frame with a
+/// bad ciphertext checksum, salt, SQLCipher page MAC, or page number stops the
+/// chain, which mirrors SQLite recovery from a live/torn WAL.
+///
+/// `page1` is the first encrypted database page read at `spec.salt_off()`.
+pub fn decrypt_wal(
+    wal: &[u8],
+    page1: &[u8],
+    key: &Key,
+    spec: &CipherSpec,
+) -> Result<Option<Vec<u8>>, CryptoError> {
+    if page1.len() < spec.page_size() || wal.len() < WAL_HEADER_SIZE {
+        return Ok(None);
+    }
+
+    let mut salt = [0u8; 16];
+    salt.copy_from_slice(&page1[..16]);
+    let (enc_key, mac_key) = derive_keys(key, &salt, spec)?;
+    if !verify_page_with_mac_key(page1, &mac_key, 1, spec)? {
+        return Err(CryptoError::HmacMismatch {
+            pgno: 1,
+            mismatched: 1,
+            allow_mismatch: 0,
+        });
+    }
+
+    let magic = be_u32(&wal[..4]).unwrap_or_default();
+    let little_endian = match magic {
+        0x377f_0682 => true,
+        0x377f_0683 => false,
+        _ => return Ok(None),
+    };
+    if be_u32(&wal[8..12]) != Some(spec.page_size() as u32) {
+        return Ok(None);
+    }
+
+    let header = &wal[..WAL_HEADER_SIZE];
+    let header_seed = wal_checksum([0, 0], &header[..24], &[], little_endian);
+    if header_seed
+        != [
+            be_u32(&header[24..28]).unwrap_or_default(),
+            be_u32(&header[28..32]).unwrap_or_default(),
+        ]
+    {
+        return Ok(None);
+    }
+
+    let frame_size = WAL_FRAME_HEADER_SIZE + spec.page_size();
+    let frames = (wal.len() - WAL_HEADER_SIZE) / frame_size;
+    let mut running = header_seed;
+    let mut intact = 0usize;
+    for idx in 0..frames {
+        let offset = WAL_HEADER_SIZE + idx * frame_size;
+        let frame_header = &wal[offset..offset + WAL_FRAME_HEADER_SIZE];
+        let page = &wal[offset + WAL_FRAME_HEADER_SIZE..offset + frame_size];
+        if frame_header[8..16] != header[16..24] {
+            break;
+        }
+        running = wal_checksum(running, &frame_header[..8], page, little_endian);
+        let stored = [
+            be_u32(&frame_header[16..20]).unwrap_or_default(),
+            be_u32(&frame_header[20..24]).unwrap_or_default(),
+        ];
+        if running != stored {
+            break;
+        }
+        intact += 1;
+    }
+    if intact == 0 {
+        return Ok(None);
+    }
+
+    let mut out = Vec::with_capacity(WAL_HEADER_SIZE + intact * frame_size);
+    out.extend_from_slice(header);
+    let mut running = header_seed;
+    for idx in 0..intact {
+        let offset = WAL_HEADER_SIZE + idx * frame_size;
+        let frame_header = &wal[offset..offset + WAL_FRAME_HEADER_SIZE];
+        let page = &wal[offset + WAL_FRAME_HEADER_SIZE..offset + frame_size];
+        let pgno = be_u32(&frame_header[..4]).unwrap_or(0);
+        if pgno == 0 || !verify_page_with_mac_key(page, &mac_key, pgno, spec)? {
+            break;
+        }
+        let plain = decrypt_page(page, &enc_key, pgno, spec)?;
+        let mut new_header = [0u8; WAL_FRAME_HEADER_SIZE];
+        new_header.copy_from_slice(frame_header);
+        running = wal_checksum(running, &new_header[..8], &plain, little_endian);
+        new_header[16..20].copy_from_slice(&running[0].to_be_bytes());
+        new_header[20..24].copy_from_slice(&running[1].to_be_bytes());
+        out.extend_from_slice(&new_header);
+        out.extend_from_slice(&plain);
+    }
+
+    if out.len() == WAL_HEADER_SIZE {
+        Ok(None)
+    } else {
+        Ok(Some(out))
+    }
+}
+
 /// Read the 16-byte salt from `db_path` at `spec.salt_off()`.
 pub fn read_salt(db_path: impl AsRef<Path>, spec: &CipherSpec) -> Result<[u8; 16], CryptoError> {
     let mut f = File::open(db_path)?;

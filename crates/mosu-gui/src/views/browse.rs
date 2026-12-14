@@ -51,7 +51,10 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
         session_list = session_list.push(text("暂无匹配会话").size(t.font_sm).color(t.text_muted));
     } else {
         for sess in filtered {
-            let active = app.selected_session_id.as_deref() == Some(sess.id.as_str());
+            let active = app.selected_session_id.as_deref() == Some(sess.id.as_str())
+                && app
+                    .selected_session_source
+                    .is_none_or(|source| source == sess.source);
             let src_color = match sess.source {
                 SourceKind::WeChat => t.brand_wechat,
                 SourceKind::QqNt => t.brand_qq,
@@ -114,7 +117,10 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
             .width(Length::Fill)
             .padding(10)
             .style(theme::button_nav(t, active))
-            .on_press(Message::SelectSession(sess.id.clone()));
+            .on_press(Message::SelectSession {
+                session_id: sess.id.clone(),
+                source: sess.source,
+            });
 
             session_list = session_list.push(item);
         }
@@ -140,7 +146,14 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
     let selected_title = app
         .selected_session_id
         .as_deref()
-        .and_then(|sid| app.sessions.iter().find(|s| s.id == sid))
+        .and_then(|sid| {
+            app.sessions.iter().find(|s| {
+                s.id == sid
+                    && app
+                        .selected_session_source
+                        .is_none_or(|source| s.source == source)
+            })
+        })
         .map(|s| demo::mask_name(&s.title, app.demo_mode))
         .unwrap_or_else(|| "请选择左侧会话".to_string());
 
