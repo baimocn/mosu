@@ -144,7 +144,48 @@ impl GuiConfig {
         if raw.trim().is_empty() {
             return Ok(Self::default());
         }
-        serde_json::from_str(&raw).map_err(|e| format!("解析 config.json 失败: {e}"))
+        let mut cfg: Self =
+            serde_json::from_str(&raw).map_err(|e| format!("解析 config.json 失败: {e}"))?;
+        cfg.hydrate_legacy_v1_fields();
+        Ok(cfg)
+    }
+
+    /// Hydrates snake_case fields from legacy Python `config.json` (`accounts[current]`, `llm.baseUrl`).
+    fn hydrate_legacy_v1_fields(&mut self) {
+        if let Some(current) = self.extra.get("current").and_then(|v| v.as_str())
+            && let Some(acc) = self
+                .extra
+                .get("accounts")
+                .and_then(|v| v.get(current))
+        {
+            if self.db_path.is_none()
+                && let Some(p) = acc.get("dbPath").and_then(|v| v.as_str())
+            {
+                self.db_path = Some(p.to_string());
+            }
+            if self.key_hex.is_none()
+                && let Some(k) = acc.get("keyHex").and_then(|v| v.as_str())
+            {
+                self.key_hex = Some(k.to_string());
+            }
+            if self.img_key_hex.is_none()
+                && let Some(k) = acc.get("imgKeyHex").and_then(|v| v.as_str())
+            {
+                self.img_key_hex = Some(k.to_string());
+            }
+        }
+        if let Some(llm) = &mut self.llm {
+            if llm.base_url.is_none()
+                && let Some(u) = llm.extra.get("baseUrl").and_then(|v| v.as_str())
+            {
+                llm.base_url = Some(u.to_string());
+            }
+            if llm.api_key.is_none()
+                && let Some(k) = llm.extra.get("apiKey").and_then(|v| v.as_str())
+            {
+                llm.api_key = Some(k.to_string());
+            }
+        }
     }
 
     /// Loads configuration from [`default_config_path`].

@@ -106,19 +106,39 @@ impl IndexStore {
         let sessions = source.list_sessions()?;
 
         let mut messages = Vec::new();
-        let mut msg_offset = 0usize;
-        loop {
-            let query = MessageQuery::default()
-                .with_source(source_kind)
-                .with_time_range(since_ts_ms, None)
-                .with_pagination(INGEST_BATCH_SIZE, msg_offset);
-            let batch = source.query_messages(&query)?;
-            let batch_len = batch.len();
-            messages.extend(batch);
-            if batch_len < INGEST_BATCH_SIZE {
-                break;
+        if sessions.is_empty() {
+            let mut msg_offset = 0usize;
+            loop {
+                let query = MessageQuery::default()
+                    .with_source(source_kind)
+                    .with_time_range(since_ts_ms, None)
+                    .with_pagination(INGEST_BATCH_SIZE, msg_offset);
+                let batch = source.query_messages(&query)?;
+                let batch_len = batch.len();
+                messages.extend(batch);
+                if batch_len < INGEST_BATCH_SIZE {
+                    break;
+                }
+                msg_offset += batch_len;
             }
-            msg_offset += batch_len;
+        } else {
+            for sess in &sessions {
+                let mut msg_offset = 0usize;
+                loop {
+                    let mut query = MessageQuery::default()
+                        .with_source(source_kind)
+                        .with_time_range(since_ts_ms, None)
+                        .with_pagination(10_000, msg_offset);
+                    query.session_id = Some(sess.id.clone());
+                    let batch = source.query_messages(&query)?;
+                    let batch_len = batch.len();
+                    messages.extend(batch);
+                    if batch_len < 10_000 {
+                        break;
+                    }
+                    msg_offset += batch_len;
+                }
+            }
         }
 
         let mut moments = Vec::new();
