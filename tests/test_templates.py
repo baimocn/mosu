@@ -47,6 +47,15 @@ def _compile_all(tpls):
 
 
 def test_v2_templates_compile():
+    # 这个用例要真跑 Vue 编译器（playwright + chromium），CI 不装浏览器。
+    # 缺依赖时明确 skip 而不是红：红了会让「模板语法错」这个真信号
+    # 混在环境噪音里，没人再看。
+    try:
+        from playwright.sync_api import sync_playwright  # noqa: F401
+    except ModuleNotFoundError:
+        import unittest as _u
+        raise _u.SkipTest("需要 playwright + chromium（本地校验用，CI 不装）")
+
     tpls = {}
     for fn in FILES:
         p = ROOT / "gui/assets/v2" / fn

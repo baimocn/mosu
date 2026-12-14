@@ -198,6 +198,16 @@ NDJSON 逐行推，响应头 `Content-Type: application/x-ndjson`、**没有 Con
 - **GUI 里问的问题也进同一条流**——GUI 侧洞察与派活通道共用一本事件日志
 - 事件日志有界保留 500 条（墨溯是长驻服务，不截断内存会一直涨）
 
+# QQ NT 数据库（与微信数据无关，不需要 --db-path）
+# 自动找 nt_msg.db（Windows/macOS/Linux 的常见目录）
+python cli/mosu.py qq locate
+# 只打印外壳头/参数/salt，不解密
+python cli/mosu.py qq info /path/to/nt_msg.db
+# 只验 key（页 1 HMAC + 页大小字段，双判据）
+python cli/mosu.py qq verify /path/to/nt_msg.db --key "16字符口令"
+# 整库解密为普通 SQLite
+python cli/mosu.py qq unlock /path/to/nt_msg.db --key "16字符口令" --out nt_msg_plain.db
+
 ## MCP Server
 
 `core/mcp_server.py` 是一个零依赖（只用标准库 + 现有 core）的 MCP 服务，

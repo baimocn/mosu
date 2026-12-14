@@ -7,6 +7,22 @@
 
 ### 新增
 
+- **QQ NT 数据库解密**（`mosu qq`）：SQLCipher 层参数化，微信与 QQ 共用同一份
+  页处理与 HMAC 代码
+  - `core/sqlcipher/`：`CipherSpec` 承载 header_len / page_size / reserve /
+    kdf_iter / kdf_hash / mac_hash，`WECHAT_PC` 与 `QQ_NT` 是两个预设；
+    `core/sqlcipher4.py` 退化为微信预设的薄封装，对外常量与函数签名逐一不变
+  - `core/qqnt_wrapper.py`：识别 1024 字节私有外壳（`SQLite header 3\0` +
+    `QQ_NT DB` 标记），salt 取自外壳之后的 `[1024:1040]`——可见头里的 hex 是
+    key_meta，不是密钥
+  - `core/qqnt.py`：页参数 4096/48、PBKDF2-SHA512×4000、页 MAC HMAC-SHA1；
+    逐页校验、错 key 不落盘、输出首 16 字节强制为标准 SQLite 魔数
+  - `mosu qq locate|info|verify|unlock`：`--key` 接受 16 字符口令 /
+    64 位 hex / `x'<64hex><32hex>'` 三种形态；不构造 Dataset，没有微信
+    数据目录也能跑
+  - 文档 `docs/qqnt.md`（布局与参数对照，未验证项逐条标出），
+    验证记录 `docs/verification/iter14-qqnt.json`（L3，含 not_run 清单）
+
 - **增长试点包**（docs/growth/）：智能原生案例借鉴的落地物料——Free/Pro 分层定价表
   （¥68 买断 + ¥9/月，含「为什么不做技术锁定」的诚信边界）、MCP 上架字段级文案、
   仓库 README 发现向改版草案（三处定向增强，未合入）、DEV.to/知乎/V2EX 首发帖、

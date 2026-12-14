@@ -1,0 +1,40 @@
+{
+  "title": "迭代 14：QQ NT 数据库解密（参数化 SQLCipher + 1024 字节私有外壳）",
+  "level": "L3",
+  "date": "2026-12-14",
+  "commit": "7164cc4",
+  "claims": [
+    { "text": "SQLCipher 层已参数化：CipherSpec 承载 header_len/page_size/reserve/kdf_iter/kdf_hash/mac_hash，微信与 QQ 共用同一份页处理与 HMAC 代码", "level": "L1" },
+    { "text": "core/sqlcipher4.py 退化为微信预设的薄封装，对外常量（PAGE_SIZE/RESERVE/DATA_END/IV_OFF/HMAC_OFF/KDF_ITER）与函数签名逐一不变", "level": "L1" },
+    { "text": "微信预设的 KDF 行为零漂移：tests/test_sqlcipher4.py 的已知向量（d6d2e116…、c82d5d7f…）原样通过，未改动该测试文件", "level": "L2" },
+    { "text": "core.linux_key 的 passphrase 验真未受影响：verify_password 走 check_header=False，保持「只看页 1 HMAC」的历史语义，49 例全绿", "level": "L2" },
+    { "text": "QQ NT 库识别：校验 'SQLite header 3' 魔数与 'QQ_NT DB' 标记，salt 取 1024 偏移之后的 16 字节", "level": "L2" },
+    { "text": "普通 SQLite（微信库明文导出）与不足一页的截断文件都会被 sniff 明确拒绝，不会误判成 QQ 库", "level": "L2" },
+    { "text": "页 1 HMAC 用 qqnt 参数组（4096/48/4000/SHA512-KDF/SHA1-MAC）验真通过，错误口令被拒", "level": "L2" },
+    { "text": "整库解密逐页零 HMAC 失配，解出内容与合成明文逐页前 4048 字节完全一致，输出首 16 字节为标准 SQLite 魔数", "level": "L2" },
+    { "text": "错误口令时 unlock 抛 ValueError 且不留下输出文件与 .part 残留；输出路径等于输入路径时直接拒绝", "level": "L2" },
+    { "text": "密钥三种形态可解析：16 字符口令（走 PBKDF2）、64 位 hex（raw）、x'<64hex><32hex>'（raw 取前 32 字节）", "level": "L2" },
+    { "text": "CLI 端到端（子进程真跑，合成夹具落盘）：mosu qq info/verify/unlock/locate 四个子命令行为与退出码符合预期，错 key 退出 1、对 key 退出 0", "level": "L3" },
+    { "text": "locate 在给定根目录下递归找 nt_msg.db 并按体积降序返回，多个命中时最大的排第一", "level": "L2" },
+    { "text": "qq 命令组在 main() 里短路，不构造 Dataset：没有微信数据目录时也能跑，不误报「请指定 --db-path」", "level": "L3" }
+  ],
+  "not_run": [
+    "真实 QQ 9.9.x 的 nt_msg.db 全链路解密——本机既无 QQ 客户端也无真实库，全部结论停在合成夹具（L3），未升到 L4",
+    "Android 端 NTQQ 的 rand 串到 db_key 的推导式——公开资料只说明头部含 8 字符 rand，具体算法本轮未实现，脚本不接受移动端库",
+    "nt_msg.db 的真实表结构与消息语义映射——会话/消息/发送者/群成员四张表未做侦察，mosu qq sessions/messages 两个子命令本轮未实现",
+    "Windows 下从 QQ.exe 进程内存自动取 16 字符口令——本轮只支持手动 --key，进程扫描未写",
+    "解密产物用 sqlite3 打开并查询——合成夹具的明文页尾 reserve 区含真实数据（普通 sqlite 不预留），解出库尾部被清零后无法解析 B 树；真实 QQ 库该区本就是空洞，此差异只在夹具上存在",
+    "允许 HMAC 失配 2 页这个取值——沿用公开实现的经验值（空闲页可能陈旧），未在真实库上验证是否有必要",
+    "GUI 与 MCP 侧的 QQ 入口——本轮只做 CLI 与 core 模块"
+  ],
+  "evidence": [
+    "tests/test_qqnt.py",
+    "core/sqlcipher/spec.py",
+    "core/sqlcipher/engine.py",
+    "core/qqnt_wrapper.py",
+    "core/qqnt.py",
+    "core/sqlcipher4.py",
+    "cli/mosu.py",
+    "docs/qqnt.md"
+  ]
+}

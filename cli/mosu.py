@@ -1594,6 +1594,77 @@ def _fmt_ts(ts) -> str:
 
 
 # ---------------------------------------------------------------- 入口
+def cmd_qq(args, ds=None):
+    """QQ NT 数据库：识别 / 验 key / 解密。
+
+    与微信命令组互不干扰：这里用的是独立的位置参数 db，不读 --db-path，
+    Dataset 也不参与（main 里对 qq 做了短路）。
+    """
+    from core import qqnt
+    from core.qqnt_wrapper import NotQQNTError
+
+    sub = getattr(args, "qq_cmd", "info")
+
+    if sub == "locate":
+        hits = qqnt.locate(args.root)
+        if not hits:
+            print("没有找到 nt_msg.db。请用 --root 指定 QQ 数据目录，或直接给 db 路径。")
+            return 1
+        for h in hits:
+            print(f"{h.stat().st_size:>14,}  {h}")
+        return 0
+
+    db = args.db
+    if not db:
+        hits = qqnt.locate(args.root)
+        if not hits:
+            print("请给 nt_msg.db 路径（或先跑 mosu qq locate）")
+            return 2
+        db = str(hits[0])
+        print(f"· 自动选中：{db}")
+
+    try:
+        meta = qqnt.info(db)
+    except NotQQNTError as e:
+        print(f"❌ {e}")
+        return 2
+
+    if sub == "info":
+        spec = meta["spec"]
+        print(f"路径    {meta['path']}")
+        print(f"体积    {meta['bytes']:,} 字节")
+        print(f"外壳头  {meta['header_len']} 字节，salt {meta['salt']}")
+        print(f"标记    {meta['marker'] or '-'}   rand {meta['rand'] or '-'}")
+        print(f"参数    page={spec['page_size']} reserve={spec['reserve']} "
+              f"kdf={spec['kdf_hash']}×{spec['kdf_iter']} mac={spec['mac_hash']}")
+        return 0
+
+    if not args.key:
+        print("需要 --key（16 字符口令，或 x'<64hex><32hex>'）")
+        return 2
+
+    if sub == "verify":
+        ok, detail = qqnt.verify(db, args.key)
+        print("✅ key 通过" if ok else "❌ key 不对")
+        if not ok:
+            print(f"  mac_ok={detail.get('mac_ok')} header_ok={detail.get('header_ok')}")
+        return 0 if ok else 1
+
+    # unlock
+    out = args.out
+    if not out:
+        from pathlib import Path
+        out = str(Path(db).with_name(Path(db).stem + "_plain.db"))
+    stats = qqnt.unlock(db, args.key, out, allow_mismatch=args.allow_mismatch)
+    print(f"✅ 已写出 {stats['out']}")
+    print(f"   {stats['pages']} 页，{stats['bytes']:,} 字节，"
+          f"HMAC 失配 {stats['mismatched']} 页")
+    print("   验证：python3 -c \"import sqlite3;"
+          f"print(sqlite3.connect(r'{stats['out']}').execute("
+          "'select count(*) from sqlite_master').fetchall())\"")
+    return 0
+
+
 def build_parser():
     # 子命令也能接收的全局项（default=SUPPRESS，避免覆盖主 parser 已解析的值）
     common = argparse.ArgumentParser(add_help=False)
@@ -1861,6 +1932,16 @@ def build_parser():
     p.add_argument("--json", action="store_true", help="输出原始 JSON")
     p.set_defaults(func=cmd_dispatch)
 
+    p = sub.add_parser("qq", help="QQ NT 数据库：识别 / 验 key / 解密")
+    p.add_argument("qq_cmd", choices=["info", "verify", "unlock", "locate"])
+    p.add_argument("db", nargs="?", help="nt_msg.db 路径（省略则自动搜索）")
+    p.add_argument("--key", help="16 字符口令，或 x'<64hex><32hex>'")
+    p.add_argument("--out", help="unlock 输出 sqlite 路径")
+    p.add_argument("--root", help="locate 的搜索根目录")
+    p.add_argument("--allow-mismatch", dest="allow_mismatch", type=int, default=2,
+                   help="unlock 容忍的 HMAC 失配页数（默认 2，空闲页可能陈旧）")
+    p.set_defaults(func=cmd_qq)
+
     return ap
 
 
@@ -1903,7 +1984,7 @@ def main():
     # 跟微信数据库毫无关系。所以放在同一处短路——
     # 否则用户「只是想看看现在用的哪个模型」，却先被要求配好微信数据库密钥，
     # 完全是两件事。
-    if args.cmd in ("dispatch", "models"):
+    if args.cmd in ("dispatch", "models", "qq"):
         try:
             _rc = args.func(args, None)
         except ValueError as e:

@@ -397,14 +397,19 @@ class TestParseWhenMonthOnly(unittest.TestCase):
         self.assertIn("-10-01 00:00:00", self._fmt(parse_when("10月")))
 
     def test_future_month_rolls_to_last_year(self):
-        """今年还没到的月份，取去年那个 —— 数据里不存在未来的月份。"""
+        """今年还没到的月份，取去年那个 —— 数据里不存在未来的月份。
+
+        12 月时「下个月」是 1 月，而今年 1 月已经过去了，取今年；
+        其余月份 future > now.month 才是真正的「今年还没到」，取去年。
+        """
         import datetime
         from core.agent_tools import parse_when
         now = datetime.datetime.now()
-        future = now.month % 12 + 1      # 下个月（今年还没到）
+        future = now.month % 12 + 1
+        expected_year = now.year - 1 if future > now.month else now.year
         ts = parse_when(f"{future}月")
-        self.assertEqual(datetime.datetime.fromtimestamp(ts).year, now.year - 1,
-                         f"「{future}月」应取去年，实际取到今年")
+        self.assertEqual(datetime.datetime.fromtimestamp(ts).year, expected_year,
+                         f"「{future}月」（当前 {now.month} 月）应取 {expected_year} 年")
 
     def test_current_or_past_month_uses_this_year(self):
         import datetime
