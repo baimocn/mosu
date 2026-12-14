@@ -23,6 +23,7 @@ use mosu_source_qqnt::{QqNtConfig, QqNtDataSource};
 use mosu_source_wechat::{WeChatConfig, WeChatDataSource};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio::sync::Semaphore;
 
 /// Environment variable overriding `~/.mosu`.
 pub const MOSU_HOME_ENV: &str = "MOSU_HOME";
@@ -624,10 +625,20 @@ pub async fn load_message_context_async(
     .map_err(|e| format!("消息上下文任务异常: {e}"))?
 }
 
+fn media_semaphore() -> &'static Arc<Semaphore> {
+    static SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    SEMAPHORE.get_or_init(|| Arc::new(Semaphore::new(4)))
+}
+
 /// Resolves a WeChat or QQ NT media reference (image / emoticon / voice / file)
 /// to raw bytes using the source that produced the message.
 pub async fn resolve_media_bytes_async(source: SourceKind, media: MediaRef) -> Result<Vec<u8>, String> {
+    let permit = media_semaphore()
+        .acquire()
+        .await
+        .map_err(|_| "媒体加载并发控制已关闭".to_string())?;
     tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         let resolved = match source {
             SourceKind::WeChat => configured_wechat_source()?
                 .resolve_media(&media)
@@ -681,15 +692,14 @@ pub async fn resolve_builtin_emoticons_async(
 fn configured_qqnt_source() -> Result<Arc<QqNtDataSource>, String> {
     static SOURCE: OnceLock<Mutex<Option<Arc<QqNtDataSource>>>> = OnceLock::new();
     let cache = SOURCE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = cache.lock()
-        && let Some(source) = guard.as_ref()
-    {
+    let mut guard = cache
+        .lock()
+        .map_err(|_| "QQ NT 数据源缓存锁已污染".to_string())?;
+    if let Some(source) = guard.as_ref() {
         return Ok(Arc::clone(source));
     }
     let source = Arc::new(open_configured_qqnt_source()?);
-    if let Ok(mut guard) = cache.lock() {
-        *guard = Some(Arc::clone(&source));
-    }
+    *guard = Some(Arc::clone(&source));
     Ok(source)
 }
 
@@ -711,15 +721,14 @@ fn open_configured_qqnt_source() -> Result<QqNtDataSource, String> {
 fn configured_wechat_source() -> Result<Arc<WeChatDataSource>, String> {
     static SOURCE: OnceLock<Mutex<Option<Arc<WeChatDataSource>>>> = OnceLock::new();
     let cache = SOURCE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = cache.lock()
-        && let Some(source) = guard.as_ref()
-    {
+    let mut guard = cache
+        .lock()
+        .map_err(|_| "微信数据源缓存锁已污染".to_string())?;
+    if let Some(source) = guard.as_ref() {
         return Ok(Arc::clone(source));
     }
     let source = Arc::new(open_configured_wechat_source()?);
-    if let Ok(mut guard) = cache.lock() {
-        *guard = Some(Arc::clone(&source));
-    }
+    *guard = Some(Arc::clone(&source));
     Ok(source)
 }
 
