@@ -47,9 +47,13 @@ class TestParseTimeExceptionType(unittest.TestCase):
         from core.dataset import parse_time
         self.assertIsNone(parse_time(None))
         self.assertIsNone(parse_time(""))
-        self.assertEqual(parse_time("2026-01-01"), 1767196800)
+        # 期望值按**本机时区**算：parse_time 解析的是本地时刻，
+        # 写死 1767196800（= 2026-01-01 00:00 +08:00）在 UTC 的 CI 上必红。
+        import datetime
+        expect = int(datetime.datetime(2026, 1, 1).timestamp())
+        self.assertEqual(parse_time("2026-01-01"), expect)
         self.assertEqual(parse_time(1700000000), 1700000000)
-        self.assertEqual(parse_time("2026/01/01"), 1767196800)
+        self.assertEqual(parse_time("2026/01/01"), expect)
 
     def test_all_supported_formats_still_parse(self):
         from core.dataset import parse_time

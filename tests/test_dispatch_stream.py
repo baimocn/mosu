@@ -636,8 +636,12 @@ class TestSubscribeBeforeDispatch(unittest.TestCase):
         s = socket.create_connection(("127.0.0.1", self.port), timeout=10)
         try:
             s.settimeout(10)
-            body = json.dumps({"op": "stream", "timeout": 30,
-                               "idleTimeout": 2}).encode("utf-8")
+            # idleTimeout 取 30：本用例要验的是「一连上就断」这个旧回归，
+            # 而不是卡在 idleTimeout 边界上。原先写 2 秒，而断言窗口恰好是
+            # 「睡 1 秒 + recv 1 秒 = 2.0 秒」——服务端在 2.0 秒断开、
+            # 客户端在 2.0 秒收，谁先到全看机器快慢，CI 上稳定翻红。
+            body = json.dumps({"op": "stream", "timeout": 60,
+                               "idleTimeout": 30}).encode("utf-8")
             head = (f"POST /v1 HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n"
                     f"Authorization: Bearer {self.tok}\r\n"
                     f"Content-Type: application/json\r\n"
@@ -657,6 +661,7 @@ class TestSubscribeBeforeDispatch(unittest.TestCase):
                 buf += d
             self.assertIn(b"application/x-ndjson", buf)
             # 头之后 1 秒内，服务端**不该**把连接关掉
+            # （idleTimeout=30，这个窗口离边界还很远，不会误判）
             time.sleep(1.0)
             closed = False
             try:
