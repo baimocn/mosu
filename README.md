@@ -82,6 +82,9 @@ python cli/mosu.py sessions
 ### 1. 解密与解析
 
 - **全库解密**：`session` / `contact` / `message` / `media` / `sns`，多分片自动合并去重
+- **QQ NT 库**：同一套 SQLCipher 引擎参数化之后也能开 QQ——`mosu qq unlock`
+  剥掉 1024 字节私有外壳，按 4096/48、PBKDF2-SHA512×4000、页 MAC HMAC-SHA1
+  逐页解密并校验；错 key 不落盘（细节见 [docs/qqnt.md](docs/qqnt.md)）
 - **消息解析**：文本 / 图片 / 语音 / 视频 / 文件 / 表情 / 系统消息，zstd + protobuf + XML 全格式
 - **图片解密**：V0 单字节 XOR、V2 私有容器（AES-128-ECB + 尾部 XOR）；自定义表情缓存同样能解密并按 PNG/GIF/JPEG 导出
 - **离线情感分析**：内置中文情感词典 + 否定/程度规则，不调任何外部 API
@@ -178,7 +181,7 @@ pip install -r requirements.txt
 - Node.js：仅"语音 SILK → MP3"转码需要
 - ffmpeg：可选，导出语音为 mp3 时需要
 
-测试（全离线，1353 例）：
+测试（全离线，1373 例）：
 
 ```bash
 python -m unittest discover -s tests -v
@@ -343,6 +346,7 @@ NDJSON 逐行推，事件带全局单调 `seq`，`--since` 是游标
 | 配置 / 密钥 / 多账号 | `init` `config` `key` `account` |
 | 模型目录 / 派活 / MCP | `models` `dispatch` `mcp` |
 | 年度报告 / 联系人 | `report` `contacts` |
+| QQ NT 库（识别 / 验 key / 解密） | `qq locate` `qq info` `qq verify` `qq unlock` |
 
 `--format json | jsonl | table | csv | markdown`，`--limit`、`--quiet`、`--refresh`、`--with-wal` 为全局选项。
 完整命令与选项见 [docs/CLI.md](docs/CLI.md)。
@@ -491,7 +495,7 @@ gui/
   server.py            GUI 控制台 HTTP 服务（/api/chat、/api/status、/api/log）
   index.html           单页前端（Vue3 本地 vendor，离线可用）
   vendor/              Vue 3 运行时（随仓库分发，不依赖 CDN）
-tests/                 离线测试（1353 例）
+tests/                 离线测试（1373 例）
 scripts/
   install_pi_mcp.py    把墨溯挂到 Pi harness（安装 + 体检）
 docs/                  模块文档（洞察四模块）、AI 角色、命令速查、媒体格式、SQLCipher 参数
@@ -504,7 +508,7 @@ docs/                  模块文档（洞察四模块）、AI 角色、命令速
 - [x] CLI 命令集 + 五种输出格式
 - [x] MCP Server（12 工具）
 - [x] 画像蒸馏（个人画像 + 单联系人深度画像）
-- [x] 离线测试套件（1353 例）
+- [x] 离线测试套件（1373 例）
 - [x] 增量导出（按最后导出时间续跑）
 - [x] 多账号切换（account 命令组 + `--wxid` 临时指定）
 - [x] 数字分身服务（bot：云端 LLM + RAG 风格锚点 + 规则硬校验）
@@ -600,7 +604,7 @@ You are responsible for your own keys and for using exported data lawfully.
 cli/mosu.py     CLI entry (22 command groups)
 core/           decryption / parsing / analytics / bot / wechat channel / GUI server
 gui/            local web console (single-page Vue3, local vendor, offline-ready)
-tests/          offline test suite (1353 cases)
+tests/          offline test suite (1373 cases)
 docs/           CLI reference, media format, GUI & WeChat channel guides
 ```
 
