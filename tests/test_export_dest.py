@@ -40,8 +40,11 @@ class TestResolveDest(unittest.TestCase):
             self.assertEqual(_resolve_dest(td), Path(td))
 
     def test_custom_nonexistent_rejected(self):
+        # 用平台无关的「绝对且不存在」路径：写死 D:/ 在 Linux 上不是绝对路径，
+        # 会先撞到「必须是绝对路径」那道判据，测不到「不存在」这一支。
+        missing = str(Path(tempfile.gettempdir()).parent / "__mosu_no_such_dir__")
         with self.assertRaises(ValueError) as cm:
-            _resolve_dest("D:/__mosu_no_such_dir__")
+            _resolve_dest(missing)
         self.assertIn("不存在", str(cm.exception))
 
     def test_relative_path_rejected(self):
