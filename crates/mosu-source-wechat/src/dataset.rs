@@ -11,7 +11,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
 use md5::{Digest, Md5};
-use mosu_crypto::{MAGIC as SQLITE_MAGIC, WECHAT_PC, decrypt_file, parse_key};
+use mosu_crypto::{Key, MAGIC as SQLITE_MAGIC, WECHAT_PC, decrypt_file, parse_key, verify_key};
 use mosu_model::{
     Account, ChatDataSource, Contact, MediaKind, MediaRef, MediaResolver, Message, MessageKind,
     MessageQuery, Moment, MomentComment, MosuError, ResolvedMedia, Result, Session, SessionKind,
@@ -312,7 +312,7 @@ impl WeChatDataSource {
                 src.display()
             ))
         })?;
-        let key = parse_key(key_str).map_err(|e| MosuError::Crypto(e.to_string()))?;
+        let mut key = parse_key(key_str).map_err(|e| MosuError::Crypto(e.to_string()))?;
 
         fs::create_dir_all(&self.cache_dir)?;
         let meta = fs::metadata(src)?;
@@ -330,6 +330,20 @@ impl WeChatDataSource {
             .join(format!("{stem}_plain_{}_{}.db", meta.len(), mtime));
 
         if !dst.is_file() {
+            if key.is_raw() {
+                let raw_ok = verify_key(src, &key, &WECHAT_PC)
+                    .map(|r| r.valid)
+                    .unwrap_or(false);
+                if !raw_ok {
+                    let pass_key = Key::passphrase(key.material());
+                    if verify_key(src, &pass_key, &WECHAT_PC)
+                        .map(|r| r.valid)
+                        .unwrap_or(false)
+                    {
+                        key = pass_key;
+                    }
+                }
+            }
             decrypt_file(src, &dst, &key, &WECHAT_PC, self.config.allow_mismatch)
                 .map_err(|e| MosuError::Crypto(e.to_string()))?;
         }
