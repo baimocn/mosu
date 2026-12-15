@@ -11,6 +11,7 @@
 pub mod dispatch;
 pub mod ilink;
 pub mod journal;
+pub mod onebot;
 
 pub const CRATE_NAME: &str = "mosu-channels";
 
@@ -21,7 +22,8 @@ pub use dispatch::{
     TailResult, verify_token_ct,
 };
 pub use ilink::{
-    BOT_AGENT, CHANNEL_VERSION, DEFAULT_ILINK_BASE_URL, DEFAULT_LONG_POLL_TIMEOUT_SECS,
+    BOT_AGENT, CHANNEL_VERSION, DEFAULT_ILINK_BASE_URL, DEFAULT_ILINK_CDN_BASE_URL,
+    DEFAULT_LONG_POLL_TIMEOUT_SECS,
     HeartbeatPayload, HttpILinkTransport, ILINK_APP_ID, ILinkChannel, ILinkConfig,
     ILinkCursorState, ILinkInboundMessage, ILinkTransport, ILinkUpdates, PollReport,
     SentReplyRecord, encode_client_version, extract_text_from_raw, is_alive, load_cursor_state,
@@ -31,6 +33,7 @@ pub use journal::{
     DEFAULT_MAX_EVENTS, DispatchEvent, DispatchEventKind, DispatchJournal, DispatchSubscription,
     REDACTED, redact_secrets,
 };
+pub use onebot::{OneBotClient, OneBotConfig, OneBotMedia, OneBotTarget};
 
 #[cfg(test)]
 mod tests {
@@ -237,6 +240,87 @@ mod tests {
             "item_list": [{ "type": 2 }]
         });
         assert_eq!(extract_text_from_raw(&img_msg), "[图片]");
+    }
+
+    #[tokio::test]
+    async fn ilink_media_upload_encrypts_cdn_and_sends_image_item() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        async fn read_http(socket: &mut TcpStream) -> String {
+            let mut bytes = Vec::new();
+            let mut buffer = [0u8; 4096];
+            loop {
+                let read = socket.read(&mut buffer).await.unwrap();
+                if read == 0 {
+                    break;
+                }
+                bytes.extend_from_slice(&buffer[..read]);
+                if let Some(end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                    let header_end = end + 4;
+                    let headers = String::from_utf8_lossy(&bytes[..header_end]).to_ascii_lowercase();
+                    let length = headers
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if bytes.len() >= header_end + length {
+                        break;
+                    }
+                }
+            }
+            String::from_utf8_lossy(&bytes).into_owned()
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for _ in 0..3 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let request = read_http(&mut socket).await;
+                let path = request.lines().next().unwrap_or_default();
+                if path.contains("/ilink/bot/getuploadurl") {
+                    let body = r#"{"upload_param":"upload-param"}"#;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(), body
+                    );
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                } else if path.contains("/c2c/upload") {
+                    let response = "HTTP/1.1 200 OK\r\nx-encrypted-param: encrypted-param\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                } else {
+                    let body = "{}";
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(), body
+                    );
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                }
+                requests.push(request);
+            }
+            requests
+        });
+        let config = ILinkConfig::new("token", std::env::temp_dir().join("mosu-ilink-media-test"))
+            .with_base_url(format!("http://{address}"));
+        let transport = HttpILinkTransport::from_config(&config)
+            .unwrap()
+            .with_cdn_base_url(format!("http://{address}/c2c"));
+        transport
+            .send_image(
+                "wxid_user",
+                "ctx-token",
+                "tiny.png",
+                &[0x89, b'P', b'N', b'G', 0, 1, 2, 3],
+            )
+            .await
+            .unwrap();
+        let requests = server.await.unwrap();
+        assert!(requests[0].contains("getuploadurl"));
+        assert!(requests[1].contains("encrypted_query_param=upload-param"));
+        assert!(requests[2].contains("\"type\":2"));
+        assert!(requests[2].contains("encrypted-param"));
     }
 
     // -----------------------------------------------------------------------

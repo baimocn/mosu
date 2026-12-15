@@ -618,7 +618,7 @@ fn fetch_all_messages_from_store(
     Ok(out)
 }
 
-fn overview_from_messages(messages: &[Message]) -> OverviewStats {
+pub fn overview_from_messages(messages: &[Message]) -> OverviewStats {
     let mut stats = OverviewStats::default();
     let mut sessions: BTreeSet<(SourceKind, &str)> = BTreeSet::new();
     let mut contacts: BTreeSet<(SourceKind, &str)> = BTreeSet::new();
@@ -632,14 +632,16 @@ fn overview_from_messages(messages: &[Message]) -> OverviewStats {
         }
         sessions.insert((m.source, m.session_id.as_str()));
 
-        stats.first_ts_ms = Some(match stats.first_ts_ms {
-            Some(prev) => prev.min(m.timestamp_ms),
-            None => m.timestamp_ms,
-        });
-        stats.last_ts_ms = Some(match stats.last_ts_ms {
-            Some(prev) => prev.max(m.timestamp_ms),
-            None => m.timestamp_ms,
-        });
+        if m.timestamp_ms > 0 {
+            stats.first_ts_ms = Some(match stats.first_ts_ms {
+                Some(prev) => prev.min(m.timestamp_ms),
+                None => m.timestamp_ms,
+            });
+            stats.last_ts_ms = Some(match stats.last_ts_ms {
+                Some(prev) => prev.max(m.timestamp_ms),
+                None => m.timestamp_ms,
+            });
+        }
 
         match m.source {
             SourceKind::WeChat => stats.by_source.wechat += 1,
@@ -652,7 +654,7 @@ fn overview_from_messages(messages: &[Message]) -> OverviewStats {
     stats
 }
 
-fn top_sessions_from_messages(messages: &[Message], limit: usize) -> Vec<SessionRank> {
+pub fn top_sessions_from_messages(messages: &[Message], limit: usize) -> Vec<SessionRank> {
     let mut map: BTreeMap<(SourceKind, String), SessionRank> = BTreeMap::new();
     for m in messages {
         let key = (m.source, m.session_id.clone());
@@ -691,14 +693,16 @@ fn top_sessions_from_messages(messages: &[Message], limit: usize) -> Vec<Session
     ranked
 }
 
-fn time_distribution_from_messages(messages: &[Message]) -> TimeDistribution {
+pub fn time_distribution_from_messages(messages: &[Message]) -> TimeDistribution {
     let mut hour_counts = [0_u64; 24];
     let mut wd_counts = [0_u64; 7];
     let mut month_counts: BTreeMap<String, u64> = BTreeMap::new();
     let mut total = 0_u64;
 
     for m in messages {
-        if let Some(dt_utc) = DateTime::from_timestamp_millis(m.timestamp_ms) {
+        if m.timestamp_ms > 0
+            && let Some(dt_utc) = DateTime::from_timestamp_millis(m.timestamp_ms)
+        {
             let dt = dt_utc.with_timezone(&Local);
             let h = dt.hour() as usize;
             let wd = dt.weekday().num_days_from_sunday() as usize;

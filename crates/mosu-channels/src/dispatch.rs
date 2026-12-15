@@ -330,7 +330,9 @@ fn forward_agent_event(journal: &DispatchJournal, run_id: &str, event: AgentEven
         | AgentEvent::RunFailed { .. }
         | AgentEvent::BranchSpawned { .. }
         | AgentEvent::BranchUpdated { .. }
-        | AgentEvent::BranchDelivered { .. } => {}
+        | AgentEvent::BranchDelivered { .. }
+        | AgentEvent::TextDelta { .. }
+        | AgentEvent::ReasoningDelta { .. } => {}
     }
 }
 

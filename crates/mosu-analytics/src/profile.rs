@@ -347,6 +347,9 @@ fn compute_active_and_span_days<'a>(
     let mut max_ts: Option<i64> = None;
 
     for m in messages {
+        if m.timestamp_ms <= 0 {
+            continue;
+        }
         min_ts = Some(match min_ts {
             Some(prev) => prev.min(m.timestamp_ms),
             None => m.timestamp_ms,
@@ -375,6 +378,9 @@ fn compute_rhythm<'a>(messages: impl Iterator<Item = &'a Message>) -> RhythmSumm
     let mut total = 0_u64;
 
     for m in messages {
+        if m.timestamp_ms <= 0 {
+            continue;
+        }
         if let Some(dt_utc) = DateTime::from_timestamp_millis(m.timestamp_ms) {
             let dt = dt_utc.with_timezone(&Local);
             let h = dt.hour() as usize;

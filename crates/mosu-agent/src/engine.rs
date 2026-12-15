@@ -10,14 +10,12 @@ use std::time::Instant;
 use async_trait::async_trait;
 use chrono::Utc;
 use mosu_model::{MosuError, Result};
-use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
+use tokio::sync::mpsc;
 
-use crate::audit::{
-    ContractEvaluationInput, audit_numbers, evaluate_contract, extract_numbers,
-};
+use crate::audit::{ContractEvaluationInput, audit_numbers, evaluate_contract, extract_numbers};
 use crate::models::StageModelRouting;
 use crate::runs::{AgentEvent, AgentStep, RunRecord, RunStatus, RunStore, make_run_id};
 use crate::tools::{AgentToolBox, EvidenceItem, EvidenceSource, ToolDefinition};
@@ -137,15 +135,24 @@ pub trait AgentLlm: Send + Sync {
 
     /// Executes one chat completion turn (optionally requesting tool calls).
     async fn complete(&self, request: LlmCompletionRequest) -> Result<LlmCompletionResponse>;
+
+    /// Streams text deltas through `delta_tx` while producing the aggregate response.
+    async fn complete_stream(
+        &self,
+        request: LlmCompletionRequest,
+        _delta_tx: Option<mpsc::UnboundedSender<String>>,
+    ) -> Result<LlmCompletionResponse> {
+        self.complete(request).await
+    }
 }
 
-/// OpenAI Chat Completions compatible HTTP client implementing [`AgentLlm`].
+/// Provider-neutral HTTP client implementing [`AgentLlm`] through `mosu-ai`.
 #[derive(Debug, Clone)]
 pub struct OpenAiAgentLlm {
-    client: Client,
     base_url: String,
     api_key: String,
     model: String,
+    protocol: mosu_ai::Protocol,
 }
 
 impl OpenAiAgentLlm {
@@ -157,11 +164,18 @@ impl OpenAiAgentLlm {
         model: impl Into<String>,
     ) -> Self {
         Self {
-            client: Client::new(),
             base_url: base_url.into().trim_end_matches('/').to_string(),
             api_key: api_key.into(),
             model: model.into(),
+            protocol: mosu_ai::Protocol::OpenAiChat,
         }
+    }
+
+    /// Selects one of the unified OpenAI/Anthropic/Gemini protocols.
+    #[must_use]
+    pub fn with_protocol(mut self, protocol: mosu_ai::Protocol) -> Self {
+        self.protocol = protocol;
+        self
     }
 }
 
@@ -172,147 +186,88 @@ impl AgentLlm for OpenAiAgentLlm {
     }
 
     async fn complete(&self, request: LlmCompletionRequest) -> Result<LlmCompletionResponse> {
+        self.complete_stream(request, None).await
+    }
+
+    async fn complete_stream(
+        &self,
+        request: LlmCompletionRequest,
+        delta_tx: Option<mpsc::UnboundedSender<String>>,
+    ) -> Result<LlmCompletionResponse> {
         let model = if request.model.trim().is_empty() {
             self.model.clone()
         } else {
             request.model
         };
 
-        let messages_json: Vec<Value> = request
+        let messages = request
             .messages
             .iter()
-            .map(|m| {
-                let mut obj = json!({
-                    "role": m.role,
-                    "content": m.content,
-                });
-                if !m.tool_calls.is_empty() {
-                    let calls: Vec<Value> = m
-                        .tool_calls
-                        .iter()
-                        .map(|tc| {
-                            json!({
-                                "id": tc.id,
-                                "type": "function",
-                                "function": {
-                                    "name": tc.name,
-                                    "arguments": serde_json::to_string(&tc.arguments).unwrap_or_else(|_| "{}".to_string()),
-                                }
-                            })
-                        })
-                        .collect();
-                    obj["tool_calls"] = Value::Array(calls);
-                }
-                if let Some(id) = &m.tool_call_id {
-                    obj["tool_call_id"] = Value::String(id.clone());
-                }
-                if let Some(name) = &m.name {
-                    obj["name"] = Value::String(name.clone());
-                }
-                obj
-            })
-            .collect();
-
-        let mut body = json!({
-            "model": model,
-            "messages": messages_json,
-        });
-        if let Some(temp) = request.temperature {
-            body["temperature"] = json!(temp);
-        }
-        if !request.tools.is_empty() {
-            let tools_json: Vec<Value> = request
-                .tools
-                .iter()
-                .map(|t| {
-                    json!({
-                        "type": "function",
-                        "function": {
-                            "name": t.name,
-                            "description": t.description,
-                            "parameters": t.parameters,
-                        }
+            .map(|message| mosu_ai::Message {
+                role: match message.role {
+                    LlmRole::System => mosu_ai::Role::System,
+                    LlmRole::User => mosu_ai::Role::User,
+                    LlmRole::Assistant => mosu_ai::Role::Assistant,
+                    LlmRole::Tool => mosu_ai::Role::Tool,
+                },
+                content: message.content.clone(),
+                tool_calls: message
+                    .tool_calls
+                    .iter()
+                    .map(|call| mosu_ai::ToolCall {
+                        id: call.id.clone(),
+                        name: call.name.clone(),
+                        arguments: call.arguments.clone(),
                     })
+                    .collect(),
+                tool_call_id: message.tool_call_id.clone(),
+                name: message.name.clone(),
+            })
+            .collect::<Vec<_>>();
+        let tools = request
+            .tools
+            .iter()
+            .map(|tool| mosu_ai::ToolDefinition {
+                name: tool.name.clone(),
+                description: tool.description.clone(),
+                parameters: tool.parameters.clone(),
+            })
+            .collect::<Vec<_>>();
+        let client = mosu_ai::AiClient::new(&self.base_url, &self.api_key, self.protocol)
+            .map_err(|error| MosuError::Other(format!("初始化 LLM 客户端失败: {error}")))?;
+        let request = mosu_ai::CompletionRequest {
+            model,
+            messages,
+            tools,
+            temperature: request.temperature,
+            max_tokens: Some(4096),
+        };
+        let response = if let Some(delta_tx) = delta_tx {
+            client
+                .stream(request, move |event| {
+                    if let mosu_ai::StreamEvent::TextDelta(delta) = event {
+                        let _ = delta_tx.send(delta);
+                    }
                 })
-                .collect();
-            body["tools"] = Value::Array(tools_json);
+                .await
+        } else {
+            client.complete(request).await
         }
-
-        let url = format!("{}/chat/completions", self.base_url);
-        let resp = self
-            .client
-            .post(&url)
-            .bearer_auth(&self.api_key)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| MosuError::Other(format!("LLM HTTP request failed: {e}")))?;
-
-        let status = resp.status();
-        let raw_text = resp
-            .text()
-            .await
-            .map_err(|e| MosuError::Other(format!("failed to read LLM response body: {e}")))?;
-
-        if !status.is_success() {
-            return Err(MosuError::Other(format!(
-                "LLM API returned HTTP {status}: {raw_text}"
-            )));
-        }
-
-        let parsed: Value = serde_json::from_str(&raw_text)?;
-        let message = parsed
-            .get("choices")
-            .and_then(Value::as_array)
-            .and_then(|arr| arr.first())
-            .and_then(|c| c.get("message"))
-            .ok_or_else(|| MosuError::Parse("LLM response missing choices[0].message".into()))?;
-
-        let content = message
-            .get("content")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-
-        let mut tool_calls = Vec::new();
-        if let Some(arr) = message.get("tool_calls").and_then(Value::as_array) {
-            for tc in arr {
-                let id = tc.get("id").and_then(Value::as_str).unwrap_or("").to_string();
-                let func = tc.get("function");
-                let name = func
-                    .and_then(|f| f.get("name"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let args_val = match func.and_then(|f| f.get("arguments")) {
-                    Some(Value::String(s)) => serde_json::from_str(s).unwrap_or_else(|_| json!({})),
-                    Some(other) => other.clone(),
-                    None => json!({}),
-                };
-                if !name.is_empty() {
-                    tool_calls.push(LlmToolCall {
-                        id,
-                        name,
-                        arguments: args_val,
-                    });
-                }
-            }
-        }
-
-        let prompt_tokens = parsed
-            .pointer("/usage/prompt_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let completion_tokens = parsed
-            .pointer("/usage/completion_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
+        .map_err(|error| MosuError::Other(format!("LLM 调用失败: {error}")))?;
 
         Ok(LlmCompletionResponse {
-            content,
-            tool_calls,
-            prompt_tokens,
-            completion_tokens,
+            content: response.content,
+            tool_calls: response
+                .tool_calls
+                .into_iter()
+                .map(|call| LlmToolCall {
+                    id: call.id,
+                    name: call.name,
+                    arguments: call.arguments,
+                })
+                .collect(),
+            prompt_tokens: response.usage.prompt_tokens,
+            completion_tokens: response.usage.completion_tokens,
         })
     }
 }
@@ -413,6 +368,31 @@ impl AgentEngine {
         self.events_tx.subscribe()
     }
 
+    async fn complete_with_deltas(
+        &self,
+        llm: Arc<dyn AgentLlm>,
+        request: LlmCompletionRequest,
+        run_id: &str,
+        stage: &str,
+    ) -> Result<LlmCompletionResponse> {
+        let (delta_tx, mut delta_rx) = mpsc::unbounded_channel();
+        let events_tx = self.events_tx.clone();
+        let run_id = run_id.to_string();
+        let stage = stage.to_string();
+        let forward = tokio::spawn(async move {
+            while let Some(delta) = delta_rx.recv().await {
+                let _ = events_tx.send(AgentEvent::TextDelta {
+                    run_id: run_id.clone(),
+                    stage: stage.clone(),
+                    delta,
+                });
+            }
+        });
+        let result = llm.complete_stream(request, Some(delta_tx)).await;
+        let _ = forward.await;
+        result
+    }
+
     /// Returns a reference to the underlying read-only [`AgentToolBox`].
     #[must_use]
     pub fn toolbox(&self) -> &Arc<AgentToolBox> {
@@ -482,13 +462,17 @@ impl AgentEngine {
             });
 
             let resp = match self
-                .collect_llm
-                .complete(LlmCompletionRequest {
-                    model: routing.collect.model.clone(),
-                    messages: messages.clone(),
-                    tools: tools.clone(),
-                    temperature: opts.temperature,
-                })
+                .complete_with_deltas(
+                    self.collect_llm.clone(),
+                    LlmCompletionRequest {
+                        model: routing.collect.model.clone(),
+                        messages: messages.clone(),
+                        tools: tools.clone(),
+                        temperature: opts.temperature,
+                    },
+                    &run_id,
+                    "collect",
+                )
                 .await
             {
                 Ok(r) => r,
@@ -656,18 +640,23 @@ impl AgentEngine {
             && !evidence.is_empty()
         {
             let write_prompt = build_compose_prompt(question, &evidence, &branches);
-            match writer
-                .complete(LlmCompletionRequest {
-                    model: write_spec.model.clone(),
-                    messages: vec![
-                        LlmMessage::system(
-                            "你是独立成文审校模型，仅根据下方工具证据写最终结论，严禁编造证据之外的数字或原话。",
-                        ),
-                        LlmMessage::user(write_prompt),
-                    ],
-                    tools: Vec::new(),
-                    temperature: opts.temperature,
-                })
+            match self
+                .complete_with_deltas(
+                    writer.clone(),
+                    LlmCompletionRequest {
+                        model: write_spec.model.clone(),
+                        messages: vec![
+                            LlmMessage::system(
+                                "你是独立成文审校模型，仅根据下方工具证据写最终结论，严禁编造证据之外的数字或原话。",
+                            ),
+                            LlmMessage::user(write_prompt),
+                        ],
+                        tools: Vec::new(),
+                        temperature: opts.temperature,
+                    },
+                    &run_id,
+                    "write",
+                )
                 .await
             {
                 Ok(composed) if !composed.content.trim().is_empty() => {
@@ -793,7 +782,9 @@ impl AgentEngine {
             });
 
             let mut sub_msgs = vec![
-                LlmMessage::system("你是只读子代理分支，仅负责围绕给定子目标调用只读工具取证并给出简明结论。"),
+                LlmMessage::system(
+                    "你是只读子代理分支，仅负责围绕给定子目标调用只读工具取证并给出简明结论。",
+                ),
                 LlmMessage::user(goal.clone()),
             ];
             let mut branch_report = String::new();
@@ -831,7 +822,8 @@ impl AgentEngine {
                             match self.toolbox.execute_tool(&tc.name, &tc.arguments) {
                                 Ok(mut ev) => {
                                     branch_numbers.extend(ev.numbers.iter().cloned());
-                                    let payload = serde_json::to_string(&ev.data).unwrap_or_default();
+                                    let payload =
+                                        serde_json::to_string(&ev.data).unwrap_or_default();
                                     ev.source = EvidenceSource::SubagentRelay;
                                     branch_evidence.push(ev);
                                     sub_msgs.push(LlmMessage::tool_result(tc.id, tc.name, payload));
@@ -916,6 +908,8 @@ fn build_compose_prompt(
             lines.push(format!("- [{} | {}] {}", b.id, b.goal, b.report));
         }
     }
-    lines.push("请严格基于上述证据写出简洁、准确的中文回答，不得引入证据之外的统计数字。".to_string());
+    lines.push(
+        "请严格基于上述证据写出简洁、准确的中文回答，不得引入证据之外的统计数字。".to_string(),
+    );
     lines.join("\n")
 }

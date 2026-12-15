@@ -9,6 +9,7 @@ description = "Unified read-only IM butler AI engine: SQL sandbox, analytics, mu
 mosu-model.workspace = true
 mosu-index.workspace = true
 mosu-analytics.workspace = true
+mosu-ai.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }

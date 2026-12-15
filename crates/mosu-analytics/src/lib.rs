@@ -22,6 +22,7 @@ pub use sentiment::{
 pub use stats::{
     AnalyticsEngine, HourBucket, KeywordCount, MonthBucket, OverviewStats, SessionRank,
     SourceDistribution, TimeDistribution, WeekdayBucket, clean_text, extract_keywords,
+    overview_from_messages, time_distribution_from_messages, top_sessions_from_messages,
 };
 
 #[cfg(test)]

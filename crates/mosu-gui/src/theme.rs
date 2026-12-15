@@ -4,7 +4,7 @@
 //! here so visual polish can evolve independently of application business logic.
 
 use iced::widget::{button, container, text_input};
-use iced::{Background, Border, Color, Font, Shadow, Theme, Vector};
+use iced::{Background, Border, Color, Font, Length, Shadow, Theme, Vector};
 
 /// Supported UI theme modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -69,6 +69,8 @@ pub struct DesignTokens {
     pub bg_card: Color,
     pub bg_card_elevated: Color,
     pub bg_input: Color,
+    pub surface_hover: Color,
+    pub surface_selected: Color,
 
     // Brand & Accent
     pub brand_wechat: Color,
@@ -125,50 +127,52 @@ impl DesignTokens {
     pub fn light() -> Self {
         Self {
             mode: ThemeMode::Light,
-            bg_canvas: hex_color("#F5F7FA"),
-            bg_sidebar: hex_color("#ECEFF4"),
+            bg_canvas: hex_color("#F9FAFC"),
+            bg_sidebar: hex_color("#F2F4F7"),
             bg_card: hex_color("#FFFFFF"),
-            bg_card_elevated: hex_color("#F8FAFC"),
+            bg_card_elevated: hex_color("#F0F3F6"),
             bg_input: hex_color("#FFFFFF"),
+            surface_hover: hex_color("#E9EEEA"),
+            surface_selected: hex_color("#DDF3E5"),
 
             brand_wechat: hex_color("#07C160"),
             brand_qq: hex_color("#12B7F5"),
             accent_primary: hex_color("#07C160"),
 
-            text_primary: hex_color("#1A1F2B"),
-            text_secondary: hex_color("#4B5563"),
-            text_muted: hex_color("#8B95A5"),
+            text_primary: hex_color("#14231D"),
+            text_secondary: hex_color("#4E6359"),
+            text_muted: hex_color("#607469"),
 
-            bubble_self_bg: hex_color("#95EC69"),
-            bubble_self_text: hex_color("#111827"),
+            bubble_self_bg: hex_color("#D5F6DE"),
+            bubble_self_text: hex_color("#123C24"),
             bubble_other_bg: hex_color("#FFFFFF"),
             bubble_other_text: hex_color("#1F2937"),
 
-            divider: hex_color("#E2E8F0"),
+            divider: hex_color("#DDE4E1"),
 
-            status_ok: hex_color("#10B981"),
-            status_warn: hex_color("#F59E0B"),
-            status_err: hex_color("#EF4444"),
+            status_ok: hex_color("#087A50"),
+            status_warn: hex_color("#9A5809"),
+            status_err: hex_color("#B63747"),
 
             lane_palette: default_lane_palette(),
 
             radius_sm: 6.0,
-            radius_md: 10.0,
-            radius_lg: 14.0,
+            radius_md: 8.0,
+            radius_lg: 10.0,
             radius_pill: 999.0,
 
             space_xs: 4.0,
             space_sm: 8.0,
-            space_md: 14.0,
-            space_lg: 20.0,
-            space_xl: 28.0,
+            space_md: 12.0,
+            space_lg: 16.0,
+            space_xl: 24.0,
 
             font_xs: 11.0,
             font_sm: 13.0,
             font_md: 15.0,
-            font_lg: 18.0,
-            font_xl: 22.0,
-            font_kpi: 28.0,
+            font_lg: 20.0,
+            font_xl: 24.0,
+            font_kpi: 30.0,
         }
     }
 
@@ -177,50 +181,52 @@ impl DesignTokens {
     pub fn dark() -> Self {
         Self {
             mode: ThemeMode::Dark,
-            bg_canvas: hex_color("#11141B"),
-            bg_sidebar: hex_color("#171B24"),
-            bg_card: hex_color("#1E2430"),
-            bg_card_elevated: hex_color("#252C3B"),
-            bg_input: hex_color("#151922"),
+            bg_canvas: hex_color("#101612"),
+            bg_sidebar: hex_color("#151D18"),
+            bg_card: hex_color("#19231E"),
+            bg_card_elevated: hex_color("#223029"),
+            bg_input: hex_color("#1B2721"),
+            surface_hover: hex_color("#223029"),
+            surface_selected: hex_color("#1C3E2D"),
 
             brand_wechat: hex_color("#07C160"),
             brand_qq: hex_color("#38BDF8"),
-            accent_primary: hex_color("#10B981"),
+            accent_primary: hex_color("#54C996"),
 
-            text_primary: hex_color("#F1F5F9"),
-            text_secondary: hex_color("#CBD5E1"),
-            text_muted: hex_color("#7C8798"),
+            text_primary: hex_color("#EAF3ED"),
+            text_secondary: hex_color("#B9CFC2"),
+            text_muted: hex_color("#92AA9D"),
 
             bubble_self_bg: hex_color("#1B6E43"),
             bubble_self_text: hex_color("#F0FDF4"),
             bubble_other_bg: hex_color("#262E3D"),
             bubble_other_text: hex_color("#F1F5F9"),
 
-            divider: hex_color("#2E3748"),
+            divider: hex_color("#304037"),
 
-            status_ok: hex_color("#34D399"),
-            status_warn: hex_color("#FBBF24"),
-            status_err: hex_color("#F87171"),
+            status_ok: hex_color("#60D6A6"),
+            status_warn: hex_color("#F0BC71"),
+            status_err: hex_color("#FF9AA7"),
 
             lane_palette: default_lane_palette(),
 
             radius_sm: 6.0,
-            radius_md: 10.0,
-            radius_lg: 14.0,
+            radius_md: 8.0,
+            radius_lg: 10.0,
             radius_pill: 999.0,
 
             space_xs: 4.0,
             space_sm: 8.0,
-            space_md: 14.0,
-            space_lg: 20.0,
-            space_xl: 28.0,
+            space_md: 12.0,
+            space_lg: 16.0,
+            space_xl: 24.0,
 
             font_xs: 11.0,
             font_sm: 13.0,
             font_md: 15.0,
-            font_lg: 18.0,
-            font_xl: 22.0,
-            font_kpi: 28.0,
+            font_lg: 20.0,
+            font_xl: 24.0,
+            font_kpi: 30.0,
         }
     }
 
@@ -348,24 +354,14 @@ pub fn container_card(t: DesignTokens) -> impl Fn(&Theme) -> container::Style {
         background: Some(Background::Color(t.bg_card)),
         text_color: Some(t.text_primary),
         border: Border {
-            color: t.divider,
+            color: Color {
+                a: 0.72,
+                ..t.divider
+            },
             width: 1.0,
-            radius: t.radius_md.into(),
+            radius: t.radius_lg.into(),
         },
-        shadow: Shadow {
-            color: Color::from_rgba(
-                0.0,
-                0.0,
-                0.0,
-                if t.mode == ThemeMode::Light {
-                    0.04
-                } else {
-                    0.20
-                },
-            ),
-            offset: Vector::new(0.0, 2.0),
-            blur_radius: 6.0,
-        },
+        shadow: Shadow::default(),
     }
 }
 
@@ -453,22 +449,13 @@ pub fn button_nav(
 ) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
         let base_bg = if active {
-            Color {
-                a: 0.16,
-                ..t.accent_primary
-            }
+            t.surface_selected
         } else {
             Color::TRANSPARENT
         };
         let bg = match status {
-            button::Status::Hovered if !active => Color {
-                a: 0.08,
-                ..t.text_primary
-            },
-            button::Status::Pressed => Color {
-                a: 0.22,
-                ..t.accent_primary
-            },
+            button::Status::Hovered if !active => t.surface_hover,
+            button::Status::Pressed => t.surface_selected,
             _ => base_bg,
         };
         button::Style {
@@ -594,5 +581,194 @@ pub fn text_input_style(
                 ..t.accent_primary
             },
         }
+    }
+}
+
+// Lucide icons (ISC, see assets/lucide/LICENSE). Colour is applied as a mask
+// because the checked-in SVGs use the standard `currentColor` stroke.
+pub fn icon(name: &str, color: Color) -> iced::widget::Svg<'static> {
+    let data: &'static [u8] = match name {
+        "home" => include_bytes!("../assets/lucide/icons/home.svg"),
+        "chat" => include_bytes!("../assets/lucide/icons/chat.svg"),
+        "moments" => include_bytes!("../assets/lucide/icons/moments.svg"),
+        "analytics" => include_bytes!("../assets/lucide/icons/analytics.svg"),
+        "agent" | "spark" => include_bytes!("../assets/lucide/icons/spark.svg"),
+        "database" => include_bytes!("../assets/lucide/icons/database.svg"),
+        "settings" => include_bytes!("../assets/lucide/icons/settings.svg"),
+        "search" => include_bytes!("../assets/lucide/icons/search.svg"),
+        "calendar" => include_bytes!("../assets/lucide/icons/calendar.svg"),
+        "more" => include_bytes!("../assets/lucide/icons/more.svg"),
+        "attach" => include_bytes!("../assets/lucide/icons/attach.svg"),
+        "panel" => include_bytes!("../assets/lucide/icons/panel.svg"),
+        "copy" => include_bytes!("../assets/lucide/icons/copy.svg"),
+        "image" => include_bytes!("../assets/lucide/icons/image.svg"),
+        "moon" => include_bytes!("../assets/lucide/icons/moon.svg"),
+        "sun" => include_bytes!("../assets/lucide/icons/sun.svg"),
+        "close" => include_bytes!("../assets/lucide/icons/close.svg"),
+        "folder" => include_bytes!("../assets/lucide/icons/folder.svg"),
+        "send" => include_bytes!("../assets/lucide/icons/send.svg"),
+        "run" => include_bytes!("../assets/lucide/icons/run.svg"),
+        "clock" => include_bytes!("../assets/lucide/icons/clock.svg"),
+        "command" => include_bytes!("../assets/lucide/icons/command.svg"),
+        "back" => include_bytes!("../assets/lucide/icons/back.svg"),
+        "link" => include_bytes!("../assets/lucide/icons/link.svg"),
+        "stop" => include_bytes!("../assets/lucide/icons/stop.svg"),
+        "check" => include_bytes!("../assets/lucide/icons/check.svg"),
+        "trash" => include_bytes!("../assets/lucide/icons/trash.svg"),
+        "refresh" => include_bytes!("../assets/lucide/icons/refresh.svg"),
+        "plus" => include_bytes!("../assets/lucide/icons/plus.svg"),
+        "filter" => include_bytes!("../assets/lucide/icons/filter.svg"),
+        _ => include_bytes!("../assets/lucide/icons/shield.svg"),
+    };
+    iced::widget::svg(iced::widget::svg::Handle::from_memory(data))
+        .style(move |_, _| iced::widget::svg::Style { color: Some(color) })
+        .width(Length::Fixed(18.0))
+        .height(Length::Fixed(18.0))
+}
+
+pub fn container_surface(t: DesignTokens) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(t.bg_card)),
+        text_color: Some(t.text_primary),
+        ..container::Style::default()
+    }
+}
+
+pub fn container_overlay(t: DesignTokens) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(t.bg_card)),
+        text_color: Some(t.text_primary),
+        border: Border {
+            color: t.divider,
+            width: 1.0,
+            radius: t.radius_lg.into(),
+        },
+        shadow: Shadow {
+            color: Color::from_rgba(
+                0.0,
+                0.05,
+                0.025,
+                if t.mode == ThemeMode::Light {
+                    0.12
+                } else {
+                    0.38
+                },
+            ),
+            offset: Vector::new(0.0, 6.0),
+            blur_radius: 24.0,
+        },
+    }
+}
+
+pub fn container_pill(t: DesignTokens, active: bool) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(if active {
+            Color {
+                a: 0.12,
+                ..t.accent_primary
+            }
+        } else {
+            t.bg_card_elevated
+        })),
+        text_color: Some(if active {
+            t.accent_primary
+        } else {
+            t.text_secondary
+        }),
+        border: Border {
+            radius: t.radius_pill.into(),
+            ..Border::default()
+        },
+        ..container::Style::default()
+    }
+}
+
+/// Square, low-emphasis chrome button; semantic controls use the same radius
+/// and height rather than treating every action as a large card button.
+pub fn button_tool(
+    t: DesignTokens,
+    active: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let background = if active {
+            t.surface_selected
+        } else if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+            t.surface_hover
+        } else {
+            Color::TRANSPARENT
+        };
+        button::Style {
+            background: Some(Background::Color(background)),
+            text_color: if active {
+                t.accent_primary
+            } else {
+                t.text_secondary
+            },
+            border: Border {
+                radius: t.radius_sm.into(),
+                ..Border::default()
+            },
+            shadow: Shadow::default(),
+        }
+    }
+}
+
+/// Reusable vertical scroll area with a quiet gutter on macOS, Windows and X11.
+pub fn scroll(
+    t: DesignTokens,
+) -> impl Fn(&Theme, iced::widget::scrollable::Status) -> iced::widget::scrollable::Style {
+    let rail = iced::widget::scrollable::Rail {
+        background: None,
+        border: Border::default(),
+        scroller: iced::widget::scrollable::Scroller {
+            color: Color {
+                a: 0.42,
+                ..t.text_muted
+            },
+            border: Border {
+                radius: 2.0.into(),
+                ..Border::default()
+            },
+        },
+    };
+    move |_, _| iced::widget::scrollable::Style {
+        gap: None,
+        container: container::Style::default(),
+        vertical_rail: iced::widget::scrollable::Rail {
+            background: None,
+            border: Border::default(),
+            scroller: iced::widget::scrollable::Scroller {
+                color: Color {
+                    a: 0.42,
+                    ..t.text_muted
+                },
+                border: Border {
+                    radius: 2.0.into(),
+                    ..Border::default()
+                },
+            },
+        },
+        horizontal_rail: rail,
+    }
+}
+
+pub fn pane(t: DesignTokens) -> impl Fn(&Theme) -> iced::widget::pane_grid::Style {
+    move |_| iced::widget::pane_grid::Style {
+        hovered_region: iced::widget::pane_grid::Highlight {
+            background: Background::Color(Color::TRANSPARENT),
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: 0.0.into(),
+            },
+        },
+        picked_split: iced::widget::pane_grid::Line {
+            color: t.accent_primary,
+            width: 2.0,
+        },
+        hovered_split: iced::widget::pane_grid::Line {
+            color: t.accent_primary,
+            width: 2.0,
+        },
     }
 }

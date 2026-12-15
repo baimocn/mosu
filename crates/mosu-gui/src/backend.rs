@@ -3,27 +3,37 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::num::NonZero;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use mosu_agent::{
-    AgentEngine, AgentToolBox, ApiProtocol, AskOptions, DetectedModel, OpenAiAgentLlm, RunRecord,
-    RunStore, StageModelRouting, StageModelSpec, detect_models_from_endpoint,
+    AgentEngine, AgentEvent, AgentToolBox, ApiProtocol, AskOptions, DetectedModel, OpenAiAgentLlm,
+    RunRecord, RunStore, StageModelRouting, StageModelSpec, detect_models_from_endpoint,
 };
-use mosu_analytics::{ExportFormat, ExportReport, ExportState, export_messages};
+use mosu_analytics::{
+    ExportFormat, ExportReport, ExportState, KeywordCount, OverviewStats, SentimentSummary,
+    SessionRank, TimeDistribution, UserProfile, build_user_profile, export_messages,
+    extract_keywords, overview_from_messages, score_texts, time_distribution_from_messages,
+    top_sessions_from_messages,
+};
 use mosu_bot::{
     BotReply, BotService, OpenAiCompatClient, Persona, StyleChecker, StyleRetriever,
     load_corpus_from_str,
 };
+use mosu_channels::{
+    HttpILinkTransport, ILinkConfig, ILinkTransport, OneBotClient, OneBotConfig, OneBotMedia,
+    OneBotTarget,
+};
 use mosu_index::{IndexStore, IngestStats, ReadOnlySqlSandbox};
 use mosu_model::{
-    MediaRef, MediaResolver, Message as ChatMessage, Moment, MomentComment, SourceKind,
+    MediaRef, MediaResolver, Message as ChatMessage, MessageKind, Moment, MomentComment, SourceKind,
 };
 use mosu_source_qqnt::{QqNtConfig, QqNtDataSource};
 use mosu_source_wechat::{WeChatConfig, WeChatDataSource};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, mpsc};
 
 /// Environment variable overriding `~/.mosu`.
 pub const MOSU_HOME_ENV: &str = "MOSU_HOME";
@@ -58,6 +68,45 @@ pub struct SessionMessagePage {
     pub kind: SessionPageKind,
 }
 
+/// Deterministic analytics result for one explicit filter snapshot.
+#[derive(Debug, Clone)]
+pub struct AnalyticsSnapshot {
+    pub overview: OverviewStats,
+    pub time_distribution: TimeDistribution,
+    pub top_sessions: Vec<SessionRank>,
+    pub top_keywords: Vec<KeywordCount>,
+    pub sentiment_summary: SentimentSummary,
+    pub user_profile: Option<UserProfile>,
+    pub sampled_messages: usize,
+}
+
+/// Generated self-clone profile with a transparent processing summary.
+#[derive(Debug, Clone)]
+pub struct CloneProfileReport {
+    pub profile: String,
+    pub message_count: usize,
+    pub chunk_count: usize,
+}
+
+/// Real-media smoke result used by the non-synthetic verification gate.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MediaVerificationReport {
+    pub sessions: usize,
+    pub resolved: usize,
+    pub missing: usize,
+    pub errors: Vec<String>,
+}
+
+/// SILK extraction/decoding result for real WeChat voice messages.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VoiceVerificationReport {
+    pub samples: usize,
+    pub decoded: usize,
+    pub failed: usize,
+    pub pcm_bytes: usize,
+    pub errors: Vec<String>,
+}
+
 /// LLM configuration section stored under `"llm"` in `~/.mosu/config.json`.
 ///
 /// Compatible with `mosu-cli` while adding dsh-style `protocol`, `bot_model`,
@@ -80,10 +129,27 @@ pub struct GuiLlmConfig {
     pub protocol: ApiProtocol,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bot_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analytics_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clone_model: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub detected_models: Vec<DetectedModel>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
+}
+
+/// Optional OneBot 11 WebSocket endpoint used only for explicit outbound actions.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuiOneBotConfig {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ws_url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub access_token: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub self_id: String,
 }
 
 /// Top-level `~/.mosu/config.json` schema shared with `mosu-cli`.
@@ -107,10 +173,61 @@ pub struct GuiConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub llm: Option<GuiLlmConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub onebot: Option<GuiOneBotConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatch_token: Option<String>,
 
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
+}
+
+/// Outbound action channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentActionChannel {
+    ILinkWeChat,
+    OneBotQq,
+}
+
+impl AgentActionChannel {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ILinkWeChat => "微信 iLink",
+            Self::OneBotQq => "QQ OneBot",
+        }
+    }
+}
+
+/// Media attached to an explicitly approved Agent action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AgentActionMediaKind {
+    #[default]
+    TextOnly,
+    Image,
+    File,
+}
+
+impl AgentActionMediaKind {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::TextOnly => "纯文本",
+            Self::Image => "图片",
+            Self::File => "文件",
+        }
+    }
+}
+
+/// End-to-end action request. It is never inserted into `unified_messages`.
+#[derive(Debug, Clone)]
+pub struct AgentActionRequest {
+    pub channel: AgentActionChannel,
+    pub target: String,
+    pub text: String,
+    pub media_path: Option<String>,
+    pub media_kind: AgentActionMediaKind,
+    pub onebot: GuiOneBotConfig,
+    pub state_dir: PathBuf,
 }
 
 /// Resolves `~/.mosu` (or `$MOSU_HOME`).
@@ -259,7 +376,498 @@ pub async fn detect_models_async(
     detect_models_from_endpoint(&base_url, &api_key, protocol).await
 }
 
+/// Computes one filtered analytics snapshot entirely from the local index.
+pub async fn compute_analytics_async(
+    db_path: PathBuf,
+    source: Option<SourceKind>,
+    session_id: Option<String>,
+    start_ts_ms: Option<i64>,
+    end_ts_ms: Option<i64>,
+    kinds: Vec<MessageKind>,
+) -> Result<AnalyticsSnapshot, String> {
+    tokio::task::spawn_blocking(move || {
+        let store =
+            IndexStore::open_readonly(&db_path).map_err(|e| format!("打开只读索引失败: {e}"))?;
+        let messages = store
+            .messages_for_analytics(
+                source,
+                session_id.as_deref(),
+                start_ts_ms,
+                end_ts_ms,
+                &kinds,
+            )
+            .map_err(|e| format!("读取分析数据失败: {e}"))?;
+        if messages.is_empty() {
+            return Ok(AnalyticsSnapshot {
+                overview: overview_from_messages(&messages),
+                time_distribution: time_distribution_from_messages(&messages),
+                top_sessions: Vec::new(),
+                top_keywords: Vec::new(),
+                sentiment_summary: score_texts(std::iter::empty()),
+                user_profile: None,
+                sampled_messages: 0,
+            });
+        }
+        let texts = messages
+            .iter()
+            .filter(|message| matches!(message.kind, MessageKind::Text | MessageKind::Quote))
+            .map(|message| message.content.as_str());
+        Ok(AnalyticsSnapshot {
+            overview: overview_from_messages(&messages),
+            time_distribution: time_distribution_from_messages(&messages),
+            top_sessions: top_sessions_from_messages(&messages, 12),
+            top_keywords: extract_keywords(texts.clone(), 20),
+            sentiment_summary: score_texts(texts),
+            user_profile: Some(build_user_profile(&messages)),
+            sampled_messages: messages.len(),
+        })
+    })
+    .await
+    .map_err(|e| format!("分析任务异常: {e}"))?
+}
+
+/// Generates a clearly-labelled free-form summary from deterministic aggregates.
+pub async fn summarize_analytics_async(
+    base_url: String,
+    api_key: String,
+    model: String,
+    protocol: ApiProtocol,
+    snapshot: AnalyticsSnapshot,
+    scope_label: String,
+) -> Result<String, String> {
+    let url = base_url.trim().to_string();
+    let key = api_key.trim().to_string();
+    let model = model.trim().to_string();
+    if url.is_empty() || key.is_empty() || model.is_empty() {
+        return Err("请先配置可用的 AI 模型端点与模型。".to_string());
+    }
+    let top_sessions = snapshot
+        .top_sessions
+        .iter()
+        .take(10)
+        .map(|item| format!("{}: {}", item.title, item.message_count))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let keywords = snapshot
+        .top_keywords
+        .iter()
+        .take(20)
+        .map(|item| format!("{} ({})", item.word, item.count))
+        .collect::<Vec<_>>()
+        .join("、");
+    let prompt = format!(
+        "请对以下确定性聊天统计做一段中文自由总结。允许基于统计做温和推断，但不要编造精确数字，不要声称逐条引用；输出 3~6 条要点。\n\n范围: {scope_label}\n消息总数: {}\n会话数: {}\n关键词: {keywords}\n高频会话:\n{top_sessions}",
+        snapshot.overview.total_messages, snapshot.overview.total_sessions
+    );
+    let client = mosu_ai::AiClient::new(url, key, protocol.ai_protocol())
+        .map_err(|e| format!("初始化分析模型失败: {e}"))?;
+    let response = client
+        .complete(mosu_ai::CompletionRequest::new(
+            model,
+            vec![mosu_ai::Message::user(prompt)],
+        ))
+        .await
+        .map_err(|e| format!("AI 摘要生成失败: {e}"))?;
+    if response.content.trim().is_empty() {
+        return Err("AI 摘要为空".to_string());
+    }
+    Ok(response.content.trim().to_string())
+}
+
+/// Executes one user-approved outbound Agent action through the selected channel.
+pub async fn execute_agent_action_async(request: AgentActionRequest) -> Result<String, String> {
+    let target = request.target.trim().to_string();
+    if target.is_empty() {
+        return Err("动作目标不能为空。".to_string());
+    }
+    let text = request.text.trim().to_string();
+    if text.is_empty() && request.media_kind == AgentActionMediaKind::TextOnly {
+        return Err("纯文本动作不能为空。".to_string());
+    }
+    let media_bytes = if request.media_kind == AgentActionMediaKind::TextOnly {
+        None
+    } else {
+        let path = request
+            .media_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            .ok_or_else(|| "请先填写媒体文件路径。".to_string())?;
+        let bytes = fs::read(path).map_err(|e| format!("读取媒体文件失败: {e}"))?;
+        if bytes.is_empty() {
+            return Err("媒体文件为空。".to_string());
+        }
+        if bytes.len() > 100 * 1024 * 1024 {
+            return Err("媒体文件超过 100 MiB 上限。".to_string());
+        }
+        Some((path.to_string(), bytes))
+    };
+
+    let audit_channel = request.channel.label().to_string();
+    let audit_target = target.clone();
+    let audit_kind = request.media_kind.label().to_string();
+    let audit_preview = format!(
+        "文本 {} 字；媒体 {}；媒体路径 {}",
+        text.chars().count(),
+        request.media_kind.label(),
+        request.media_path.as_deref().unwrap_or("无")
+    );
+
+    let result = match request.channel {
+        AgentActionChannel::OneBotQq => {
+            let (target, id) = parse_onebot_target(&target)?;
+            let client = OneBotClient::new(OneBotConfig {
+                ws_url: request.onebot.ws_url,
+                access_token: request.onebot.access_token,
+                self_id: request.onebot.self_id,
+            })
+            .map_err(|e| format!("初始化 OneBot 客户端失败: {e}"))?;
+            if let Some((path, bytes)) = media_bytes {
+                let file_name = Path::new(&path)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("attachment")
+                    .to_string();
+                let media = match request.media_kind {
+                    AgentActionMediaKind::Image => OneBotMedia::Image { file_name, bytes },
+                    AgentActionMediaKind::File => OneBotMedia::File { file_name, bytes },
+                    AgentActionMediaKind::TextOnly => unreachable!(),
+                };
+                client
+                    .send_media(target, (!text.is_empty()).then_some(text.as_str()), media)
+                    .await
+                    .map_err(|e| format!("OneBot 媒体发送失败: {e}"))?;
+                Ok(format!("已向 OneBot 目标 {id} 发送媒体动作"))
+            } else {
+                client
+                    .send_text(target, &text)
+                    .await
+                    .map_err(|e| format!("OneBot 文本发送失败: {e}"))?;
+                Ok(format!("已向 OneBot 目标 {id} 发送文本"))
+            }
+        }
+        AgentActionChannel::ILinkWeChat => {
+            let (base_url, token) = load_ilink_credentials(&request.state_dir)?;
+            let config = ILinkConfig::new(token, &request.state_dir).with_base_url(base_url);
+            let transport = HttpILinkTransport::from_config(&config)
+                .map_err(|e| format!("初始化 iLink 通道失败: {e}"))?;
+            let context_token = load_ilink_context(&request.state_dir, &target)?;
+            if !text.is_empty() {
+                transport
+                    .send_text(&target, &context_token, &text)
+                    .await
+                    .map_err(|e| format!("iLink 文本发送失败: {e}"))?;
+            }
+            if let Some((path, bytes)) = media_bytes {
+                let file_name = Path::new(&path)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("attachment");
+                match request.media_kind {
+                    AgentActionMediaKind::Image => transport
+                        .send_image(&target, &context_token, file_name, &bytes)
+                        .await
+                        .map_err(|e| format!("iLink 图片发送失败: {e}"))?,
+                    AgentActionMediaKind::File => transport
+                        .send_file(&target, &context_token, file_name, &bytes)
+                        .await
+                        .map_err(|e| format!("iLink 文件发送失败: {e}"))?,
+                    AgentActionMediaKind::TextOnly => unreachable!(),
+                }
+            }
+            Ok(format!("已向 iLink 联系人 {target} 发送动作"))
+        }
+    };
+    if let Ok(store) = mosu_ai::AiStore::open(mosu_home().join("ai.db")) {
+        let outcome = result
+            .as_ref()
+            .map(|value| value.as_str())
+            .unwrap_or("action failed");
+        let _ = store.record_action(
+            &audit_kind,
+            &audit_channel,
+            &audit_target,
+            &audit_preview,
+            outcome,
+        );
+    }
+    result
+}
+
+/// Generates reply suggestions from recent session context and an offline self-profile.
+/// The result is only returned to the GUI as draft text and is never sent automatically.
+#[allow(clippy::too_many_arguments)]
+pub async fn suggest_replies_async(
+    db_path: PathBuf,
+    session_id: String,
+    source: SourceKind,
+    selected_message_id: Option<String>,
+    style: String,
+    base_url: String,
+    api_key: String,
+    model: String,
+    protocol: ApiProtocol,
+) -> Result<Vec<String>, String> {
+    let url = base_url.trim().to_string();
+    let key = api_key.trim().to_string();
+    let model = model.trim().to_string();
+    if url.is_empty() || key.is_empty() || model.is_empty() {
+        return Err("请先配置 AI 模型端点、Key 与回复建议模型。".to_string());
+    }
+    let (context, target, profile) = tokio::task::spawn_blocking(move || {
+        let store =
+            IndexStore::open_readonly(&db_path).map_err(|e| format!("打开只读索引失败: {e}"))?;
+        let messages = store
+            .messages_for_session(source, &session_id, 200, 0)
+            .map_err(|e| format!("读取回复上下文失败: {e}"))?;
+        if messages.is_empty() {
+            return Err("当前会话没有可用于回复建议的消息".to_string());
+        }
+        let profile = build_user_profile(&messages);
+        let selected = selected_message_id
+            .as_deref()
+            .and_then(|id| messages.iter().find(|message| message.id == id))
+            .or_else(|| messages.last());
+        let context = messages
+            .iter()
+            .rev()
+            .take(40)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .map(|message| {
+                format!(
+                    "{}: {}",
+                    if message.is_self {
+                        "我"
+                    } else {
+                        message.sender_name.as_str()
+                    },
+                    message.content
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let target = selected
+            .map(|message| message.content.as_str())
+            .unwrap_or("最近一条消息");
+        Ok::<_, String>((context, target.to_string(), profile))
+    })
+    .await
+    .map_err(|e| format!("回复建议上下文任务异常: {e}"))??;
+    let client = mosu_ai::AiClient::new(url, key, protocol.ai_protocol())
+        .map_err(|e| format!("初始化回复建议模型失败: {e}"))?;
+    let prompt = format!(
+        "你是“像我一样回复”的草稿助手。请根据最近聊天与我本人的风格画像，为待回复消息生成 3 条可直接发送的中文草稿。\n风格: {style}\n不要解释，不要使用 AI 客套话，每条独立成行并去掉编号。\n\n待回复消息: {target}\n\n最近上下文:\n{context}\n\n我的风格画像: 平均句长 {:.1} 字，emoji 比例 {:.2}，提问率 {:.2}，高频词: {}",
+        profile.avg_message_length,
+        profile.emoji_rate,
+        profile.question_rate,
+        profile
+            .top_keywords
+            .iter()
+            .take(10)
+            .map(|item| item.word.as_str())
+            .collect::<Vec<_>>()
+            .join("、")
+    );
+    let response = client
+        .complete(mosu_ai::CompletionRequest::new(
+            model,
+            vec![mosu_ai::Message::user(prompt)],
+        ))
+        .await
+        .map_err(|e| format!("回复建议生成失败: {e}"))?;
+    let lines = response
+        .content
+        .lines()
+        .map(str::trim)
+        .map(|line| {
+            line.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == '、')
+                .trim()
+        })
+        .filter(|line| !line.is_empty())
+        .take(3)
+        .map(ToOwned::to_owned)
+        .collect::<Vec<_>>();
+    if lines.is_empty() {
+        Err("模型没有返回可用回复草稿".to_string())
+    } else {
+        Ok(lines)
+    }
+}
+
+/// Builds a self-clone profile from every text message in the explicitly selected
+/// session/date range. Long ranges are processed in resumable map-reduce chunks.
+#[allow(clippy::too_many_arguments)]
+pub async fn build_clone_profile_async(
+    db_path: PathBuf,
+    session_id: String,
+    source: SourceKind,
+    start_ts_ms: Option<i64>,
+    end_ts_ms: Option<i64>,
+    base_url: String,
+    api_key: String,
+    model: String,
+    protocol: ApiProtocol,
+) -> Result<CloneProfileReport, String> {
+    let url = base_url.trim().to_string();
+    let key = api_key.trim().to_string();
+    let model = model.trim().to_string();
+    if url.is_empty() || key.is_empty() || model.is_empty() {
+        return Err("请先配置克隆画像使用的 AI 模型。".to_string());
+    }
+    let messages = tokio::task::spawn_blocking(move || {
+        let store =
+            IndexStore::open_readonly(&db_path).map_err(|e| format!("打开只读索引失败: {e}"))?;
+        store
+            .messages_for_analytics(
+                Some(source),
+                Some(&session_id),
+                start_ts_ms,
+                end_ts_ms,
+                &[MessageKind::Text, MessageKind::Quote],
+            )
+            .map_err(|e| format!("读取克隆语料失败: {e}"))
+    })
+    .await
+    .map_err(|e| format!("克隆语料任务异常: {e}"))??;
+    if messages.is_empty() {
+        return Err("所选范围没有可用于克隆的文本消息。".to_string());
+    }
+
+    let mut chunks = Vec::<String>::new();
+    let mut current = String::new();
+    for message in &messages {
+        let line = format!(
+            "{}: {}\n",
+            if message.is_self {
+                "我"
+            } else {
+                message.sender_name.as_str()
+            },
+            message.content
+        );
+        if current.chars().count() + line.chars().count() > 16_000 && !current.is_empty() {
+            chunks.push(std::mem::take(&mut current));
+        }
+        current.push_str(&line);
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+
+    let client = mosu_ai::AiClient::new(url, key, protocol.ai_protocol())
+        .map_err(|e| format!("初始化克隆模型失败: {e}"))?;
+    let mut summaries = Vec::with_capacity(chunks.len());
+    for (index, chunk) in chunks.iter().enumerate() {
+        let prompt = format!(
+            "请从以下聊天片段中提取“我”的语言风格证据，供后续构建会话级自画像。只输出结构化中文要点：口头禅、句长、标点、emoji/表情、语气、称呼、回应节奏、话题偏好、避免事项。不要评价道德，不要泄露他人隐私。\n片段 {}/{}:\n{chunk}",
+            index + 1,
+            chunks.len()
+        );
+        let response = client
+            .complete(mosu_ai::CompletionRequest::new(
+                model.clone(),
+                vec![mosu_ai::Message::user(prompt)],
+            ))
+            .await
+            .map_err(|e| format!("克隆片段 {} 提炼失败: {e}", index + 1))?;
+        if !response.content.trim().is_empty() {
+            summaries.push(response.content.trim().to_string());
+        }
+    }
+    if summaries.is_empty() {
+        return Err("模型没有返回任何克隆画像内容".to_string());
+    }
+    let profile = if summaries.len() == 1 {
+        summaries.remove(0)
+    } else {
+        let prompt = format!(
+            "将以下同一会话的分段风格结论合并成一份稳定、无矛盾的“像我”画像。输出：全局语气、句法与长度、标点与 emoji、常用表达、回应节奏、话题偏好、禁区。不要引用原始聊天，不要编造事实。\n\n{}",
+            summaries.join("\n\n---\n\n")
+        );
+        client
+            .complete(mosu_ai::CompletionRequest::new(
+                model,
+                vec![mosu_ai::Message::user(prompt)],
+            ))
+            .await
+            .map_err(|e| format!("克隆画像合并失败: {e}"))?
+            .content
+    };
+    Ok(CloneProfileReport {
+        profile,
+        message_count: messages.len(),
+        chunk_count: chunks.len(),
+    })
+}
+
+fn parse_onebot_target(value: &str) -> Result<(OneBotTarget, i64), String> {
+    let (kind, id) = value
+        .split_once(':')
+        .ok_or_else(|| "OneBot 目标格式应为 private:<QQ号> 或 group:<群号>".to_string())?;
+    let id = id
+        .trim()
+        .parse::<i64>()
+        .map_err(|_| "OneBot 目标 ID 不是有效整数".to_string())?;
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "private" | "user" => Ok((OneBotTarget::Private(id), id)),
+        "group" => Ok((OneBotTarget::Group(id), id)),
+        _ => Err("OneBot 目标前缀必须是 private 或 group".to_string()),
+    }
+}
+
+fn load_ilink_credentials(state_dir: &Path) -> Result<(String, String), String> {
+    let candidates = [
+        state_dir.join("wechat.json"),
+        state_dir
+            .parent()
+            .map(|parent| parent.join("wechat.json"))
+            .unwrap_or_else(|| state_dir.join("wechat.json")),
+    ];
+    for path in candidates {
+        if !path.is_file() {
+            continue;
+        }
+        let raw = fs::read_to_string(&path).map_err(|e| format!("读取 iLink 凭证失败: {e}"))?;
+        let value: Value =
+            serde_json::from_str(&raw).map_err(|e| format!("解析 iLink 凭证失败: {e}"))?;
+        let token = value
+            .get("token")
+            .or_else(|| value.get("bot_token"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        if token.is_empty() {
+            continue;
+        }
+        let base_url = value
+            .get("baseUrl")
+            .or_else(|| value.get("base_url"))
+            .and_then(Value::as_str)
+            .unwrap_or(mosu_channels::DEFAULT_ILINK_BASE_URL)
+            .to_string();
+        return Ok((base_url, token));
+    }
+    Err("未找到 ~/.mosu/wechat.json 中的 iLink token".to_string())
+}
+
+fn load_ilink_context(state_dir: &Path, target: &str) -> Result<String, String> {
+    let path = state_dir.join("wechat_ctx.json");
+    let raw =
+        fs::read_to_string(&path).map_err(|e| format!("读取 iLink context_token 映射失败: {e}"))?;
+    let value: Value =
+        serde_json::from_str(&raw).map_err(|e| format!("解析 iLink context_token 失败: {e}"))?;
+    value
+        .get(target)
+        .and_then(Value::as_str)
+        .filter(|token| !token.is_empty())
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| format!("目标 {target} 没有有效 iLink context_token"))
+}
+
 /// Async live IM Butler Q&A execution for `iced::Task::perform`.
+#[allow(clippy::too_many_arguments)]
 pub async fn ask_agent_live_async(
     db_path: PathBuf,
     runs_dir: PathBuf,
@@ -267,6 +875,7 @@ pub async fn ask_agent_live_async(
     api_key: String,
     collect_model: String,
     write_model: String,
+    protocol: ApiProtocol,
     question: String,
 ) -> Result<RunRecord, String> {
     let q = question.trim().to_string();
@@ -290,14 +899,17 @@ pub async fn ask_agent_live_async(
 
     let toolbox =
         Arc::new(AgentToolBox::open(&db_path).map_err(|e| format!("打开只读取证沙箱失败: {e}"))?);
-    let collect_llm = Arc::new(OpenAiAgentLlm::new(&url, &key, &collect));
+    let collect_llm =
+        Arc::new(OpenAiAgentLlm::new(&url, &key, &collect).with_protocol(protocol.ai_protocol()));
 
     let mut engine =
         AgentEngine::new(toolbox, collect_llm).with_run_store(RunStore::new(&runs_dir));
 
     let write = write_model.trim().to_string();
     let routing = if !write.is_empty() && write != collect {
-        engine = engine.with_write_llm(Arc::new(OpenAiAgentLlm::new(&url, &key, &write)));
+        engine = engine.with_write_llm(Arc::new(
+            OpenAiAgentLlm::new(&url, &key, &write).with_protocol(protocol.ai_protocol()),
+        ));
         StageModelRouting::dual_stage(StageModelSpec::new(&collect), StageModelSpec::new(&write))
     } else {
         StageModelRouting::single_model(&collect)
@@ -316,11 +928,151 @@ pub async fn ask_agent_live_async(
         .map_err(|e| format!("IM 管家分析失败: {e}"))
 }
 
+/// Incremental Agent UI event, including real model text deltas and tool progress.
+#[derive(Debug, Clone)]
+pub enum AgentStreamUpdate {
+    TextDelta(String),
+    ReasoningDelta(String),
+    Progress(String),
+    Completed(Box<Result<RunRecord, String>>),
+}
+
+/// Runs the Agent with a live event pump for `iced::Task::stream`.
+#[allow(clippy::too_many_arguments)]
+pub async fn stream_agent_ask(
+    db_path: PathBuf,
+    runs_dir: PathBuf,
+    base_url: String,
+    api_key: String,
+    collect_model: String,
+    write_model: String,
+    protocol: ApiProtocol,
+    question: String,
+    update_tx: mpsc::UnboundedSender<AgentStreamUpdate>,
+) {
+    let result = run_agent_streaming(
+        db_path,
+        runs_dir,
+        base_url,
+        api_key,
+        collect_model,
+        write_model,
+        protocol,
+        question,
+        update_tx.clone(),
+    )
+    .await;
+    let _ = update_tx.send(AgentStreamUpdate::Completed(Box::new(result)));
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_agent_streaming(
+    db_path: PathBuf,
+    runs_dir: PathBuf,
+    base_url: String,
+    api_key: String,
+    collect_model: String,
+    write_model: String,
+    protocol: ApiProtocol,
+    question: String,
+    update_tx: mpsc::UnboundedSender<AgentStreamUpdate>,
+) -> Result<RunRecord, String> {
+    if question.trim().is_empty() {
+        return Err("请输入要分析的问题。".to_string());
+    }
+    if base_url.trim().is_empty() || api_key.trim().is_empty() || collect_model.trim().is_empty() {
+        return Err("请先配置模型端点、Key 与取证模型。".to_string());
+    }
+    if !db_path.exists() {
+        return Err(format!("本地统一索引库不存在: {}", db_path.display()));
+    }
+    let toolbox =
+        Arc::new(AgentToolBox::open(&db_path).map_err(|e| format!("打开只读取证沙箱失败: {e}"))?);
+    let collect = collect_model.trim().to_string();
+    let collect_llm = Arc::new(
+        OpenAiAgentLlm::new(&base_url, &api_key, &collect).with_protocol(protocol.ai_protocol()),
+    );
+    let mut engine =
+        AgentEngine::new(toolbox, collect_llm).with_run_store(RunStore::new(&runs_dir));
+    let write = write_model.trim().to_string();
+    let routing = if !write.is_empty() && write != collect {
+        engine = engine.with_write_llm(Arc::new(
+            OpenAiAgentLlm::new(&base_url, &api_key, &write).with_protocol(protocol.ai_protocol()),
+        ));
+        StageModelRouting::dual_stage(StageModelSpec::new(&collect), StageModelSpec::new(&write))
+    } else {
+        StageModelRouting::single_model(&collect)
+    };
+    let mut events = engine.subscribe_events();
+    let options = AskOptions {
+        model_routing: Some(routing),
+        persist: true,
+        source: "gui".to_string(),
+        ..AskOptions::default()
+    };
+    let question_for_task = question.trim().to_string();
+    let ask = tokio::spawn(async move { engine.ask(&question_for_task, options).await });
+    let forward = tokio::spawn(async move {
+        while let Ok(event) = events.recv().await {
+            let update = match event {
+                AgentEvent::TextDelta { delta, .. } => AgentStreamUpdate::TextDelta(delta),
+                AgentEvent::StepStarted {
+                    step_index, model, ..
+                } => AgentStreamUpdate::Progress(format!("步骤 {} · 模型 {model}", step_index + 1)),
+                AgentEvent::ToolExecuted {
+                    tool, ok, summary, ..
+                } => AgentStreamUpdate::Progress(format!(
+                    "工具 {tool} {}: {summary}",
+                    if ok { "完成" } else { "失败" }
+                )),
+                AgentEvent::BranchSpawned { goal, .. } => {
+                    AgentStreamUpdate::Progress(format!("子代理启动: {goal}"))
+                }
+                AgentEvent::BranchDelivered {
+                    branch_id,
+                    delivered_to,
+                    ..
+                } => {
+                    AgentStreamUpdate::Progress(format!("子代理 {branch_id} 已回传 {delivered_to}"))
+                }
+                AgentEvent::AuditCompleted {
+                    ok_to_proceed,
+                    unverified_numbers,
+                    relayed_numbers,
+                    ..
+                } => AgentStreamUpdate::Progress(format!(
+                    "数字审计 {} · 未验证 {} · 子代理回传 {}",
+                    if ok_to_proceed { "通过" } else { "拦截" },
+                    unverified_numbers,
+                    relayed_numbers
+                )),
+                AgentEvent::ReasoningDelta { delta, .. } => {
+                    AgentStreamUpdate::ReasoningDelta(delta)
+                }
+                AgentEvent::RunFailed { error, .. } => {
+                    AgentStreamUpdate::Progress(format!("运行失败: {error}"))
+                }
+                _ => continue,
+            };
+            if update_tx.send(update).is_err() {
+                break;
+            }
+        }
+    });
+    let result = ask
+        .await
+        .map_err(|e| format!("Agent 后台任务异常: {e}"))?
+        .map_err(|e| format!("IM 管家分析失败: {e}"));
+    let _ = forward.await;
+    result
+}
+
 /// Async live Digital Twin Bot test with hard `StyleChecker` verification.
 pub async fn chat_bot_live_async(
     base_url: String,
     api_key: String,
     model: String,
+    protocol: ApiProtocol,
     persona_id: String,
     query: String,
 ) -> Result<BotReply, String> {
@@ -339,6 +1091,7 @@ pub async fn chat_bot_live_async(
 
     let llm = Arc::new(
         OpenAiCompatClient::new(url, key, mdl)
+            .map(|client| client.with_protocol(protocol.ai_protocol()))
             .map_err(|e| format!("初始化分身模型客户端失败: {e}"))?,
     );
     let persona = if persona_id == "listener" {
@@ -407,6 +1160,150 @@ pub struct SourceSyncResult {
     pub source_label: String,
     pub stats: IngestStats,
     pub index_path: PathBuf,
+}
+
+/// Result of a full, validated unified-index rebuild.
+#[derive(Debug, Clone)]
+pub struct RebuildReport {
+    pub index_path: PathBuf,
+    pub backup_path: Option<PathBuf>,
+    pub messages: u64,
+    pub sessions: u64,
+    pub contacts: u64,
+    pub xml_leaks: u64,
+    pub empty_senders: u64,
+}
+
+/// Rebuilds both sources into a temporary index, validates it, then swaps it
+/// into place while retaining the previous index as `index.db.bak`.
+pub async fn rebuild_index_async(
+    wechat_data_dir: String,
+    wechat_key: String,
+    wechat_img_key: String,
+    qqnt_db_path: String,
+    qqnt_key: String,
+    index_path: PathBuf,
+) -> Result<RebuildReport, String> {
+    tokio::task::spawn_blocking(move || {
+        let temp_path = index_path.with_file_name("index.rebuild.db");
+        let backup_path = index_path.with_extension("db.bak");
+        for suffix in ["", "-wal", "-shm"] {
+            let path = PathBuf::from(format!("{}{suffix}", temp_path.display()));
+            let _ = fs::remove_file(path);
+        }
+
+        let mut store =
+            IndexStore::open(&temp_path).map_err(|e| format!("创建临时统一索引失败: {e}"))?;
+
+        let wechat_dir = wechat_data_dir.trim();
+        if wechat_dir.is_empty() {
+            return Err("全量重建需要填写微信数据目录。".to_string());
+        }
+        let mut wechat_cfg = WeChatConfig::new(wechat_dir);
+        if !wechat_key.trim().is_empty() {
+            wechat_cfg = wechat_cfg.with_db_key(wechat_key.trim());
+        }
+        if !wechat_img_key.trim().is_empty() {
+            wechat_cfg = wechat_cfg.with_img_key_hex(wechat_img_key.trim());
+        }
+        let wechat = WeChatDataSource::open(wechat_cfg)
+            .map_err(|e| format!("全量重建打开微信数据源失败: {e}"))?;
+        store
+            .ingest_source_since(&wechat, None)
+            .map_err(|e| format!("全量重建微信索引失败: {e}"))?;
+        drop(wechat);
+
+        let qq_path = qqnt_db_path.trim();
+        if !qq_path.is_empty() {
+            let mut qq_cfg = QqNtConfig::new(qq_path);
+            if !qqnt_key.trim().is_empty() {
+                qq_cfg = qq_cfg.with_key(qqnt_key.trim());
+            }
+            let qq = QqNtDataSource::open(qq_cfg)
+                .map_err(|e| format!("全量重建打开 QQ NT 数据源失败: {e}"))?;
+            store
+                .ingest_source_since(&qq, None)
+                .map_err(|e| format!("全量重建 QQ NT 索引失败: {e}"))?;
+            drop(qq);
+        }
+
+        let _ = store
+            .connection()
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        drop(store);
+
+        let sandbox = ReadOnlySqlSandbox::open(&temp_path)
+            .map_err(|e| format!("打开临时索引校验失败: {e}"))?;
+        let scalar_u64 = |sql: &str, column: &str| -> Result<u64, String> {
+            let result = sandbox
+                .execute_readonly_sql(sql, 1)
+                .map_err(|e| format!("索引校验查询失败: {e}"))?;
+            result
+                .rows
+                .first()
+                .and_then(|row| row.first())
+                .and_then(Value::as_u64)
+                .ok_or_else(|| format!("索引校验缺少 {column} 结果"))
+        };
+        let messages = scalar_u64("SELECT COUNT(*) FROM unified_messages", "messages")?;
+        let sessions = scalar_u64("SELECT COUNT(*) FROM unified_sessions", "sessions")?;
+        let contacts = scalar_u64("SELECT COUNT(*) FROM unified_contacts", "contacts")?;
+        let xml_leaks = scalar_u64(
+            "SELECT COUNT(*) FROM unified_messages \
+             WHERE instr(content, '<?xml') > 0 \
+                OR instr(content, '<msg') > 0 \
+                OR instr(content, '<appmsg') > 0 \
+                OR instr(content, '<refermsg') > 0",
+            "xml_leaks",
+        )?;
+        let empty_senders = scalar_u64(
+            "SELECT COUNT(*) FROM unified_messages WHERE trim(sender_name) = ''",
+            "empty_senders",
+        )?;
+        drop(sandbox);
+
+        if messages == 0 {
+            return Err("临时索引没有任何消息，拒绝替换现有索引。".to_string());
+        }
+        if xml_leaks != 0 {
+            return Err(format!(
+                "临时索引仍有 {xml_leaks} 条用户可见 XML 泄露，拒绝替换现有索引。"
+            ));
+        }
+
+        let backup_path = if index_path.exists() {
+            if backup_path.exists() {
+                fs::remove_file(&backup_path).map_err(|e| format!("删除旧备份失败: {e}"))?;
+            }
+            fs::copy(&index_path, &backup_path).map_err(|e| format!("备份当前索引失败: {e}"))?;
+            Some(backup_path)
+        } else {
+            None
+        };
+
+        if let Err(first) = fs::rename(&temp_path, &index_path) {
+            // Windows cannot atomically replace an existing file with rename.
+            if index_path.exists() {
+                fs::remove_file(&index_path).map_err(|e| format!("替换旧索引失败: {e}"))?;
+                fs::rename(&temp_path, &index_path)
+                    .map_err(|e| format!("切换新索引失败: {e} (首次 rename: {first})"))?;
+            } else {
+                return Err(format!("切换新索引失败: {first}"));
+            }
+        }
+
+        Ok(RebuildReport {
+            index_path,
+            backup_path,
+            messages,
+            sessions,
+            contacts,
+            xml_leaks,
+            empty_senders,
+        })
+    })
+    .await
+    .map_err(|e| format!("后台全量重建任务异常: {e}"))?
 }
 
 /// Async WeChat decrypt + unified index ingestion for `iced::Task::perform`.
@@ -625,6 +1522,36 @@ pub async fn load_message_context_async(
     .map_err(|e| format!("消息上下文任务异常: {e}"))?
 }
 
+/// Loads the first page of messages in a local-calendar date range.
+pub async fn load_session_date_async(
+    db_path: PathBuf,
+    session_id: String,
+    source: SourceKind,
+    start_ts_ms: i64,
+    end_ts_ms: i64,
+    limit: usize,
+) -> Result<SessionMessagePage, String> {
+    tokio::task::spawn_blocking(move || {
+        let store =
+            IndexStore::open_readonly(&db_path).map_err(|e| format!("打开只读索引失败: {e}"))?;
+        let total = store
+            .count_messages_for_session(source, &session_id)
+            .map_err(|e| format!("统计会话消息失败: {e}"))?;
+        let messages = store
+            .messages_for_session_range(source, &session_id, start_ts_ms, end_ts_ms, limit)
+            .map_err(|e| format!("读取日期范围消息失败: {e}"))?;
+        Ok(SessionMessagePage {
+            session_id,
+            source,
+            messages,
+            total,
+            kind: SessionPageKind::Context,
+        })
+    })
+    .await
+    .map_err(|e| format!("日期跳转任务异常: {e}"))?
+}
+
 fn media_semaphore() -> &'static Arc<Semaphore> {
     static SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
     SEMAPHORE.get_or_init(|| Arc::new(Semaphore::new(4)))
@@ -632,7 +1559,10 @@ fn media_semaphore() -> &'static Arc<Semaphore> {
 
 /// Resolves a WeChat or QQ NT media reference (image / emoticon / voice / file)
 /// to raw bytes using the source that produced the message.
-pub async fn resolve_media_bytes_async(source: SourceKind, media: MediaRef) -> Result<Vec<u8>, String> {
+pub async fn resolve_media_bytes_async(
+    source: SourceKind,
+    media: MediaRef,
+) -> Result<Vec<u8>, String> {
     let permit = media_semaphore()
         .acquire()
         .await
@@ -651,6 +1581,121 @@ pub async fn resolve_media_bytes_async(source: SourceKind, media: MediaRef) -> R
     })
     .await
     .map_err(|e| format!("媒体加载任务异常: {e}"))?
+}
+
+/// Resolves, decodes and plays a Tencent SILK v3 voice message without any
+/// Node/Python/ffmpeg runtime. Returns the decoded PCM duration in milliseconds.
+pub async fn play_voice_message_async(source: SourceKind, media: MediaRef) -> Result<u64, String> {
+    let permit = media_semaphore()
+        .acquire()
+        .await
+        .map_err(|_| "媒体加载并发控制已关闭".to_string())?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let resolved = match source {
+            SourceKind::WeChat => configured_wechat_source()?
+                .resolve_media(&media)
+                .map_err(|e| format!("解密微信语音失败: {e}"))?,
+            SourceKind::QqNt => configured_qqnt_source()?
+                .resolve_media(&media)
+                .map_err(|e| format!("解密 QQ NT 语音失败: {e}"))?,
+        };
+        let pcm = silk_codec::decode_silk(&resolved.bytes, 24_000)
+            .map_err(|e| format!("SILK 解码失败: {e}"))?;
+        let mut samples = Vec::with_capacity(pcm.len() / 2);
+        for pair in pcm.as_chunks::<2>().0 {
+            let sample = i16::from_le_bytes([pair[0], pair[1]]);
+            samples.push(f32::from(sample) / 32_768.0);
+        }
+        if samples.is_empty() {
+            return Err("SILK 解码结果为空".to_string());
+        }
+        let duration_ms = (samples.len() as u64).saturating_mul(1000) / 24_000;
+        let mut sink = rodio::DeviceSinkBuilder::open_default_sink()
+            .map_err(|e| format!("打开系统音频设备失败: {e}"))?;
+        sink.log_on_drop(false);
+        let player = rodio::Player::connect_new(sink.mixer());
+        player.append(rodio::buffer::SamplesBuffer::new(
+            NonZero::new(1).expect("one channel"),
+            NonZero::new(24_000).expect("24kHz"),
+            samples,
+        ));
+        player.sleep_until_end();
+        Ok(duration_ms)
+    })
+    .await
+    .map_err(|e| format!("语音播放任务异常: {e}"))?
+}
+
+/// Resolves media and hands a cached plaintext file to the platform viewer.
+pub async fn open_media_external_async(
+    source: SourceKind,
+    media: MediaRef,
+    file_name_hint: String,
+) -> Result<String, String> {
+    let resolved = match source {
+        SourceKind::WeChat => configured_wechat_source()?
+            .resolve_media(&media)
+            .map_err(|e| format!("解密微信媒体失败: {e}"))?,
+        SourceKind::QqNt => configured_qqnt_source()?
+            .resolve_media(&media)
+            .map_err(|e| format!("解密 QQ NT 媒体失败: {e}"))?,
+    };
+    if resolved.bytes.is_empty() {
+        return Err("媒体内容为空".to_string());
+    }
+    let extension = resolved
+        .local_path
+        .as_deref()
+        .and_then(|path| Path::new(path).extension().and_then(|ext| ext.to_str()))
+        .or_else(|| {
+            resolved
+                .mime_type
+                .as_deref()
+                .and_then(|mime| mime.rsplit('/').next())
+        })
+        .unwrap_or("bin");
+    let safe_name: String = file_name_hint
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .take(80)
+        .collect();
+    let cache_dir = mosu_home().join("media-cache");
+    fs::create_dir_all(&cache_dir).map_err(|e| format!("创建媒体缓存失败: {e}"))?;
+    let path = cache_dir.join(format!(
+        "{}_{}.{}",
+        if safe_name.is_empty() {
+            "media"
+        } else {
+            &safe_name
+        },
+        std::process::id(),
+        extension
+    ));
+    fs::write(&path, &resolved.bytes).map_err(|e| format!("写入媒体缓存失败: {e}"))?;
+    let mut command = if cfg!(target_os = "windows") {
+        let mut command = std::process::Command::new("cmd");
+        command.args(["/C", "start", ""]).arg(&path);
+        command
+    } else if cfg!(target_os = "macos") {
+        let mut command = std::process::Command::new("open");
+        command.arg(&path);
+        command
+    } else {
+        let mut command = std::process::Command::new("xdg-open");
+        command.arg(&path);
+        command
+    };
+    command
+        .spawn()
+        .map_err(|e| format!("启动系统媒体播放器失败: {e}"))?;
+    Ok(path.display().to_string())
 }
 
 /// Resolves a batch of built-in `[name]` WeChat emoji tiles with one media-store scan.
@@ -687,6 +1732,112 @@ pub async fn resolve_builtin_emoticons_async(
             .map(|name| (name, Err(message.clone())))
             .collect()
     })
+}
+
+/// Samples one image/emoticon per random session and resolves it through the real source.
+pub async fn verify_real_media_samples(
+    db_path: PathBuf,
+    source: SourceKind,
+    limit: usize,
+) -> Result<MediaVerificationReport, String> {
+    let rows = tokio::task::spawn_blocking(move || {
+        let sandbox = ReadOnlySqlSandbox::open(&db_path)
+            .map_err(|e| format!("打开只读媒体校验沙箱失败: {e}"))?;
+        let sql = format!(
+            "SELECT session_id, media_json FROM (\
+                SELECT session_id, media_json, ROW_NUMBER() OVER (\
+                    PARTITION BY session_id ORDER BY timestamp_ms DESC\
+                ) AS rn \
+                FROM unified_messages \
+                WHERE source = '{}' AND kind = 'image' \
+                  AND media_json IS NOT NULL\
+             ) WHERE rn = 1 ORDER BY RANDOM() LIMIT {}",
+            source.as_str(),
+            limit.clamp(1, 50)
+        );
+        sandbox
+            .execute_readonly_sql(&sql, limit.clamp(1, 50))
+            .map_err(|e| format!("读取真实媒体样本失败: {e}"))
+    })
+    .await
+    .map_err(|e| format!("真实媒体样本任务异常: {e}"))??;
+    let mut report = MediaVerificationReport::default();
+    for row in rows.rows {
+        let Some(media_json) = row.get(1).and_then(Value::as_str) else {
+            continue;
+        };
+        let Ok(media) = serde_json::from_str::<MediaRef>(media_json) else {
+            continue;
+        };
+        report.sessions += 1;
+        match resolve_media_bytes_async(source, media).await {
+            Ok(bytes) if !bytes.is_empty() => report.resolved += 1,
+            Ok(_) => {
+                report.missing += 1;
+                report.errors.push("resolved media is empty".to_string());
+            }
+            Err(error) => {
+                report.missing += 1;
+                report.errors.push(error);
+            }
+        }
+    }
+    Ok(report)
+}
+
+/// Resolves and decodes random real WeChat SILK voice messages without playback.
+pub async fn verify_real_voice_samples(
+    db_path: PathBuf,
+    limit: usize,
+) -> Result<VoiceVerificationReport, String> {
+    let rows = tokio::task::spawn_blocking(move || {
+        let sandbox = ReadOnlySqlSandbox::open(&db_path)
+            .map_err(|e| format!("打开只读语音校验沙箱失败: {e}"))?;
+        let sql = format!(
+            "SELECT media_json FROM unified_messages \
+             WHERE source = 'wechat' AND kind = 'voice' \
+               AND media_json LIKE '%silk://%' \
+             ORDER BY RANDOM() LIMIT {}",
+            limit.clamp(1, 50)
+        );
+        sandbox
+            .execute_readonly_sql(&sql, limit.clamp(1, 50))
+            .map_err(|e| format!("读取真实语音样本失败: {e}"))
+    })
+    .await
+    .map_err(|e| format!("真实语音样本任务异常: {e}"))??;
+    let source = configured_wechat_source()?;
+    let mut report = VoiceVerificationReport::default();
+    for row in rows.rows {
+        let Some(media_json) = row.first().and_then(Value::as_str) else {
+            continue;
+        };
+        let Ok(media) = serde_json::from_str::<MediaRef>(media_json) else {
+            continue;
+        };
+        report.samples += 1;
+        match source.resolve_media(&media) {
+            Ok(resolved) => match silk_codec::decode_silk(&resolved.bytes, 24_000) {
+                Ok(pcm) if !pcm.is_empty() => {
+                    report.decoded += 1;
+                    report.pcm_bytes += pcm.len();
+                }
+                Ok(_) => {
+                    report.failed += 1;
+                    report.errors.push("decoded PCM is empty".to_string());
+                }
+                Err(error) => {
+                    report.failed += 1;
+                    report.errors.push(format!("SILK decode failed: {error}"));
+                }
+            },
+            Err(error) => {
+                report.failed += 1;
+                report.errors.push(format!("voice resolve failed: {error}"));
+            }
+        }
+    }
+    Ok(report)
 }
 
 fn configured_qqnt_source() -> Result<Arc<QqNtDataSource>, String> {

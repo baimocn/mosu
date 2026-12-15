@@ -7,6 +7,7 @@ members = [
     "crates/mosu-source-qqnt",
     "crates/mosu-index",
     "crates/mosu-analytics",
+    "crates/mosu-ai",
     "crates/mosu-agent",
     "crates/mosu-bot",
     "crates/mosu-channels",
@@ -16,7 +17,7 @@ members = [
 ]
 
 [workspace.package]
-version = "2.0.0-alpha.2"
+version = "2.0.0-alpha.3"
 edition = "2024"
 license = "MIT"
 
@@ -27,6 +28,7 @@ mosu-source-wechat = { path = "crates/mosu-source-wechat" }
 mosu-source-qqnt = { path = "crates/mosu-source-qqnt" }
 mosu-index = { path = "crates/mosu-index" }
 mosu-analytics = { path = "crates/mosu-analytics" }
+mosu-ai = { path = "crates/mosu-ai" }
 mosu-agent = { path = "crates/mosu-agent" }
 mosu-bot = { path = "crates/mosu-bot" }
 mosu-channels = { path = "crates/mosu-channels" }

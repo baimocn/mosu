@@ -17,3 +17,10 @@ async-trait = "0.1"
 subtle = "2"
 regex = "1"
 chrono = "0.4"
+aes = "0.8"
+ecb = "0.1"
+base64 = "0.22"
+md-5 = "0.10"
+uuid = { version = "1", features = ["v4"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+futures-util = "0.3"

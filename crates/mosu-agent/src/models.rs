@@ -607,10 +607,7 @@ impl StageModelRouting {
     #[must_use]
     pub fn status_label(&self) -> String {
         if self.distinct_configured_model() {
-            let write_name = self
-                .write
-                .as_ref()
-                .map_or("", |w| w.model.trim());
+            let write_name = self.write.as_ref().map_or("", |w| w.model.trim());
             format!(
                 "异构交叉核验（取证 {} → 成文 {}）",
                 self.collect.model.trim(),
@@ -622,7 +619,10 @@ impl StageModelRouting {
                 self.collect.model.trim()
             )
         } else {
-            format!("单模型模式（取证 {}，未配置独立成文模型）", self.collect.model.trim())
+            format!(
+                "单模型模式（取证 {}，未配置独立成文模型）",
+                self.collect.model.trim()
+            )
         }
     }
 }
@@ -632,7 +632,9 @@ impl StageModelRouting {
 #[serde(rename_all = "snake_case")]
 pub enum ApiProtocol {
     #[default]
+    #[serde(alias = "openai_chat")]
     OpenAiChat,
+    #[serde(alias = "openai_responses")]
     OpenAiResponses,
     AnthropicMessages,
     GeminiNative,
@@ -665,6 +667,17 @@ impl ApiProtocol {
             Self::OpenAiResponses => "openai_responses",
             Self::AnthropicMessages => "anthropic",
             Self::GeminiNative => "gemini",
+        }
+    }
+
+    /// Maps the legacy agent-facing enum to the unified `mosu-ai` transport enum.
+    #[must_use]
+    pub const fn ai_protocol(self) -> mosu_ai::Protocol {
+        match self {
+            Self::OpenAiChat => mosu_ai::Protocol::OpenAiChat,
+            Self::OpenAiResponses => mosu_ai::Protocol::OpenAiResponses,
+            Self::AnthropicMessages => mosu_ai::Protocol::AnthropicMessages,
+            Self::GeminiNative => mosu_ai::Protocol::GeminiNative,
         }
     }
 

@@ -95,14 +95,21 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
             .spacing(t.space_md)
             .align_y(Alignment::Center),
             if let Some(status) = &app.export_status {
-                container(text(demo::mask_path(status, app.demo_mode)).size(t.font_xs).color(t.status_ok))
-                    .width(Length::Fill)
-                    .padding(t.space_sm)
-                    .style(theme::container_badge(
-                        Color { a: 0.14, ..t.status_ok },
-                        t.status_ok,
-                        t.radius_sm,
-                    ))
+                container(
+                    text(demo::mask_path(status, app.demo_mode))
+                        .size(t.font_xs)
+                        .color(t.status_ok),
+                )
+                .width(Length::Fill)
+                .padding(t.space_sm)
+                .style(theme::container_badge(
+                    Color {
+                        a: 0.14,
+                        ..t.status_ok
+                    },
+                    t.status_ok,
+                    t.radius_sm,
+                ))
             } else {
                 container(
                     text("支持全量导出或基于 .mosu_export_state.json 的增量续跑。")

@@ -44,6 +44,21 @@ crates/
 
 ## 快速上手
 
+### Linux 预编译包
+
+从 [GitHub Releases](https://github.com/baimocn/mosu/releases) 下载最新
+`mosu-<版本>-linux-x86_64.tar.gz` 与对应 `.sha256`，校验后解压即可运行：
+
+```bash
+sha256sum -c mosu-v2.0.0-alpha.3-linux-x86_64.tar.gz.sha256
+tar -xzf mosu-v2.0.0-alpha.3-linux-x86_64.tar.gz
+# 可选：安装到 ~/.local/bin 并创建桌面入口
+./mosu-v2.0.0-alpha.3-linux-x86_64/install.sh
+mosu-gui
+```
+
+包内同时提供 `mosu-cli`。也可以从源码构建：
+
 ```bash
 # 运行全部单元测试与静态检查
 cargo clippy --workspace --all-targets -- -D warnings

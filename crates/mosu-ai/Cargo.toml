@@ -1,0 +1,17 @@
+[package]
+name = "mosu-ai"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Unified multi-protocol LLM transport for OpenAI, Anthropic and Gemini APIs."
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+futures-util = "0.3"
+thiserror = "2"
+rusqlite = "0.32"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }

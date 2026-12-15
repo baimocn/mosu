@@ -13,13 +13,22 @@ use crate::theme::{self, DesignTokens};
 
 const MCP_TOOLS: [(&str, &str); 8] = [
     ("describe_schema", "查看统一 SQLite 索引表结构与字段说明"),
-    ("execute_readonly_sql", "在 SQLite Authorizer 硬件级只读沙箱中执行 SELECT/CTE/JOIN"),
-    ("search_messages", "跨平台 FTS5 三元组全文检索（支持来源与时间过滤）"),
+    (
+        "execute_readonly_sql",
+        "在 SQLite Authorizer 硬件级只读沙箱中执行 SELECT/CTE/JOIN",
+    ),
+    (
+        "search_messages",
+        "跨平台 FTS5 三元组全文检索（支持来源与时间过滤）",
+    ),
     ("list_sessions", "列出会话列表、消息数与最近活跃时间"),
     ("chat_stats", "统计全库与各平台消息分布、会话概览"),
     ("user_profile", "生成个人聊天作息、活跃时段与风格画像"),
     ("contact_profile", "查询指定联系人或群聊的互动统计与摘要"),
-    ("db_health_check", "检查索引库完整性、FTS5 同步状态与只读权限"),
+    (
+        "db_health_check",
+        "检查索引库完整性、FTS5 同步状态与只读权限",
+    ),
 ];
 
 /// Renders the MCP Integration & Channel Diagnostics view.
@@ -46,9 +55,11 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
             text("标准 MCP 接入配置（适配 Claude Desktop / Cursor / Antigravity）")
                 .size(t.font_md)
                 .color(t.text_primary),
-            text("所有外部 AI 客户端均通过 stdio JSON-RPC 2.0 接入只读 MCP 服务，严禁任何写入操作。")
-                .size(t.font_xs)
-                .color(t.text_muted),
+            text(
+                "所有外部 AI 客户端均通过 stdio JSON-RPC 2.0 接入只读 MCP 服务，严禁任何写入操作。"
+            )
+            .size(t.font_xs)
+            .color(t.text_muted),
             container(text(mcp_json).size(t.font_xs).color(t.text_primary))
                 .width(Length::Fill)
                 .padding(t.space_md)
@@ -64,13 +75,16 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
     for (name, desc) in MCP_TOOLS {
         tools_col = tools_col.push(
             row![
-                container(text(name).size(t.font_xs))
-                    .padding([2, 8])
-                    .style(theme::container_badge(
-                        Color { a: 0.14, ..t.accent_primary },
+                container(text(name).size(t.font_xs)).padding([2, 8]).style(
+                    theme::container_badge(
+                        Color {
+                            a: 0.14,
+                            ..t.accent_primary
+                        },
                         t.accent_primary,
                         t.radius_sm,
-                    )),
+                    )
+                ),
                 text(desc).size(t.font_xs).color(t.text_secondary),
             ]
             .spacing(t.space_sm)
@@ -91,7 +105,11 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
     .padding(t.space_md)
     .style(theme::container_card(t));
 
-    let ilink_color = if app.ilink_alive { t.status_ok } else { t.status_err };
+    let ilink_color = if app.ilink_alive {
+        t.status_ok
+    } else {
+        t.status_err
+    };
     let diag_card = container(
         column![
             row![
@@ -116,7 +134,10 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
                 )
                 .padding([3, 10])
                 .style(theme::container_badge(
-                    Color { a: 0.16, ..ilink_color },
+                    Color {
+                        a: 0.16,
+                        ..ilink_color
+                    },
                     ilink_color,
                     t.radius_pill,
                 )),

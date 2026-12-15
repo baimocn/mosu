@@ -531,6 +531,49 @@ impl WeChatDataSource {
         Some(derive_emoticon_key(&seed, &wxid))
     }
 
+    fn load_voice_data(&self, marker: &str) -> Result<Vec<u8>> {
+        let Some(rest) = marker.strip_prefix("silk://") else {
+            return Err(MosuError::InvalidArgument(
+                "invalid WeChat SILK marker".to_string(),
+            ));
+        };
+        let mut parts = rest.rsplitn(3, '/');
+        let local_id = parts
+            .next()
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(0);
+        let create_time = parts
+            .next()
+            .and_then(|v| v.parse::<i64>().ok())
+            .ok_or_else(|| MosuError::InvalidArgument("missing voice create_time".to_string()))?;
+        let _session_id = parts.next().unwrap_or_default();
+
+        let media_db = self
+            .locate_db(&["message/media_0.db", "media_0.db"])
+            .ok_or_else(|| MosuError::NotFound("media_0.db not found".to_string()))?;
+        let conn = self.open_readonly_db(&media_db)?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT voice_data FROM VoiceInfo WHERE create_time = ?1 \
+                 ORDER BY CASE WHEN local_id = ?2 THEN 0 ELSE 1 END, \
+                          abs(local_id - ?2), local_id DESC LIMIT 1",
+            )
+            .map_err(|e| MosuError::Database(e.to_string()))?;
+        let mut rows = stmt
+            .query(rusqlite::params![create_time, local_id])
+            .map_err(|e| MosuError::Database(e.to_string()))?;
+        let Some(row) = rows.next().map_err(|e| MosuError::Database(e.to_string()))? else {
+            return Err(MosuError::NotFound(format!(
+                "voice not found for create_time={create_time}"
+            )));
+        };
+        let bytes = read_bytes_col(row, 0);
+        if bytes.is_empty() {
+            return Err(MosuError::NotFound("voice_data is empty".to_string()));
+        }
+        Ok(bytes)
+    }
+
     fn display_name_for(&self, contacts: &HashMap<String, Contact>, id: &str) -> String {
         if let Some(contact) = contacts.get(id) {
             let name = contact.display_name();
@@ -676,6 +719,19 @@ impl MediaResolver for WeChatDataSource {
                         kind: MediaKind::File,
                         local_path: Some(path.to_string_lossy().into_owned()),
                         mime_type: Some(mime_from_ext(ext).to_string()),
+                        bytes,
+                    });
+                }
+            }
+            MediaKind::Voice => {
+                if let Some(marker) = media.local_path.as_deref()
+                    && marker.starts_with("silk://")
+                {
+                    let bytes = self.load_voice_data(marker)?;
+                    return Ok(ResolvedMedia {
+                        kind: MediaKind::Voice,
+                        local_path: None,
+                        mime_type: Some("audio/silk".to_string()),
                         bytes,
                     });
                 }
@@ -936,7 +992,17 @@ impl ChatDataSource for WeChatDataSource {
                     }
 
                     let packed_opt = (!packed_bytes.is_empty()).then_some(packed_bytes.as_slice());
-                    let parsed = parse_message_detail(local_type, &content_bytes, packed_opt);
+                    let mut parsed = parse_message_detail(local_type, &content_bytes, packed_opt);
+
+                    // Voice payloads live in `media_0.db.VoiceInfo`, not in the normal
+                    // media tree. Preserve the lookup coordinates so extraction remains
+                    // lazy and the index stores no raw audio bytes.
+                    if parsed.kind == MessageKind::Voice
+                        && let Some(media) = parsed.media.as_mut()
+                    {
+                        media.local_path =
+                            Some(format!("silk://{session_id}/{create_time}/{local_id}"));
+                    }
 
                     if let Some(ref allowed) = kind_filter
                         && !allowed.contains(&parsed.kind)

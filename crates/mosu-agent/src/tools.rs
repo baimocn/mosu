@@ -278,8 +278,7 @@ impl AgentToolBox {
                     .get("max_rows")
                     .and_then(Value::as_u64)
                     .map_or(200, |v| (v as usize).clamp(1, 1000));
-                self.execute_readonly_sql(sql, max_rows)
-                    .map(|(_, ev)| ev)
+                self.execute_readonly_sql(sql, max_rows).map(|(_, ev)| ev)
             }
             "describe_schema" => self.describe_schema().map(|(_, ev)| ev),
             "search_messages" => {
@@ -588,9 +587,8 @@ impl AgentToolBox {
     ) -> Result<(ContactProfile, EvidenceItem)> {
         let sb = self.lock_sandbox()?;
         let escaped = escape_sql_literal(session_id.trim());
-        let title_sql = format!(
-            "SELECT title FROM unified_sessions WHERE id = '{escaped}' LIMIT 1"
-        );
+        let title_sql =
+            format!("SELECT title FROM unified_sessions WHERE id = '{escaped}' LIMIT 1");
         let contact_name = sb
             .execute_readonly_sql(&title_sql, 1)?
             .rows
@@ -672,7 +670,12 @@ impl AgentToolBox {
         let (first_ts_ms, last_ts_ms) = range_res
             .rows
             .first()
-            .map(|r| (r.first().and_then(Value::as_i64), r.get(1).and_then(Value::as_i64)))
+            .map(|r| {
+                (
+                    r.first().and_then(Value::as_i64),
+                    r.get(1).and_then(Value::as_i64),
+                )
+            })
             .unwrap_or((None, None));
 
         let mut warnings = Vec::new();
@@ -705,7 +708,11 @@ impl AgentToolBox {
         };
         let summary = format!(
             "只读体检：{}（联系人 {} / 会话 {} / 消息 {} / 动态 {}，告警 {} 条）",
-            if report.healthy { "健康" } else { "存在提醒" },
+            if report.healthy {
+                "健康"
+            } else {
+                "存在提醒"
+            },
             report.contacts_count,
             report.sessions_count,
             report.messages_count,
@@ -785,7 +792,11 @@ fn escape_sql_literal(input: &str) -> String {
 }
 
 fn parse_source_arg(val: Option<&Value>) -> Result<Option<SourceKind>> {
-    let Some(raw) = val.and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(raw) = val
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
         return Ok(None);
     };
     match raw.to_ascii_lowercase().as_str() {

@@ -7,13 +7,14 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use chrono::{Local, TimeZone};
-use iced::{Element, Task, Theme};
+use iced::{Element, Task, Theme, window};
 use mosu_agent::{
     ApiProtocol, BranchState, BranchTree, ContractEvaluationInput, ContractReport, DetectedModel,
     EndpointConfig, EndpointModelEntry, EvidenceItem, EvidenceScope, EvidenceSource, ModelCatalog,
     NumberAuditReport, RunRecord, RunStore, RunSummary, StageModelRouting, StageModelSpec,
     audit_numbers, build_catalog, default_runs_dir, evaluate_contract,
 };
+use mosu_ai::{AiStore, MemoryCandidate};
 use mosu_analytics::{
     AnalyticsEngine, ExportFormat, HourBucket, KeywordCount, MonthBucket, OverviewStats,
     SentimentSummary, SessionRank, SourceDistribution, TimeDistribution, UserProfile,
@@ -38,6 +39,35 @@ use crate::views;
 
 /// Default page size for message stream pagination in Browse view.
 pub const DEFAULT_BROWSE_PAGE_SIZE: usize = 200;
+
+/// Native window roles. Dedicated workflows use independent windows while sharing
+/// one `MosuApp` state tree and one read-only index connection pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum WindowKind {
+    Main,
+    Chat,
+    Moments,
+    Analytics,
+    Agent,
+    CloneTwin,
+    Media,
+}
+
+impl WindowKind {
+    /// Stable window title fragment.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Main => "工作台",
+            Self::Chat => "聊天浏览",
+            Self::Moments => "朋友圈",
+            Self::Analytics => "数据分析",
+            Self::Agent => "IM 管家",
+            Self::CloneTwin => "克隆与分身",
+            Self::Media => "媒体查看",
+        }
+    }
+}
 
 /// Primary navigation tabs for the 11 native desktop views.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -107,6 +137,19 @@ impl NavTab {
             Self::Settings => "CF",
         }
     }
+
+    /// Dedicated window opened by this navigation entry, when applicable.
+    #[must_use]
+    pub const fn window_kind(self) -> Option<WindowKind> {
+        match self {
+            Self::Browse => Some(WindowKind::Chat),
+            Self::Moments => Some(WindowKind::Moments),
+            Self::Analytics => Some(WindowKind::Analytics),
+            Self::Agent => Some(WindowKind::Agent),
+            Self::BotChannel => Some(WindowKind::CloneTwin),
+            _ => None,
+        }
+    }
 }
 
 /// Cross-platform source filter chip selection.
@@ -116,6 +159,81 @@ pub enum SourceFilter {
     All,
     WeChat,
     QqNt,
+}
+
+/// Analytics scope selected in the dedicated analytics window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AnalyticsScope {
+    #[default]
+    Global,
+    Session,
+    Contact,
+}
+
+impl AnalyticsScope {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Global => "全库",
+            Self::Session => "单会话",
+            Self::Contact => "单联系人",
+        }
+    }
+}
+
+/// Message-type filter for analytics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AnalyticsKindFilter {
+    #[default]
+    All,
+    Text,
+    Media,
+}
+
+impl AnalyticsKindFilter {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部类型",
+            Self::Text => "仅文本",
+            Self::Media => "仅媒体",
+        }
+    }
+
+    #[must_use]
+    pub fn kinds(self) -> Vec<MessageKind> {
+        match self {
+            Self::All => Vec::new(),
+            Self::Text => vec![MessageKind::Text, MessageKind::Quote],
+            Self::Media => vec![
+                MessageKind::Image,
+                MessageKind::Voice,
+                MessageKind::Video,
+                MessageKind::File,
+                MessageKind::Emoticon,
+            ],
+        }
+    }
+}
+
+/// Visible permission selector at the lower-left of the Agent window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AgentPermissionMode {
+    AskEveryTime,
+    #[default]
+    SessionAllow,
+    FullAllow,
+}
+
+impl AgentPermissionMode {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::AskEveryTime => "逐次确认",
+            Self::SessionAllow => "本会话允许",
+            Self::FullAllow => "完全允许",
+        }
+    }
 }
 
 impl SourceFilter {
@@ -157,11 +275,38 @@ pub struct LoadedSnapshot {
     pub status_message: String,
 }
 
+/// Message selected for the reusable media-view window.
+#[derive(Debug, Clone)]
+pub struct MediaPreview {
+    pub message_id: String,
+    pub kind: MediaKind,
+    pub caption: String,
+}
+
 /// All Elm messages processed by [`MosuApp::update`].
 #[derive(Debug, Clone)]
 pub enum Message {
     // Navigation & global controls
+    ToggleLayoutContext,
+    PaneResized(iced::widget::pane_grid::ResizeEvent),
+    OpenCommand,
+    CloseCommand,
+    CommandFilterChanged(String),
+    ToggleReplyPanel,
+    ToggleMessageMenu,
+    ToggleAnalyticsFilters,
+    ToggleAgentRunDetails,
     SelectTab(NavTab),
+    OpenWindow(WindowKind),
+    WindowOpened {
+        kind: WindowKind,
+        id: window::Id,
+    },
+    WindowClosed(window::Id),
+    WindowResized {
+        id: window::Id,
+        size: iced::Size,
+    },
     ToggleTheme,
     ToggleDemoMode,
     ReloadData,
@@ -176,12 +321,38 @@ pub enum Message {
         source: SourceKind,
     },
     LoadMoreMessages,
+    JumpDateChanged(String),
+    JumpToDate,
     SessionMessagesLoaded(Box<backend::SessionMessagePage>),
     SessionMessagesLoadFailed(String),
     OpenSearchHit(Box<mosu_model::SearchHit>),
-    MediaLoaded { message_id: String, bytes: Vec<u8> },
-    MediaLoadFailed { message_id: String, error: String },
+    MediaLoaded {
+        message_id: String,
+        bytes: Vec<u8>,
+    },
+    MediaLoadFailed {
+        message_id: String,
+        error: String,
+    },
     BuiltinEmojisLoaded(Vec<(String, Result<Vec<u8>, String>)>),
+    SelectMessageContext(String),
+    ClearMessageContext,
+    ToggleMessageSelectionMode,
+    ToggleMessageSelected(String),
+    CopyMessage(String),
+    CopySelectedMessages,
+    ToggleSessionDetails,
+    OpenMediaPreview(String),
+    OpenMediaExternal(String),
+    MediaExternalOpened(Result<String, String>),
+    PlayVoice(String),
+    VoicePlayed(Result<u64, String>),
+    ReplyStyleChanged(String),
+    GenerateReplySuggestions,
+    ReplySuggestionsReady(Result<Vec<String>, String>),
+    UseReplySuggestion(String),
+    ReplyDraftChanged(String),
+    CopyReplyDraft,
 
     // Search view
     SearchInputChanged(String),
@@ -190,16 +361,46 @@ pub enum Message {
 
     // Analytics view
     ExportAnalytics(ExportFormat),
+    AnalyticsScopeChanged(AnalyticsScope),
+    AnalyticsSourceChanged(SourceFilter),
+    AnalyticsSessionChanged(String),
+    AnalyticsStartChanged(String),
+    AnalyticsEndChanged(String),
+    AnalyticsKindChanged(AnalyticsKindFilter),
+    RunAnalytics,
+    AnalyticsLoaded(Result<Box<backend::AnalyticsSnapshot>, String>),
+    SummarizeAnalytics,
+    AnalyticsSummaryReady(Result<String, String>),
 
     // IM Butler Agent view
     AgentQuestionChanged(String),
     AskAgent,
+    StopAgent,
+    AgentStreamUpdate(backend::AgentStreamUpdate),
     AgentCompleted(Result<Box<RunRecord>, String>),
     SqlInputChanged(String),
     ExecuteSql,
     SelectSqlPreset(String),
     LoadRunRecord(String),
     SimulateBranchTree,
+    AgentPermissionChanged(AgentPermissionMode),
+    AgentActionChannelChanged(backend::AgentActionChannel),
+    AgentActionMediaKindChanged(backend::AgentActionMediaKind),
+    AgentActionTargetChanged(String),
+    AgentActionTextChanged(String),
+    AgentActionMediaPathChanged(String),
+    OneBotUrlChanged(String),
+    OneBotTokenChanged(String),
+    PrepareAgentAction,
+    ConfirmAgentAction,
+    CancelAgentAction,
+    AgentActionCompleted(Result<String, String>),
+    MemoryInputChanged(String),
+    RefreshMemories,
+    AddMemoryCandidate,
+    ApproveMemory(i64),
+    DeleteMemoryCandidate(i64),
+    ClearMemories,
 
     // Digital Twin Bot & Channel view (strictly isolated from IM Butler)
     BotPersonaChanged(String),
@@ -209,6 +410,11 @@ pub enum Message {
     SendBotTestMessage,
     AskBotLive,
     BotLiveCompleted(Result<BotReply, String>),
+    CloneSessionChanged(String),
+    CloneStartChanged(String),
+    CloneEndChanged(String),
+    BuildCloneProfile,
+    CloneProfileReady(Result<backend::CloneProfileReport, String>),
     RefreshChannelStatus,
 
     // Data Center view (WeChat & QQ NT onboarding)
@@ -223,6 +429,8 @@ pub enum Message {
     InspectQqNtDb,
     SyncQqNt,
     SourceSynced(Result<SourceSyncResult, String>),
+    RebuildIndex,
+    IndexRebuilt(Result<backend::RebuildReport, String>),
 
     // Export Center view
     ExportSessionChanged(String),
@@ -237,6 +445,9 @@ pub enum Message {
     CollectModelChanged(String),
     WriteModelChanged(String),
     BotModelChanged(String),
+    ReplyModelChanged(String),
+    AnalyticsModelChanged(String),
+    CloneModelChanged(String),
     LlmBaseUrlChanged(String),
     LlmApiKeyChanged(String),
     LlmProtocolChanged(ApiProtocol),
@@ -251,7 +462,15 @@ pub enum Message {
 
 /// Root Iced 0.13 application state.
 pub struct MosuApp {
+    pub windows: HashMap<window::Id, WindowKind>,
     pub active_tab: NavTab,
+    pub layout: crate::views::layout::Workbench,
+    pub command_open: bool,
+    pub command_filter: String,
+    pub reply_panel_open: bool,
+    pub message_menu_open: bool,
+    pub analytics_filters_open: bool,
+    pub agent_run_details_open: bool,
     pub theme_mode: ThemeMode,
     pub demo_mode: bool,
 
@@ -277,6 +496,20 @@ pub struct MosuApp {
     pub session_messages_loading: bool,
     pub session_messages_error: Option<String>,
     pub highlighted_message_id: Option<String>,
+    pub jump_date_input: String,
+    pub selected_message_id: Option<String>,
+    pub message_selection_mode: bool,
+    pub selected_message_ids: HashSet<String>,
+    pub show_session_details: bool,
+    pub media_preview: Option<MediaPreview>,
+    pub media_external_status: Option<String>,
+    pub voice_playing_id: Option<String>,
+    pub voice_status: Option<String>,
+    pub reply_style: String,
+    pub reply_suggestions: Vec<String>,
+    pub reply_loading: bool,
+    pub reply_error: Option<String>,
+    pub reply_draft: String,
     pub image_cache: HashMap<String, iced::widget::image::Handle>,
     pub image_errors: HashMap<String, String>,
     pub media_loading: HashSet<String>,
@@ -297,12 +530,26 @@ pub struct MosuApp {
     pub sentiment_summary: SentimentSummary,
     pub user_profile: Option<UserProfile>,
     pub export_status: Option<String>,
+    pub analytics_scope: AnalyticsScope,
+    pub analytics_source: SourceFilter,
+    pub analytics_session_id: String,
+    pub analytics_start_date: String,
+    pub analytics_end_date: String,
+    pub analytics_kind_filter: AnalyticsKindFilter,
+    pub analytics_loading: bool,
+    pub analytics_error: Option<String>,
+    pub analytics_snapshot: Option<backend::AnalyticsSnapshot>,
+    pub analytics_ai_summary: Option<String>,
+    pub analytics_ai_loading: bool,
 
     // IM Butler Agent
     pub agent_question: String,
     pub agent_answer: String,
     pub agent_loading: bool,
     pub agent_error: Option<String>,
+    pub agent_stream_status: Option<String>,
+    pub agent_reasoning: String,
+    pub agent_abort: Option<tokio::task::AbortHandle>,
     pub sql_input: String,
     pub sql_result: Option<SqlQueryResult>,
     pub sql_error: Option<String>,
@@ -311,6 +558,23 @@ pub struct MosuApp {
     pub contract_report: Option<ContractReport>,
     pub run_summaries: Vec<RunSummary>,
     pub selected_run_id: Option<String>,
+    pub agent_permission_mode: AgentPermissionMode,
+    pub approved_action_scopes: HashSet<String>,
+    pub agent_action_channel: backend::AgentActionChannel,
+    pub agent_action_media_kind: backend::AgentActionMediaKind,
+    pub agent_action_target: String,
+    pub agent_action_text: String,
+    pub agent_action_media_path: String,
+    pub onebot_ws_url: String,
+    pub onebot_access_token: String,
+    pub onebot_self_id: String,
+    pub pending_agent_action: Option<backend::AgentActionRequest>,
+    pub agent_action_loading: bool,
+    pub agent_action_status: Option<String>,
+    pub agent_action_audit: Vec<String>,
+    pub memory_input: String,
+    pub memory_candidates: Vec<MemoryCandidate>,
+    pub memory_status: Option<String>,
 
     // Digital Twin Bot & Channel (isolated from IM Butler)
     pub bot_persona_id: String,
@@ -320,6 +584,12 @@ pub struct MosuApp {
     pub bot_chat_log: Vec<(String, String, bool)>,
     pub bot_loading: bool,
     pub bot_error: Option<String>,
+    pub clone_session_id: String,
+    pub clone_start_date: String,
+    pub clone_end_date: String,
+    pub clone_profile: Option<backend::CloneProfileReport>,
+    pub clone_loading: bool,
+    pub clone_error: Option<String>,
     pub ilink_alive: bool,
     pub ilink_heartbeat_path: String,
     pub dispatch_state: String,
@@ -337,6 +607,8 @@ pub struct MosuApp {
     pub qqnt_inspect_status: Option<String>,
     pub qqnt_syncing: bool,
     pub qqnt_sync_status: Option<String>,
+    pub index_rebuilding: bool,
+    pub index_rebuild_status: Option<String>,
 
     // Moments & Export Center
     pub moments: Vec<Moment>,
@@ -354,6 +626,9 @@ pub struct MosuApp {
     pub collect_model_input: String,
     pub write_model_input: String,
     pub bot_model_input: String,
+    pub reply_model_input: String,
+    pub analytics_model_input: String,
+    pub clone_model_input: String,
     pub llm_base_url: String,
     pub llm_api_key: String,
     pub llm_protocol: ApiProtocol,
@@ -369,13 +644,41 @@ impl Default for MosuApp {
     }
 }
 
+impl NavTab {
+    pub const fn command_icon(self) -> &'static str {
+        match self {
+            Self::Home => "home",
+            Self::Browse => "chat",
+            Self::Moments => "moments",
+            Self::Analytics => "analytics",
+            Self::Agent => "agent",
+            Self::DataCenter => "database",
+            Self::Search => "search",
+            Self::Settings => "settings",
+            Self::Export => "folder",
+            Self::BotChannel => "shield",
+            Self::Mcp => "command",
+        }
+    }
+    pub const fn context_hint(self) -> &'static str {
+        match self {
+            Self::Browse => "会话",
+            Self::Analytics => "洞察",
+            Self::Agent => "问答",
+            Self::DataCenter => "索引",
+            Self::Search => "全文",
+            _ => "",
+        }
+    }
+}
+
 impl MosuApp {
     /// Application bootstrap hook for `iced::application(...).run_with(MosuApp::boot)`.
     pub fn boot() -> (Self, Task<Message>) {
         let app = Self::default();
         let db_path = app.db_path.clone();
         let runs_dir = app.runs_dir.clone();
-        let task = Task::perform(
+        let load_task = Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || load_snapshot(&db_path, &runs_dir))
                     .await
@@ -385,7 +688,14 @@ impl MosuApp {
             },
             |snap| Message::DataLoaded(Box::new(snap)),
         );
-        (app, task)
+        let (main_id, main_task) = window::open(window_settings(WindowKind::Main));
+        let mut app = app;
+        app.windows.insert(main_id, WindowKind::Main);
+        let register = main_task.map(move |id| Message::WindowOpened {
+            kind: WindowKind::Main,
+            id,
+        });
+        (app, Task::batch([register, load_task]))
     }
 
     /// Creates an app instance pinned to explicit database and runs paths
@@ -398,6 +708,7 @@ impl MosuApp {
         let config_path = backend::default_config_path();
         let loaded_cfg = GuiConfig::load_from(&config_path).unwrap_or_default();
         let llm_cfg = loaded_cfg.llm.clone().unwrap_or_default();
+        let onebot_cfg = loaded_cfg.onebot.clone().unwrap_or_default();
 
         let start_tab = std::env::var("MOSU_GUI_START_TAB")
             .ok()
@@ -442,6 +753,18 @@ impl MosuApp {
             .bot_model
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| collect_model.clone());
+        let reply_model = llm_cfg
+            .reply_model
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| collect_model.clone());
+        let analytics_model = llm_cfg
+            .analytics_model
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| collect_model.clone());
+        let clone_model = llm_cfg
+            .clone_model
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| collect_model.clone());
 
         let model_catalog = if detected_models.is_empty() {
             build_default_model_catalog()
@@ -473,7 +796,11 @@ impl MosuApp {
         let export_dir_input = default_mosu_home().join("exports").display().to_string();
 
         let mut app = Self {
+            windows: HashMap::new(),
             active_tab: start_tab,
+            layout: crate::views::layout::Workbench::default(),
+            command_open: false, command_filter: String::new(), reply_panel_open: false,
+            message_menu_open: false, analytics_filters_open: true, agent_run_details_open: false,
             theme_mode: ThemeMode::Light,
             demo_mode,
             db_path,
@@ -485,7 +812,7 @@ impl MosuApp {
             session_filter: String::new(),
             sessions: snapshot.sessions,
             all_messages: snapshot.all_messages,
-            selected_session_id,
+            selected_session_id: selected_session_id.clone(),
             selected_session_source,
             message_page_limit: DEFAULT_BROWSE_PAGE_SIZE,
             show_empty_sessions: false,
@@ -494,6 +821,20 @@ impl MosuApp {
             session_messages_loading: false,
             session_messages_error: None,
             highlighted_message_id: None,
+            jump_date_input: Local::now().format("%Y-%m-%d").to_string(),
+            selected_message_id: None,
+            message_selection_mode: false,
+            selected_message_ids: HashSet::new(),
+            show_session_details: false,
+            media_preview: None,
+            media_external_status: None,
+            voice_playing_id: None,
+            voice_status: None,
+            reply_style: "自然".to_string(),
+            reply_suggestions: Vec::new(),
+            reply_loading: false,
+            reply_error: None,
+            reply_draft: String::new(),
             image_cache: HashMap::new(),
             image_errors: HashMap::new(),
             media_loading: HashSet::new(),
@@ -510,10 +851,24 @@ impl MosuApp {
             sentiment_summary: snapshot.sentiment_summary,
             user_profile: snapshot.user_profile,
             export_status: None,
+            analytics_scope: AnalyticsScope::Global,
+            analytics_source: SourceFilter::All,
+            analytics_session_id: selected_session_id.clone().unwrap_or_default(),
+            analytics_start_date: String::new(),
+            analytics_end_date: String::new(),
+            analytics_kind_filter: AnalyticsKindFilter::All,
+            analytics_loading: false,
+            analytics_error: None,
+            analytics_snapshot: None,
+            analytics_ai_summary: None,
+            analytics_ai_loading: false,
             agent_question: "帮我统计微信和 QQ NT 的消息分布，并分析深夜活跃规律".to_string(),
             agent_answer: "已完成全库只读核查：当前索引包含跨平台消息与会话，已通过数字出处审计与五环节契约校验。你可以在下方直接运行任意只读 SQL 查验原始数据。".to_string(),
             agent_loading: false,
             agent_error: None,
+            agent_stream_status: None,
+            agent_reasoning: String::new(),
+            agent_abort: None,
             sql_input: "SELECT source, COUNT(*) AS msg_count FROM unified_messages GROUP BY source ORDER BY msg_count DESC".to_string(),
             sql_result: None,
             sql_error: None,
@@ -522,6 +877,26 @@ impl MosuApp {
             contract_report: Some(contract_report),
             run_summaries: snapshot.run_summaries,
             selected_run_id: None,
+            agent_permission_mode: AgentPermissionMode::SessionAllow,
+            approved_action_scopes: HashSet::new(),
+            agent_action_channel: backend::AgentActionChannel::OneBotQq,
+            agent_action_media_kind: backend::AgentActionMediaKind::TextOnly,
+            agent_action_target: String::new(),
+            agent_action_text: String::new(),
+            agent_action_media_path: String::new(),
+            onebot_ws_url: onebot_cfg.ws_url,
+            onebot_access_token: onebot_cfg.access_token,
+            onebot_self_id: onebot_cfg.self_id,
+            pending_agent_action: None,
+            agent_action_loading: false,
+            agent_action_status: None,
+            agent_action_audit: Vec::new(),
+            memory_input: String::new(),
+            memory_candidates: AiStore::open(backend::mosu_home().join("ai.db"))
+                .ok()
+                .and_then(|store| store.list_memory_candidates(true).ok())
+                .unwrap_or_default(),
+            memory_status: None,
             bot_persona_id: "mimic".to_string(),
             bot_input: "今天加班到十点好累啊".to_string(),
             bot_draft_reply: "辛苦了 先喝口水歇会儿 明天再说".to_string(),
@@ -532,6 +907,12 @@ impl MosuApp {
             ],
             bot_loading: false,
             bot_error: None,
+            clone_session_id: selected_session_id.clone().unwrap_or_default(),
+            clone_start_date: String::new(),
+            clone_end_date: String::new(),
+            clone_profile: None,
+            clone_loading: false,
+            clone_error: None,
             ilink_alive,
             ilink_heartbeat_path: ilink_hb.display().to_string(),
             dispatch_state: "Idle".to_string(),
@@ -550,6 +931,8 @@ impl MosuApp {
             qqnt_inspect_status: None,
             qqnt_syncing: false,
             qqnt_sync_status: None,
+            index_rebuilding: false,
+            index_rebuild_status: None,
             moments: snapshot.moments,
             export_session_id: "__all__".to_string(),
             export_format: ExportFormat::Html,
@@ -563,6 +946,9 @@ impl MosuApp {
             collect_model_input: collect_model,
             write_model_input: write_model,
             bot_model_input: bot_model,
+            reply_model_input: reply_model,
+            analytics_model_input: analytics_model,
+            clone_model_input: clone_model,
             llm_base_url,
             llm_api_key,
             llm_protocol,
@@ -577,39 +963,133 @@ impl MosuApp {
         app
     }
 
-    /// Window title callback for `iced::application`.
+    /// Resolves the role for an Iced window. Unknown ids are treated as the main
+    /// window for deterministic headless tests and the first-open event race.
     #[must_use]
-    pub fn title(&self) -> String {
+    pub fn window_kind(&self, id: window::Id) -> WindowKind {
+        self.windows.get(&id).copied().unwrap_or(WindowKind::Main)
+    }
+
+    /// Window title callback for `iced::daemon`.
+    #[must_use]
+    pub fn title(&self, id: window::Id) -> String {
         let suffix = if self.demo_mode {
             " [演示脱敏]"
         } else {
             ""
         };
-        format!(
-            "Mosu · 跨平台聊天数据工作台 — {}{}",
-            self.active_tab.label(),
-            suffix
-        )
+        let kind = self.window_kind(id);
+        if kind == WindowKind::Main {
+            format!(
+                "Mosu · 跨平台聊天数据工作台 — {}{}",
+                self.active_tab.label(),
+                suffix
+            )
+        } else {
+            format!("Mosu · {}{}", kind.label(), suffix)
+        }
     }
 
-    /// Theme callback for `iced::application`.
+    /// Theme callback for `iced::daemon`.
     #[must_use]
-    pub fn theme(&self) -> Theme {
+    pub fn theme(&self, _id: window::Id) -> Theme {
         self.theme_mode.to_iced_theme()
     }
 
-    /// Elm view callback for `iced::application`.
+    /// Elm view callback for `iced::daemon`.
     #[must_use]
-    pub fn view(&self) -> Element<'_, Message> {
-        views::view(self)
+    pub fn view(&self, id: window::Id) -> Element<'_, Message> {
+        views::window_view(self, self.window_kind(id))
+    }
+
+    /// Subscription used to retire closed-window ids and keep the registry clean.
+    pub fn subscription(&self) -> iced::Subscription<Message> {
+        iced::Subscription::batch([
+            window::close_events().map(Message::WindowClosed),
+            window::resize_events().map(|(id, size)| Message::WindowResized { id, size }),
+            iced::event::listen_with(MosuApp::on_event),
+        ])
+    }
+
+    pub fn command_target(&self) -> NavTab {
+        let filter = self.command_filter.to_lowercase();
+        NavTab::ALL
+            .into_iter()
+            .find(|tab| {
+                tab.label().to_lowercase().contains(&filter) || tab.command_icon().contains(&filter)
+            })
+            .unwrap_or(self.active_tab)
+    }
+
+    fn on_event(
+        event: iced::Event,
+        _status: iced::event::Status,
+        _window: window::Id,
+    ) -> Option<Message> {
+        let iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, .. }) = event
+        else {
+            return None;
+        };
+        if (modifiers.control() || modifiers.command())
+            && matches!(&key, iced::keyboard::Key::Character(text) if text.eq_ignore_ascii_case("k"))
+        {
+            Some(Message::OpenCommand)
+        } else if matches!(
+            key,
+            iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape)
+        ) {
+            Some(Message::CloseCommand)
+        } else {
+            None
+        }
     }
 
     /// Elm update loop handling all UI interactions and async tasks.
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::ToggleLayoutContext => self.layout.toggle_context(),
+            Message::PaneResized(event) => self.layout.resized(event),
+            Message::OpenCommand => {
+                self.command_open = true;
+                self.command_filter.clear();
+                return iced::widget::text_input::focus(iced::widget::text_input::Id::new(
+                    "mosu-command",
+                ));
+            }
+            Message::CloseCommand => {
+                self.command_open = false;
+                self.command_filter.clear();
+            }
+            Message::CommandFilterChanged(value) => self.command_filter = value,
+            Message::ToggleReplyPanel => self.reply_panel_open = !self.reply_panel_open,
+            Message::ToggleMessageMenu => self.message_menu_open = !self.message_menu_open,
+            Message::ToggleAnalyticsFilters => {
+                self.analytics_filters_open = !self.analytics_filters_open
+            }
+            Message::ToggleAgentRunDetails => {
+                self.agent_run_details_open = !self.agent_run_details_open
+            }
             Message::SelectTab(tab) => {
+                self.command_open = false;
+                self.message_menu_open = false;
                 self.active_tab = tab;
             }
+            Message::OpenWindow(kind) => {
+                return self.open_window(kind);
+            }
+            Message::WindowOpened { kind, id } => {
+                self.windows.entry(id).or_insert(kind);
+            }
+            Message::WindowClosed(id) => {
+                let closed = self.windows.remove(&id);
+                if closed == Some(WindowKind::Main) {
+                    return iced::exit();
+                }
+            }
+            Message::WindowResized { id, size } if self.window_kind(id) == WindowKind::Main => {
+                self.layout.set_viewport((size.width - 56.0).max(640.0));
+            }
+            Message::WindowResized { .. } => {}
             Message::ToggleTheme => {
                 self.theme_mode.toggle();
             }
@@ -630,9 +1110,10 @@ impl MosuApp {
             }
             Message::DataLoaded(snap) => {
                 self.apply_snapshot(*snap);
-                if let (Some(session_id), Some(source)) =
-                    (self.selected_session_id.clone(), self.selected_session_source)
-                {
+                if let (Some(session_id), Some(source)) = (
+                    self.selected_session_id.clone(),
+                    self.selected_session_source,
+                ) {
                     self.session_messages_loading = true;
                     return load_session_page_task(
                         &self.db_path,
@@ -702,10 +1183,7 @@ impl MosuApp {
                     }
                 }
             }
-            Message::SelectSession {
-                session_id,
-                source,
-            } => {
+            Message::SelectSession { session_id, source } => {
                 self.selected_session_id = Some(session_id.clone());
                 self.selected_session_source = Some(source);
                 self.message_page_limit = DEFAULT_BROWSE_PAGE_SIZE;
@@ -728,15 +1206,15 @@ impl MosuApp {
                     return Task::none();
                 };
                 if self.session_messages_loading
-                    || self.session_messages.len() >= self.session_message_total
+                    || self.message_page_limit >= self.session_message_total
                 {
                     return Task::none();
                 }
                 self.session_messages_loading = true;
+                let offset = self.message_page_limit;
                 self.message_page_limit = self
                     .message_page_limit
                     .saturating_add(DEFAULT_BROWSE_PAGE_SIZE);
-                let offset = self.session_messages.len();
                 return load_session_page_task(
                     &self.db_path,
                     session_id,
@@ -744,6 +1222,55 @@ impl MosuApp {
                     offset,
                     DEFAULT_BROWSE_PAGE_SIZE,
                     backend::SessionPageKind::Older,
+                );
+            }
+            Message::JumpDateChanged(value) => {
+                self.jump_date_input = value;
+            }
+            Message::JumpToDate => {
+                let (Some(session_id), Some(source)) = (
+                    self.selected_session_id.clone(),
+                    self.selected_session_source,
+                ) else {
+                    return Task::none();
+                };
+                let Ok(date) =
+                    chrono::NaiveDate::parse_from_str(self.jump_date_input.trim(), "%Y-%m-%d")
+                else {
+                    self.session_messages_error =
+                        Some("日期格式无效，请使用 YYYY-MM-DD".to_string());
+                    return Task::none();
+                };
+                let Some(start) = date.and_hms_opt(0, 0, 0) else {
+                    return Task::none();
+                };
+                let Some(end) = (date + chrono::Duration::days(1)).and_hms_opt(0, 0, 0) else {
+                    return Task::none();
+                };
+                let (Some(start), Some(end)) = (
+                    Local.from_local_datetime(&start).single(),
+                    Local.from_local_datetime(&end).single(),
+                ) else {
+                    self.session_messages_error = Some("本地时区无法解析该日期".to_string());
+                    return Task::none();
+                };
+                self.session_messages_loading = true;
+                self.session_messages_error = None;
+                self.message_page_limit = DEFAULT_BROWSE_PAGE_SIZE;
+                let db_path = self.db_path.clone();
+                return Task::perform(
+                    backend::load_session_date_async(
+                        db_path,
+                        session_id,
+                        source,
+                        start.timestamp_millis(),
+                        end.timestamp_millis(),
+                        DEFAULT_BROWSE_PAGE_SIZE,
+                    ),
+                    |result| match result {
+                        Ok(page) => Message::SessionMessagesLoaded(Box::new(page)),
+                        Err(error) => Message::SessionMessagesLoadFailed(error),
+                    },
                 );
             }
             Message::SessionMessagesLoaded(page) => {
@@ -762,6 +1289,9 @@ impl MosuApp {
                         merged.extend(std::mem::take(&mut self.session_messages));
                         let mut seen = HashSet::new();
                         merged.retain(|m| seen.insert(m.id.clone()));
+                        if merged.len() > 600 {
+                            merged.truncate(600);
+                        }
                         self.session_messages = merged;
                     }
                     backend::SessionPageKind::Latest | backend::SessionPageKind::Context => {
@@ -819,6 +1349,179 @@ impl MosuApp {
                     }
                 }
             }
+            Message::SelectMessageContext(message_id) => {
+                self.selected_message_id = Some(message_id);
+                self.show_session_details = true;
+            }
+            Message::ClearMessageContext => {
+                self.selected_message_id = None;
+            }
+            Message::ToggleMessageSelectionMode => {
+                self.message_selection_mode = !self.message_selection_mode;
+                if !self.message_selection_mode {
+                    self.selected_message_ids.clear();
+                }
+            }
+            Message::ToggleMessageSelected(message_id) => {
+                if !self.selected_message_ids.remove(&message_id) {
+                    self.selected_message_ids.insert(message_id);
+                }
+            }
+            Message::CopyMessage(message_id) => {
+                if let Some(message) = self.session_messages.iter().find(|m| m.id == message_id) {
+                    self.status_banner = Some("消息正文已复制".to_string());
+                    return iced::clipboard::write(message.content.clone());
+                }
+            }
+            Message::CopySelectedMessages => {
+                if self.selected_message_ids.is_empty() {
+                    self.status_banner = Some("请先勾选需要复制的消息".to_string());
+                    return Task::none();
+                }
+                let text = self
+                    .session_messages
+                    .iter()
+                    .filter(|m| self.selected_message_ids.contains(&m.id))
+                    .map(|m| {
+                        format!(
+                            "{} {}: {}",
+                            format_timestamp_ms(m.timestamp_ms),
+                            m.sender_name,
+                            m.content
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                self.status_banner =
+                    Some(format!("已复制 {} 条消息", self.selected_message_ids.len()));
+                return iced::clipboard::write(text);
+            }
+            Message::ToggleSessionDetails => {
+                self.show_session_details = !self.show_session_details;
+            }
+            Message::OpenMediaPreview(message_id) => {
+                let Some(message) = self.session_messages.iter().find(|m| m.id == message_id)
+                else {
+                    return Task::none();
+                };
+                let Some(media) = message.media.as_ref() else {
+                    return Task::none();
+                };
+                self.media_preview = Some(MediaPreview {
+                    message_id,
+                    kind: media.kind,
+                    caption: message.content.clone(),
+                });
+                return self.open_window(WindowKind::Media);
+            }
+            Message::OpenMediaExternal(message_id) => {
+                let Some(message) = self.session_messages.iter().find(|m| m.id == message_id)
+                else {
+                    return Task::none();
+                };
+                let Some(media) = message.media.clone() else {
+                    self.media_external_status = Some("该消息没有可打开的媒体引用".to_string());
+                    return Task::none();
+                };
+                self.media_external_status = Some("正在解密并交给系统媒体播放器...".to_string());
+                return Task::perform(
+                    backend::open_media_external_async(message.source, media, message.id.clone()),
+                    Message::MediaExternalOpened,
+                );
+            }
+            Message::MediaExternalOpened(result) => {
+                self.media_external_status = Some(match result {
+                    Ok(path) => format!("已交给系统打开: {path}"),
+                    Err(error) => format!("系统打开失败: {error}"),
+                });
+            }
+            Message::PlayVoice(message_id) => {
+                let Some(message) = self.session_messages.iter().find(|m| m.id == message_id)
+                else {
+                    return Task::none();
+                };
+                let Some(media) = message.media.clone() else {
+                    return Task::none();
+                };
+                let source = message.source;
+                self.voice_playing_id = Some(message_id);
+                self.voice_status = Some("正在解码 SILK 语音…".to_string());
+                return Task::perform(
+                    backend::play_voice_message_async(source, media),
+                    Message::VoicePlayed,
+                );
+            }
+            Message::VoicePlayed(result) => {
+                self.voice_playing_id = None;
+                match result {
+                    Ok(duration_ms) => {
+                        self.voice_status = Some(format!("语音播放完成（{duration_ms} ms）"));
+                    }
+                    Err(error) => {
+                        self.voice_status = Some(format!("语音播放失败: {error}"));
+                    }
+                }
+            }
+            Message::ReplyStyleChanged(style) => {
+                self.reply_style = style;
+            }
+            Message::GenerateReplySuggestions => {
+                let (Some(session_id), Some(source)) = (
+                    self.selected_session_id.clone(),
+                    self.selected_session_source,
+                ) else {
+                    self.reply_error = Some("请先选择一个会话。".to_string());
+                    return Task::none();
+                };
+                if self.reply_loading {
+                    return Task::none();
+                }
+                self.reply_loading = true;
+                self.reply_error = None;
+                return Task::perform(
+                    backend::suggest_replies_async(
+                        self.db_path.clone(),
+                        session_id,
+                        source,
+                        self.selected_message_id.clone(),
+                        self.reply_style.clone(),
+                        self.llm_base_url.clone(),
+                        self.llm_api_key.clone(),
+                        self.reply_model_input.clone(),
+                        self.llm_protocol,
+                    ),
+                    Message::ReplySuggestionsReady,
+                );
+            }
+            Message::ReplySuggestionsReady(result) => {
+                self.reply_loading = false;
+                match result {
+                    Ok(suggestions) => {
+                        self.reply_error = None;
+                        self.reply_suggestions = suggestions;
+                    }
+                    Err(error) => {
+                        self.reply_suggestions.clear();
+                        self.reply_error = Some(error);
+                    }
+                }
+            }
+            Message::UseReplySuggestion(suggestion) => {
+                self.reply_draft = suggestion.clone();
+                self.reply_panel_open = false;
+                self.status_banner = Some("AI 回复草稿已填入，不会自动发送".to_string());
+            }
+            Message::ReplyDraftChanged(value) => {
+                self.reply_draft = value;
+            }
+            Message::CopyReplyDraft => {
+                if self.reply_draft.trim().is_empty() {
+                    self.status_banner = Some("回复草稿为空".to_string());
+                    return Task::none();
+                }
+                self.status_banner = Some("回复草稿已复制".to_string());
+                return iced::clipboard::write(self.reply_draft.clone());
+            }
             Message::SearchInputChanged(q) => {
                 self.search_query = q;
             }
@@ -834,12 +1537,134 @@ impl MosuApp {
             Message::ExportAnalytics(format) => {
                 self.execute_export(format);
             }
+            Message::AnalyticsScopeChanged(scope) => {
+                self.analytics_scope = scope;
+            }
+            Message::AnalyticsSourceChanged(source) => {
+                self.analytics_source = source;
+            }
+            Message::AnalyticsSessionChanged(session_id) => {
+                self.analytics_session_id = session_id;
+            }
+            Message::AnalyticsStartChanged(value) => {
+                self.analytics_start_date = value;
+            }
+            Message::AnalyticsEndChanged(value) => {
+                self.analytics_end_date = value;
+            }
+            Message::AnalyticsKindChanged(kind) => {
+                self.analytics_kind_filter = kind;
+            }
+            Message::RunAnalytics => {
+                let (start_ts_ms, end_ts_ms) = match analytics_date_bounds(
+                    &self.analytics_start_date,
+                    &self.analytics_end_date,
+                ) {
+                    Ok(bounds) => bounds,
+                    Err(error) => {
+                        self.analytics_error = Some(error);
+                        return Task::none();
+                    }
+                };
+                let session_id = if self.analytics_scope == AnalyticsScope::Global {
+                    None
+                } else if self.analytics_session_id.trim().is_empty() {
+                    self.analytics_error =
+                        Some("单会话/单联系人分析需要选择具体会话。".to_string());
+                    return Task::none();
+                } else {
+                    Some(self.analytics_session_id.trim().to_string())
+                };
+                self.analytics_loading = true;
+                self.analytics_error = None;
+                self.analytics_ai_summary = None;
+                return Task::perform(
+                    backend::compute_analytics_async(
+                        self.db_path.clone(),
+                        self.analytics_source.as_source_kind(),
+                        session_id,
+                        start_ts_ms,
+                        end_ts_ms,
+                        self.analytics_kind_filter.kinds(),
+                    ),
+                    |result| Message::AnalyticsLoaded(result.map(Box::new)),
+                );
+            }
+            Message::AnalyticsLoaded(result) => {
+                self.analytics_loading = false;
+                match result {
+                    Ok(snapshot) => {
+                        self.analytics_error = None;
+                        self.time_distribution = snapshot.time_distribution.clone();
+                        self.top_sessions = snapshot.top_sessions.clone();
+                        self.top_keywords = snapshot.top_keywords.clone();
+                        self.sentiment_summary = snapshot.sentiment_summary.clone();
+                        self.user_profile = snapshot.user_profile.clone();
+                        self.analytics_snapshot = Some(*snapshot);
+                    }
+                    Err(error) => {
+                        self.analytics_error = Some(error);
+                    }
+                }
+            }
+            Message::SummarizeAnalytics => {
+                let Some(snapshot) = self.analytics_snapshot.clone() else {
+                    self.analytics_error = Some("请先运行一次分析过滤。".to_string());
+                    return Task::none();
+                };
+                self.analytics_ai_loading = true;
+                self.analytics_error = None;
+                let scope_label = format!(
+                    "{} · {} · 日期 {}~{} · {}",
+                    self.analytics_scope.label(),
+                    self.analytics_source.label(),
+                    if self.analytics_start_date.trim().is_empty() {
+                        "不限"
+                    } else {
+                        self.analytics_start_date.trim()
+                    },
+                    if self.analytics_end_date.trim().is_empty() {
+                        "不限"
+                    } else {
+                        self.analytics_end_date.trim()
+                    },
+                    self.analytics_kind_filter.label()
+                );
+                return Task::perform(
+                    backend::summarize_analytics_async(
+                        self.llm_base_url.clone(),
+                        self.llm_api_key.clone(),
+                        self.analytics_model_input.clone(),
+                        self.llm_protocol,
+                        snapshot,
+                        scope_label,
+                    ),
+                    Message::AnalyticsSummaryReady,
+                );
+            }
+            Message::AnalyticsSummaryReady(result) => {
+                self.analytics_ai_loading = false;
+                match result {
+                    Ok(summary) => {
+                        self.analytics_ai_summary = Some(summary);
+                    }
+                    Err(error) => {
+                        self.analytics_error = Some(error);
+                    }
+                }
+            }
             Message::AgentQuestionChanged(q) => {
                 self.agent_question = q;
             }
             Message::AskAgent => {
+                if let Some(handle) = self.agent_abort.take() {
+                    handle.abort();
+                }
                 self.agent_loading = true;
                 self.agent_error = None;
+                self.agent_stream_status = Some("正在启动取证 Agent...".to_string());
+                self.agent_answer.clear();
+                self.agent_reasoning.clear();
                 let db_path = self.db_path.clone();
                 let runs_dir = self.runs_dir.clone();
                 let base_url = self.llm_base_url.clone();
@@ -847,19 +1672,81 @@ impl MosuApp {
                 let collect_model = self.collect_model_input.clone();
                 let write_model = self.write_model_input.clone();
                 let question = self.agent_question.clone();
-                return Task::perform(
-                    backend::ask_agent_live_async(
+                let protocol = self.llm_protocol;
+                let (update_tx, update_rx) = tokio::sync::mpsc::unbounded_channel();
+                let handle = tokio::spawn(async move {
+                    backend::stream_agent_ask(
                         db_path,
                         runs_dir,
                         base_url,
                         api_key,
                         collect_model,
                         write_model,
+                        protocol,
                         question,
-                    ),
-                    |res| Message::AgentCompleted(res.map(Box::new)),
-                );
+                        update_tx,
+                    )
+                    .await;
+                });
+                self.agent_abort = Some(handle.abort_handle());
+                let stream = futures_util::stream::unfold(update_rx, |mut rx| async move {
+                    rx.recv()
+                        .await
+                        .map(|update| (Message::AgentStreamUpdate(update), rx))
+                });
+                return Task::stream(stream);
             }
+            Message::StopAgent => {
+                if let Some(handle) = self.agent_abort.take() {
+                    handle.abort();
+                }
+                self.agent_loading = false;
+                self.agent_stream_status = Some("已停止生成".to_string());
+            }
+            Message::AgentStreamUpdate(update) => match update {
+                backend::AgentStreamUpdate::TextDelta(delta) => {
+                    self.agent_answer.push_str(&delta);
+                }
+                backend::AgentStreamUpdate::ReasoningDelta(delta) => {
+                    self.agent_reasoning.push_str(&delta);
+                }
+                backend::AgentStreamUpdate::Progress(progress) => {
+                    self.agent_stream_status = Some(progress);
+                }
+                backend::AgentStreamUpdate::Completed(result) => {
+                    self.agent_abort = None;
+                    self.agent_loading = false;
+                    self.agent_stream_status = Some("Agent 运行结束".to_string());
+                    match *result {
+                        Ok(record) => {
+                            self.agent_error = None;
+                            let candidate = format!(
+                                "问题: {}\n结论: {}",
+                                record.question,
+                                record.answer.chars().take(800).collect::<String>()
+                            );
+                            if let Ok(store) = AiStore::open(backend::mosu_home().join("ai.db")) {
+                                let _ = store.add_memory_candidate(
+                                    "agent-main",
+                                    &candidate,
+                                    "agent-auto",
+                                );
+                            }
+                            self.apply_run_record(record);
+                            self.run_summaries =
+                                RunStore::new(&self.runs_dir).list(20).unwrap_or_default();
+                            if let Ok(store) = AiStore::open(backend::mosu_home().join("ai.db"))
+                                && let Ok(candidates) = store.list_memory_candidates(true)
+                            {
+                                self.memory_candidates = candidates;
+                            }
+                        }
+                        Err(error) => {
+                            self.agent_error = Some(error);
+                        }
+                    }
+                }
+            },
             Message::AgentCompleted(res) => {
                 self.agent_loading = false;
                 match res {
@@ -893,6 +1780,194 @@ impl MosuApp {
                 self.number_audit = audit;
                 self.contract_report = Some(contract);
             }
+            Message::AgentPermissionChanged(mode) => {
+                self.agent_permission_mode = mode;
+                self.agent_action_status = Some(format!(
+                    "权限已切换为「{}」；聊天发送不会写入统一消息索引。",
+                    mode.label()
+                ));
+            }
+            Message::AgentActionChannelChanged(channel) => {
+                self.agent_action_channel = channel;
+                self.pending_agent_action = None;
+            }
+            Message::AgentActionMediaKindChanged(kind) => {
+                self.agent_action_media_kind = kind;
+                self.pending_agent_action = None;
+            }
+            Message::AgentActionTargetChanged(value) => {
+                self.agent_action_target = value;
+                self.pending_agent_action = None;
+            }
+            Message::AgentActionTextChanged(value) => {
+                self.agent_action_text = value;
+                self.pending_agent_action = None;
+            }
+            Message::AgentActionMediaPathChanged(value) => {
+                self.agent_action_media_path = value;
+                self.pending_agent_action = None;
+            }
+            Message::OneBotUrlChanged(value) => {
+                self.onebot_ws_url = value;
+            }
+            Message::OneBotTokenChanged(value) => {
+                self.onebot_access_token = value;
+            }
+            Message::PrepareAgentAction => {
+                if self.agent_action_loading {
+                    return Task::none();
+                }
+                let request = backend::AgentActionRequest {
+                    channel: self.agent_action_channel,
+                    target: self.agent_action_target.clone(),
+                    text: self.agent_action_text.clone(),
+                    media_path: non_empty_opt(&self.agent_action_media_path),
+                    media_kind: self.agent_action_media_kind,
+                    onebot: backend::GuiOneBotConfig {
+                        ws_url: self.onebot_ws_url.clone(),
+                        access_token: self.onebot_access_token.clone(),
+                        self_id: self.onebot_self_id.clone(),
+                    },
+                    state_dir: default_mosu_home().join("ilink"),
+                };
+                if request.target.trim().is_empty() {
+                    self.agent_action_status = Some("请填写动作目标。".to_string());
+                    return Task::none();
+                }
+                let scope = agent_action_scope(&request);
+                let approved = self.agent_permission_mode == AgentPermissionMode::FullAllow
+                    || (self.agent_permission_mode == AgentPermissionMode::SessionAllow
+                        && self.approved_action_scopes.contains(&scope));
+                if approved {
+                    return self.execute_agent_action(request);
+                }
+                let media = request
+                    .media_path
+                    .as_deref()
+                    .map(|path| {
+                        let size = std::fs::metadata(path)
+                            .map(|meta| format!("{} bytes", meta.len()))
+                            .unwrap_or_else(|_| "文件不可读".to_string());
+                        format!(" · {} {}", request.media_kind.label(), size)
+                    })
+                    .unwrap_or_default();
+                self.agent_action_status = Some(format!(
+                    "待确认: {} → {}{} · 正文 {} 字。确认后才会执行。",
+                    request.channel.label(),
+                    request.target,
+                    media,
+                    request.text.chars().count()
+                ));
+                self.pending_agent_action = Some(request);
+            }
+            Message::ConfirmAgentAction => {
+                let Some(request) = self.pending_agent_action.take() else {
+                    return Task::none();
+                };
+                let scope = agent_action_scope(&request);
+                self.approved_action_scopes.insert(scope);
+                return self.execute_agent_action(request);
+            }
+            Message::CancelAgentAction => {
+                self.pending_agent_action = None;
+                self.agent_action_status = Some("动作已取消。".to_string());
+            }
+            Message::AgentActionCompleted(result) => {
+                self.agent_action_loading = false;
+                match result {
+                    Ok(message) => {
+                        self.agent_action_status = Some(message.clone());
+                        self.agent_action_audit.push(format!(
+                            "{} · {}",
+                            Local::now().format("%Y-%m-%d %H:%M:%S"),
+                            message
+                        ));
+                    }
+                    Err(error) => {
+                        self.agent_action_status = Some(format!("动作失败: {error}"));
+                        self.agent_action_audit.push(format!(
+                            "{} · 失败: {}",
+                            Local::now().format("%Y-%m-%d %H:%M:%S"),
+                            error
+                        ));
+                    }
+                }
+            }
+            Message::MemoryInputChanged(value) => {
+                self.memory_input = value;
+            }
+            Message::RefreshMemories => {
+                match AiStore::open(backend::mosu_home().join("ai.db"))
+                    .and_then(|store| store.list_memory_candidates(true))
+                {
+                    Ok(candidates) => {
+                        self.memory_candidates = candidates;
+                        self.memory_status = Some("记忆列表已刷新".to_string());
+                    }
+                    Err(error) => {
+                        self.memory_status = Some(format!("刷新记忆失败: {error}"));
+                    }
+                }
+            }
+            Message::AddMemoryCandidate => {
+                let content = self.memory_input.trim();
+                if content.is_empty() {
+                    self.memory_status = Some("记忆候选不能为空".to_string());
+                    return Task::none();
+                }
+                match AiStore::open(backend::mosu_home().join("ai.db"))
+                    .and_then(|store| store.add_memory_candidate("agent-main", content, "manual"))
+                {
+                    Ok(_) => {
+                        self.memory_input.clear();
+                        self.memory_status =
+                            Some("候选记忆已保存，需确认后才会进入长期记忆".to_string());
+                        let _ = self.update(Message::RefreshMemories);
+                    }
+                    Err(error) => {
+                        self.memory_status = Some(format!("保存候选记忆失败: {error}"));
+                    }
+                }
+            }
+            Message::ApproveMemory(id) => {
+                match AiStore::open(backend::mosu_home().join("ai.db"))
+                    .and_then(|store| store.approve_memory(id))
+                {
+                    Ok(()) => {
+                        self.memory_status = Some("记忆候选已确认并写入长期记忆".to_string());
+                        let _ = self.update(Message::RefreshMemories);
+                    }
+                    Err(error) => {
+                        self.memory_status = Some(format!("确认记忆失败: {error}"));
+                    }
+                }
+            }
+            Message::DeleteMemoryCandidate(id) => {
+                match AiStore::open(backend::mosu_home().join("ai.db"))
+                    .and_then(|store| store.delete_memory_candidate(id))
+                {
+                    Ok(()) => {
+                        self.memory_status = Some("记忆候选已删除".to_string());
+                        let _ = self.update(Message::RefreshMemories);
+                    }
+                    Err(error) => {
+                        self.memory_status = Some(format!("删除记忆失败: {error}"));
+                    }
+                }
+            }
+            Message::ClearMemories => {
+                match AiStore::open(backend::mosu_home().join("ai.db"))
+                    .and_then(|store| store.clear_memories())
+                {
+                    Ok(()) => {
+                        self.memory_candidates.clear();
+                        self.memory_status = Some("全部长期记忆与候选已清空".to_string());
+                    }
+                    Err(error) => {
+                        self.memory_status = Some(format!("清空记忆失败: {error}"));
+                    }
+                }
+            }
             Message::BotPersonaChanged(id) => {
                 self.bot_persona_id = id;
                 self.run_bot_style_check();
@@ -916,10 +1991,13 @@ impl MosuApp {
                 let base_url = self.llm_base_url.clone();
                 let api_key = self.llm_api_key.clone();
                 let model = self.bot_model_input.clone();
+                let protocol = self.llm_protocol;
                 let persona_id = self.bot_persona_id.clone();
                 let query = self.bot_input.clone();
                 return Task::perform(
-                    backend::chat_bot_live_async(base_url, api_key, model, persona_id, query),
+                    backend::chat_bot_live_async(
+                        base_url, api_key, model, protocol, persona_id, query,
+                    ),
                     Message::BotLiveCompleted,
                 );
             }
@@ -947,6 +2025,71 @@ impl MosuApp {
                     }
                     Err(err) => {
                         self.bot_error = Some(err);
+                    }
+                }
+            }
+            Message::CloneSessionChanged(value) => {
+                self.clone_session_id = value;
+            }
+            Message::CloneStartChanged(value) => {
+                self.clone_start_date = value;
+            }
+            Message::CloneEndChanged(value) => {
+                self.clone_end_date = value;
+            }
+            Message::BuildCloneProfile => {
+                if self.clone_loading {
+                    return Task::none();
+                }
+                let session_id = self.clone_session_id.trim().to_string();
+                if session_id.is_empty() {
+                    self.clone_error = Some("请填写要克隆的会话 ID。".to_string());
+                    return Task::none();
+                }
+                let Some(session) = self
+                    .sessions
+                    .iter()
+                    .find(|session| session.id == session_id)
+                else {
+                    self.clone_error = Some("会话 ID 不在当前索引中。".to_string());
+                    return Task::none();
+                };
+                let source = session.source;
+                let (start_ts_ms, end_ts_ms) =
+                    match analytics_date_bounds(&self.clone_start_date, &self.clone_end_date) {
+                        Ok(bounds) => bounds,
+                        Err(error) => {
+                            self.clone_error = Some(error);
+                            return Task::none();
+                        }
+                    };
+                self.clone_loading = true;
+                self.clone_error = None;
+                return Task::perform(
+                    backend::build_clone_profile_async(
+                        self.db_path.clone(),
+                        session_id,
+                        source,
+                        start_ts_ms,
+                        end_ts_ms,
+                        self.llm_base_url.clone(),
+                        self.llm_api_key.clone(),
+                        self.clone_model_input.clone(),
+                        self.llm_protocol,
+                    ),
+                    Message::CloneProfileReady,
+                );
+            }
+            Message::CloneProfileReady(result) => {
+                self.clone_loading = false;
+                match result {
+                    Ok(profile) => {
+                        self.clone_error = None;
+                        self.clone_profile = Some(profile);
+                    }
+                    Err(error) => {
+                        self.clone_profile = None;
+                        self.clone_error = Some(error);
                     }
                 }
             }
@@ -1072,6 +2215,63 @@ impl MosuApp {
                     }
                 }
             }
+            Message::RebuildIndex => {
+                if self.index_rebuilding || self.wechat_syncing || self.qqnt_syncing {
+                    return Task::none();
+                }
+                self.index_rebuilding = true;
+                self.index_rebuild_status =
+                    Some("正在构建临时索引并校验 XML 泄露、消息与会话计数...".to_string());
+                return Task::perform(
+                    backend::rebuild_index_async(
+                        self.wechat_data_path.clone(),
+                        self.wechat_key_input.clone(),
+                        self.wechat_img_key_input.clone(),
+                        self.qqnt_data_path.clone(),
+                        self.qqnt_key_input.clone(),
+                        self.db_path.clone(),
+                    ),
+                    Message::IndexRebuilt,
+                );
+            }
+            Message::IndexRebuilt(res) => {
+                self.index_rebuilding = false;
+                match res {
+                    Ok(report) => {
+                        self.index_rebuild_status = Some(format!(
+                            "重建完成: 消息 {} · 会话 {} · 联系人 {} · XML 泄露 {} · 空发送者 {} · 备份 {}",
+                            report.messages,
+                            report.sessions,
+                            report.contacts,
+                            report.xml_leaks,
+                            report.empty_senders,
+                            report
+                                .backup_path
+                                .as_ref()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_else(|| "无（首次创建）".to_string())
+                        ));
+                        let db_path = self.db_path.clone();
+                        let runs_dir = self.runs_dir.clone();
+                        return Task::perform(
+                            async move {
+                                tokio::task::spawn_blocking(move || {
+                                    load_snapshot(&db_path, &runs_dir)
+                                })
+                                .await
+                                .unwrap_or_else(|_| {
+                                    build_sample_snapshot("重建后刷新失败，保持当前视图")
+                                })
+                            },
+                            |snap| Message::DataLoaded(Box::new(snap)),
+                        );
+                    }
+                    Err(err) => {
+                        self.index_rebuild_status =
+                            Some(format!("重建失败，现有索引未替换: {err}"));
+                    }
+                }
+            }
             Message::ExportSessionChanged(sid) => {
                 self.export_session_id = sid;
             }
@@ -1101,6 +2301,15 @@ impl MosuApp {
             }
             Message::BotModelChanged(m) => {
                 self.bot_model_input = m;
+            }
+            Message::ReplyModelChanged(m) => {
+                self.reply_model_input = m;
+            }
+            Message::AnalyticsModelChanged(m) => {
+                self.analytics_model_input = m;
+            }
+            Message::CloneModelChanged(m) => {
+                self.clone_model_input = m;
             }
             Message::LlmBaseUrlChanged(url) => {
                 self.llm_base_url = url;
@@ -1160,6 +2369,31 @@ impl MosuApp {
         Task::none()
     }
 
+    fn open_window(&mut self, kind: WindowKind) -> Task<Message> {
+        if let Some((id, _)) = self.windows.iter().find(|(_, role)| **role == kind) {
+            return window::gain_focus(*id);
+        }
+        let (id, open_task) = window::open(window_settings(kind));
+        self.windows.insert(id, kind);
+        open_task.map(move |opened_id| Message::WindowOpened {
+            kind,
+            id: opened_id,
+        })
+    }
+
+    fn execute_agent_action(&mut self, request: backend::AgentActionRequest) -> Task<Message> {
+        self.agent_action_loading = true;
+        self.agent_action_status = Some(format!(
+            "正在通过 {} 向 {} 执行动作...",
+            request.channel.label(),
+            request.target
+        ));
+        Task::perform(
+            backend::execute_agent_action_async(request),
+            Message::AgentActionCompleted,
+        )
+    }
+
     /// Returns sessions matching the active browse source filter and search text.
     #[must_use]
     pub fn filtered_sessions(&self) -> Vec<&Session> {
@@ -1171,9 +2405,7 @@ impl MosuApp {
                     .as_source_kind()
                     .is_none_or(|src| s.source == src)
             })
-            .filter(|s| {
-                self.show_empty_sessions || (s.message_count > 0 && s.kind != SessionKind::Official)
-            })
+            .filter(|s| self.show_empty_sessions || (s.message_count > 0 && !is_system_session(s)))
             .filter(|s| {
                 needle.is_empty()
                     || s.title.to_lowercase().contains(&needle)
@@ -1203,9 +2435,17 @@ impl MosuApp {
         self.session_messages_error = None;
         self.session_messages_loading = false;
         self.highlighted_message_id = None;
+        self.selected_message_id = None;
+        self.selected_message_ids.clear();
+        self.voice_playing_id = None;
         self.image_cache.clear();
         self.image_errors.clear();
         self.media_loading.clear();
+        self.reply_panel_open = false;
+        self.reply_suggestions.clear();
+        self.reply_error = None;
+        self.reply_draft.clear();
+        self.message_menu_open = false;
     }
 
     fn queue_media_tasks(&mut self, messages: &[ChatMessage]) -> Task<Message> {
@@ -1560,6 +2800,11 @@ impl MosuApp {
         cfg.qqnt_db_path = non_empty_opt(&self.qqnt_data_path);
         cfg.qqnt_key = non_empty_opt(&self.qqnt_key_input);
         cfg.index_path = Some(self.db_path.display().to_string());
+        cfg.onebot = Some(backend::GuiOneBotConfig {
+            ws_url: self.onebot_ws_url.clone(),
+            access_token: self.onebot_access_token.clone(),
+            self_id: self.onebot_self_id.clone(),
+        });
 
         let mut llm = cfg.llm.unwrap_or_default();
         llm.base_url = non_empty_opt(&self.llm_base_url);
@@ -1567,6 +2812,9 @@ impl MosuApp {
         llm.model = non_empty_opt(&self.collect_model_input);
         llm.write_model = non_empty_opt(&self.write_model_input);
         llm.bot_model = non_empty_opt(&self.bot_model_input);
+        llm.reply_model = non_empty_opt(&self.reply_model_input);
+        llm.analytics_model = non_empty_opt(&self.analytics_model_input);
+        llm.clone_model = non_empty_opt(&self.clone_model_input);
         llm.protocol = self.llm_protocol;
         llm.detected_models = self.detected_models.clone();
         cfg.llm = Some(llm);
@@ -1690,6 +2938,35 @@ fn is_non_emoji_token(name: &str) -> bool {
     )
 }
 
+fn is_system_session(session: &Session) -> bool {
+    if session.kind == SessionKind::Official {
+        return true;
+    }
+    let service_ids = [
+        "notifymessage",
+        "fmessage",
+        "floatbottle",
+        "medianote",
+        "newsapp",
+        "weixin",
+        "weixinreminder",
+        "qqmail",
+        "qmessage",
+        "qqsync",
+    ];
+    if session.source == SourceKind::WeChat
+        && service_ids
+            .iter()
+            .any(|id| session.id.eq_ignore_ascii_case(id))
+    {
+        return true;
+    }
+    session.source == SourceKind::QqNt
+        && session.title == session.id
+        && session.message_count <= 10
+        && session.last_message_ts_ms.is_none()
+}
+
 fn load_session_page_task(
     db_path: &Path,
     session_id: String,
@@ -1718,14 +2995,7 @@ fn load_message_context_task(
 ) -> Task<Message> {
     let db_path = db_path.to_path_buf();
     Task::perform(
-        backend::load_message_context_async(
-            db_path,
-            session_id,
-            source,
-            message_id,
-            before,
-            after,
-        ),
+        backend::load_message_context_async(db_path, session_id, source, message_id, before, after),
         |result| match result {
             Ok(page) => Message::SessionMessagesLoaded(Box::new(page)),
             Err(error) => Message::SessionMessagesLoadFailed(error),
@@ -1756,6 +3026,76 @@ fn non_empty_opt(s: &str) -> Option<String> {
         None
     } else {
         Some(trimmed.to_string())
+    }
+}
+
+fn analytics_date_bounds(start: &str, end: &str) -> Result<(Option<i64>, Option<i64>), String> {
+    let parse_start = |value: &str| -> Result<Option<i64>, String> {
+        let value = value.trim();
+        if value.is_empty() {
+            return Ok(None);
+        }
+        let date = chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
+            .map_err(|_| format!("开始日期格式无效: {value}，请使用 YYYY-MM-DD"))?;
+        let datetime = date
+            .and_hms_opt(0, 0, 0)
+            .ok_or_else(|| "开始日期无效".to_string())?;
+        let local = Local
+            .from_local_datetime(&datetime)
+            .single()
+            .ok_or_else(|| "开始日期无法转换为本地时间".to_string())?;
+        Ok(Some(local.timestamp_millis()))
+    };
+    let parse_end = |value: &str| -> Result<Option<i64>, String> {
+        let value = value.trim();
+        if value.is_empty() {
+            return Ok(None);
+        }
+        let date = chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
+            .map_err(|_| format!("结束日期格式无效: {value}，请使用 YYYY-MM-DD"))?;
+        let datetime = (date + chrono::Duration::days(1))
+            .and_hms_opt(0, 0, 0)
+            .ok_or_else(|| "结束日期无效".to_string())?;
+        let local = Local
+            .from_local_datetime(&datetime)
+            .single()
+            .ok_or_else(|| "结束日期无法转换为本地时间".to_string())?;
+        Ok(Some(local.timestamp_millis() - 1))
+    };
+    let start_ts = parse_start(start)?;
+    let end_ts = parse_end(end)?;
+    if let (Some(start_ts), Some(end_ts)) = (start_ts, end_ts)
+        && start_ts > end_ts
+    {
+        return Err("开始日期不能晚于结束日期".to_string());
+    }
+    Ok((start_ts, end_ts))
+}
+
+fn agent_action_scope(request: &backend::AgentActionRequest) -> String {
+    format!(
+        "{:?}|{:?}|{}",
+        request.channel,
+        request.media_kind,
+        request.target.trim()
+    )
+}
+
+fn window_settings(kind: WindowKind) -> window::Settings {
+    let size = match kind {
+        WindowKind::Main => iced::Size::new(1280.0, 820.0),
+        WindowKind::Chat => iced::Size::new(1180.0, 820.0),
+        WindowKind::Moments => iced::Size::new(980.0, 760.0),
+        WindowKind::Analytics => iced::Size::new(1120.0, 780.0),
+        WindowKind::Agent => iced::Size::new(1280.0, 860.0),
+        WindowKind::CloneTwin => iced::Size::new(1040.0, 780.0),
+        WindowKind::Media => iced::Size::new(1000.0, 760.0),
+    };
+    window::Settings {
+        size,
+        min_size: Some(iced::Size::new(720.0, 520.0)),
+        resizable: true,
+        ..window::Settings::default()
     }
 }
 

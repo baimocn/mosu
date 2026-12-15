@@ -37,12 +37,58 @@ const DATE_SUFFIX_CHARS: &str = "年月日号点时分秒周季";
 
 /// Subjective inference cues used to flag model guesses vs database facts.
 const INFERENCE_CUES: &[&str] = &[
-    "可能", "也许", "或许", "大概", "似乎", "好像", "感觉", "猜", "推测", "估计", "多半", "八成",
-    "未必", "典型的", "整体是", "整体上", "总体上", "总的来说", "更准确", "也就是说", "换个说法",
-    "归纳起来", "总结起来", "解释了", "意味着", "反映出", "看得出来", "之所以", "原因在于",
-    "说明的是", "没看到", "没发现", "谈不上", "算不上", "不存在", "我的判断", "我的结论",
-    "判断是", "结论是", "结论：", "判断：", "据此", "所以我", "因此我", "不能因此", "不能就此",
-    "尚不能", "不好说", "说不准", "不一定", "不见得", "难以判断",
+    "可能",
+    "也许",
+    "或许",
+    "大概",
+    "似乎",
+    "好像",
+    "感觉",
+    "猜",
+    "推测",
+    "估计",
+    "多半",
+    "八成",
+    "未必",
+    "典型的",
+    "整体是",
+    "整体上",
+    "总体上",
+    "总的来说",
+    "更准确",
+    "也就是说",
+    "换个说法",
+    "归纳起来",
+    "总结起来",
+    "解释了",
+    "意味着",
+    "反映出",
+    "看得出来",
+    "之所以",
+    "原因在于",
+    "说明的是",
+    "没看到",
+    "没发现",
+    "谈不上",
+    "算不上",
+    "不存在",
+    "我的判断",
+    "我的结论",
+    "判断是",
+    "结论是",
+    "结论：",
+    "判断：",
+    "据此",
+    "所以我",
+    "因此我",
+    "不能因此",
+    "不能就此",
+    "尚不能",
+    "不好说",
+    "说不准",
+    "不一定",
+    "不见得",
+    "难以判断",
 ];
 
 /// Extracts all numbers from arbitrary text (stripping thousands commas and trailing dots).
@@ -97,7 +143,10 @@ pub fn is_structural_number(text: &str, n: &str) -> bool {
     }
     // Check if `n` appears inside an ISO date (YYYY-MM-DD) in `text`.
     for m in ISO_DATE_RE.find_iter(text) {
-        if m.as_str().split('-').any(|part| part == n || part.trim_start_matches('0') == n) {
+        if m.as_str()
+            .split('-')
+            .any(|part| part == n || part.trim_start_matches('0') == n)
+        {
             return true;
         }
     }
@@ -175,7 +224,13 @@ impl NumberAuditReport {
     pub fn markdown_footnote(&self) -> Option<String> {
         let mut notes = Vec::new();
         if !self.unverified.is_empty() {
-            let shown = self.unverified.iter().take(5).cloned().collect::<Vec<_>>().join("、");
+            let shown = self
+                .unverified
+                .iter()
+                .take(5)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("、");
             let more = if self.unverified.len() > 5 {
                 format!("（等 {} 处）", self.unverified.len())
             } else {
@@ -186,7 +241,13 @@ impl NumberAuditReport {
             ));
         }
         if !self.relayed.is_empty() {
-            let shown = self.relayed.iter().take(5).cloned().collect::<Vec<_>>().join("、");
+            let shown = self
+                .relayed
+                .iter()
+                .take(5)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("、");
             let more = if self.relayed.len() > 5 {
                 format!("（等 {} 处）", self.relayed.len())
             } else {
@@ -598,7 +659,9 @@ pub fn evaluate_contract(input: &ContractEvaluationInput<'_>) -> ContractReport 
     if answer_quotes_speech && !has_verbatim_evidence {
         violations.push(ForbiddenViolation {
             rule: ForbiddenRuleId::NoQuoteWithoutRead,
-            description: ForbiddenRuleId::NoQuoteWithoutRead.description().to_string(),
+            description: ForbiddenRuleId::NoQuoteWithoutRead
+                .description()
+                .to_string(),
             detail: "答案中引用了具体话语，但未调用原文取证工具读取消息原文".to_string(),
         });
     }
@@ -629,13 +692,14 @@ pub fn evaluate_contract(input: &ContractEvaluationInput<'_>) -> ContractReport 
     if !unscoped_stats.is_empty() {
         violations.push(ForbiddenViolation {
             rule: ForbiddenRuleId::NoStatWithoutScope,
-            description: ForbiddenRuleId::NoStatWithoutScope.description().to_string(),
+            description: ForbiddenRuleId::NoStatWithoutScope
+                .description()
+                .to_string(),
             detail: format!("缺少完整口径的数字证据：{}", unscoped_stats.join(", ")),
         });
     }
 
-    let ok_to_proceed =
-        stages.iter().all(|s| s.ok_to_proceed) && violations.is_empty();
+    let ok_to_proceed = stages.iter().all(|s| s.ok_to_proceed) && violations.is_empty();
 
     ContractReport {
         stages,

@@ -248,6 +248,105 @@ impl IndexStore {
         Ok(messages)
     }
 
+    /// Loads up to `limit` messages from a session inside a timestamp window,
+    /// returned in natural chat order. Used by date navigation.
+    pub fn messages_for_session_range(
+        &self,
+        source: SourceKind,
+        session_id: &str,
+        start_ts_ms: i64,
+        end_ts_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<Message>> {
+        if limit == 0 || end_ts_ms < start_ts_ms {
+            return Ok(Vec::new());
+        }
+        let sql = format!(
+            "SELECT {MESSAGE_COLUMNS} FROM unified_messages m \
+             WHERE m.source = ?1 AND m.session_id = ?2 \
+               AND m.timestamp_ms >= ?3 AND m.timestamp_ms < ?4 \
+             ORDER BY m.timestamp_ms ASC, m.id ASC LIMIT ?5"
+        );
+        let mut stmt = self.conn.prepare(&sql).map_err(db_err)?;
+        let rows = stmt
+            .query_map(
+                rusqlite::params![
+                    source.as_str(),
+                    session_id,
+                    start_ts_ms,
+                    end_ts_ms,
+                    usize_to_i64(limit)
+                ],
+                row_to_message,
+            )
+            .map_err(db_err)?;
+        let mut messages = Vec::new();
+        for row in rows {
+            messages.push(row.map_err(db_err)?);
+        }
+        Ok(messages)
+    }
+
+    /// Loads all messages matching an analytics filter. Intended for background
+    /// aggregation, never for rendering a chat timeline.
+    pub fn messages_for_analytics(
+        &self,
+        source: Option<SourceKind>,
+        session_id: Option<&str>,
+        start_ts_ms: Option<i64>,
+        end_ts_ms: Option<i64>,
+        kinds: &[mosu_model::MessageKind],
+    ) -> Result<Vec<Message>> {
+        let mut clauses = Vec::new();
+        let mut params: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(source) = source {
+            params.push(rusqlite::types::Value::Text(source.as_str().to_string()));
+            clauses.push(format!("m.source = ?{}", params.len()));
+        }
+        if let Some(session_id) = session_id {
+            params.push(rusqlite::types::Value::Text(session_id.to_string()));
+            clauses.push(format!("m.session_id = ?{}", params.len()));
+        }
+        if let Some(start_ts_ms) = start_ts_ms {
+            params.push(rusqlite::types::Value::Integer(start_ts_ms));
+            clauses.push(format!("m.timestamp_ms >= ?{}", params.len()));
+        }
+        if let Some(end_ts_ms) = end_ts_ms {
+            params.push(rusqlite::types::Value::Integer(end_ts_ms));
+            clauses.push(format!("m.timestamp_ms <= ?{}", params.len()));
+        }
+        if !kinds.is_empty() {
+            let mut kind_marks = Vec::new();
+            for kind in kinds {
+                let encoded = serde_json::to_value(kind)
+                    .ok()
+                    .and_then(|value| value.as_str().map(ToOwned::to_owned))
+                    .unwrap_or_else(|| "unknown".to_string());
+                params.push(rusqlite::types::Value::Text(encoded));
+                kind_marks.push(format!("?{}", params.len()));
+            }
+            clauses.push(format!("m.kind IN ({})", kind_marks.join(",")));
+        }
+        let where_sql = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", clauses.join(" AND "))
+        };
+        let sql = format!(
+            "SELECT {MESSAGE_COLUMNS} FROM unified_messages m {where_sql} \
+             ORDER BY m.timestamp_ms ASC, m.source ASC, m.id ASC"
+        );
+        let mut stmt = self.conn.prepare(&sql).map_err(db_err)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(params.iter()), row_to_message)
+            .map_err(db_err)?;
+        let mut messages = Vec::new();
+        for row in rows {
+            messages.push(row.map_err(db_err)?);
+        }
+        Ok(messages)
+    }
+
     /// Loads a window of messages around a specific message id within one session.
     ///
     /// The window is returned in chat order and includes the target message. If the

@@ -7,12 +7,15 @@
 
 use iced::mouse;
 use iced::widget::canvas::{self, Canvas, Frame, Geometry, Path, Stroke, Text};
-use iced::widget::{Column, Row, button, column, container, row, scrollable, text, text_input};
+use iced::widget::{
+    Column, Row, Space, button, column, container, row, scrollable, text, text_input,
+};
 use iced::{Alignment, Color, Element, Length, Pixels, Point, Rectangle, Renderer, Theme};
 use mosu_agent::{BranchNode, BranchTree};
 
+use crate::backend::{AgentActionChannel, AgentActionMediaKind};
 use crate::demo;
-use crate::state::{Message, MosuApp, format_timestamp_ms};
+use crate::state::{AgentPermissionMode, Message, MosuApp};
 use crate::theme::{self, DesignTokens};
 
 /// Flattened layout node computed from a [`BranchTree`] for Canvas rendering
@@ -102,79 +105,83 @@ pub fn layout_branch_tree(tree: &BranchTree, width: f32, height: f32) -> Vec<Bra
 /// Renders the IM Butler Agent workbench view.
 #[must_use]
 pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
-    // 1. Natural language Q&A box
-    let ask_btn = if app.agent_loading {
-        button(text("AI 取证分析中...").size(t.font_sm))
-            .padding([10, 18])
-            .style(theme::button_secondary(t))
-    } else {
-        button(text("发起只读分析").size(t.font_sm))
-            .padding([10, 18])
-            .style(theme::button_primary(t))
-            .on_press(Message::AskAgent)
-    };
-
-    let mut ask_col = column![
-        row![
-            text("IM 管家自然语言提问（全库只读取证）")
-                .size(t.font_md)
-                .color(t.text_primary)
-                .width(Length::Fill),
-            text(format!(
-                "取证: {} · 成文: {}",
-                app.collect_model_input,
-                if app.write_model_input.trim().is_empty() {
-                    "单模型"
-                } else {
-                    app.write_model_input.as_str()
-                }
-            ))
-            .size(t.font_xs)
-            .color(t.text_muted),
-        ]
-        .align_y(Alignment::Center),
-        row![
-            text_input("向 IM 管家提问（例如：统计本月聊天与深夜活跃度）...", &app.agent_question)
-                .on_input(Message::AgentQuestionChanged)
-                .on_submit(Message::AskAgent)
-                .padding(10)
+    let user_bubble = container(
+        column![
+            text("你").size(t.font_xs).color(t.text_muted),
+            text(demo::mask_content(&app.agent_question, app.demo_mode))
                 .size(t.font_sm)
-                .style(theme::text_input_style(t))
-                .width(Length::Fill),
-            ask_btn,
+                .color(t.text_primary),
         ]
-        .spacing(t.space_sm),
+        .spacing(3)
+        .max_width(640.0),
+    )
+    .padding([9, 12])
+    .style(theme::container_elevated(t));
+    let mut conversation = column![
+        container(user_bubble)
+            .width(Length::Fill)
+            .align_x(Alignment::End),
+        row![
+            theme::icon("spark", t.accent_primary),
+            text("IM 管家").size(t.font_sm).color(t.text_primary),
+            text("全库只读取证").size(t.font_xs).color(t.text_muted),
+        ]
+        .spacing(7)
+        .align_y(Alignment::Center),
     ]
-    .spacing(t.space_sm);
+    .spacing(10);
 
     if let Some(err) = &app.agent_error {
-        ask_col = ask_col.push(
+        conversation = conversation.push(
             container(text(err).size(t.font_xs).color(t.status_warn))
                 .width(Length::Fill)
                 .padding(t.space_sm)
                 .style(theme::container_badge(
-                    Color { a: 0.14, ..t.status_warn },
+                    Color {
+                        a: 0.14,
+                        ..t.status_warn
+                    },
                     t.status_warn,
                     t.radius_sm,
                 )),
         );
     }
 
-    ask_col = ask_col.push(
-        container(
+    if app.agent_answer.is_empty() && app.agent_loading {
+        conversation = conversation.push(
+            text(
+                app.agent_stream_status
+                    .as_deref()
+                    .unwrap_or("正在读取证据并组织回答…"),
+            )
+            .size(t.font_sm)
+            .color(t.text_muted),
+        );
+    } else {
+        conversation = conversation.push(
             text(demo::mask_content(&app.agent_answer, app.demo_mode))
-                .size(t.font_sm)
-                .color(t.text_secondary),
-        )
-        .width(Length::Fill)
-        .padding(t.space_sm)
-        .style(theme::container_elevated(t)),
-    );
-
-    let ask_card = container(ask_col)
-        .width(Length::Fill)
-        .padding(t.space_md)
-        .style(theme::container_card(t));
+                .size(t.font_md)
+                .color(t.text_primary),
+        );
+    }
+    if let Some(status) = &app.agent_stream_status {
+        conversation = conversation.push(text(status).size(t.font_xs).color(t.text_muted));
+    }
+    if !app.agent_reasoning.trim().is_empty() {
+        conversation = conversation.push(
+            container(
+                text(format!(
+                    "推理/思考流：{}",
+                    demo::mask_content(&app.agent_reasoning, app.demo_mode)
+                ))
+                .size(t.font_xs)
+                .color(t.text_muted),
+            )
+            .width(Length::Fill)
+            .padding([8, 10])
+            .style(theme::container_quote(t)),
+        );
+    }
 
     // 2. Unrestricted Read-Only SQL Sandbox panel
     let sql_presets = row![
@@ -204,7 +211,10 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
             .width(Length::Fill)
             .padding(t.space_sm)
             .style(theme::container_badge(
-                Color { a: 0.14, ..t.status_err },
+                Color {
+                    a: 0.14,
+                    ..t.status_err
+                },
                 t.status_err,
                 t.radius_sm,
             ))
@@ -267,7 +277,10 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
     let sql_card = container(
         column![
             row![
-                text("全放开只读 SQL 沙箱").size(t.font_md).color(t.text_primary).width(Length::Fill),
+                text("全放开只读 SQL 沙箱")
+                    .size(t.font_md)
+                    .color(t.text_primary)
+                    .width(Length::Fill),
                 sql_presets,
             ]
             .align_y(Alignment::Center),
@@ -342,9 +355,24 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
 
     // 4. Number audit & 5-stage contract badges
     let audit_row = row![
-        audit_badge("主证据池验证", app.number_audit.primary_verified.len(), t.status_ok, t),
-        audit_badge("子代理转述 (Relayed)", app.number_audit.relayed.len(), t.status_warn, t),
-        audit_badge("无出处数字 (Unverified)", app.number_audit.unverified.len(), t.status_err, t),
+        audit_badge(
+            "主证据池验证",
+            app.number_audit.primary_verified.len(),
+            t.status_ok,
+            t
+        ),
+        audit_badge(
+            "子代理转述 (Relayed)",
+            app.number_audit.relayed.len(),
+            t.status_warn,
+            t
+        ),
+        audit_badge(
+            "无出处数字 (Unverified)",
+            app.number_audit.unverified.len(),
+            t.status_err,
+            t
+        ),
     ]
     .spacing(t.space_sm);
 
@@ -360,7 +388,9 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
                 container(
                     column![
                         text(&stage.label).size(t.font_xs).color(color),
-                        text(format!("{:?}", stage.status)).size(t.font_xs).color(t.text_muted),
+                        text(format!("{:?}", stage.status))
+                            .size(t.font_xs)
+                            .color(t.text_muted),
                     ]
                     .spacing(2),
                 )
@@ -385,57 +415,376 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
     .padding(t.space_md)
     .style(theme::container_card(t));
 
-    // 5. ~/.mosu/runs/ history list
-    let mut runs_col = Column::new().spacing(t.space_xs);
-    if app.run_summaries.is_empty() {
-        runs_col = runs_col.push(
+    let mut channel_row = row![text("动作通道").size(t.font_xs).color(t.text_muted)];
+    for channel in [
+        AgentActionChannel::OneBotQq,
+        AgentActionChannel::ILinkWeChat,
+    ] {
+        channel_row = channel_row.push(
+            button(text(channel.label()).size(t.font_xs))
+                .padding([5, 10])
+                .style(theme::button_chip(t, app.agent_action_channel == channel))
+                .on_press(Message::AgentActionChannelChanged(channel)),
+        );
+    }
+    let mut media_row = row![text("动作内容").size(t.font_xs).color(t.text_muted)];
+    for kind in [
+        AgentActionMediaKind::TextOnly,
+        AgentActionMediaKind::Image,
+        AgentActionMediaKind::File,
+    ] {
+        media_row = media_row.push(
+            button(text(kind.label()).size(t.font_xs))
+                .padding([5, 10])
+                .style(theme::button_chip(t, app.agent_action_media_kind == kind))
+                .on_press(Message::AgentActionMediaKindChanged(kind)),
+        );
+    }
+
+    let target_hint = match app.agent_action_channel {
+        AgentActionChannel::OneBotQq => "private:123456 或 group:987654",
+        AgentActionChannel::ILinkWeChat => "iLink 联系人 user_id（需已有 context_token）",
+    };
+    let mut action_form = column![
+        row![
+            text("外部动作（审批后执行）")
+                .size(t.font_md)
+                .color(t.text_primary)
+                .width(Length::Fill),
+            channel_row,
+            media_row,
+        ]
+        .spacing(t.space_md)
+        .align_y(Alignment::Center),
+        row![
+            text_input(target_hint, &app.agent_action_target)
+                .on_input(Message::AgentActionTargetChanged)
+                .padding(8)
+                .size(t.font_sm)
+                .style(theme::text_input_style(t))
+                .width(Length::Fill),
+            text_input("消息正文（媒体可附说明）", &app.agent_action_text)
+                .on_input(Message::AgentActionTextChanged)
+                .padding(8)
+                .size(t.font_sm)
+                .style(theme::text_input_style(t))
+                .width(Length::Fill),
+        ]
+        .spacing(t.space_sm),
+    ]
+    .spacing(t.space_sm);
+    if app.agent_action_media_kind != AgentActionMediaKind::TextOnly {
+        action_form = action_form.push(
+            text_input("本地图片/文件绝对路径", &app.agent_action_media_path)
+                .on_input(Message::AgentActionMediaPathChanged)
+                .padding(8)
+                .size(t.font_sm)
+                .style(theme::text_input_style(t)),
+        );
+    }
+    if app.agent_action_channel == AgentActionChannel::OneBotQq {
+        action_form = action_form.push(
+            row![
+                text_input(
+                    "OneBot 11 WebSocket URL（ws:// 或 wss://）",
+                    &app.onebot_ws_url
+                )
+                .on_input(Message::OneBotUrlChanged)
+                .padding(8)
+                .size(t.font_sm)
+                .style(theme::text_input_style(t))
+                .width(Length::Fill),
+                text_input("Access Token", &app.onebot_access_token)
+                    .secure(true)
+                    .on_input(Message::OneBotTokenChanged)
+                    .padding(8)
+                    .size(t.font_sm)
+                    .style(theme::text_input_style(t))
+                    .width(Length::Fixed(240.0)),
+            ]
+            .spacing(t.space_sm),
+        );
+    }
+    let prepare_btn = if app.agent_action_loading {
+        button(text("动作执行中...").size(t.font_xs))
+            .padding([7, 14])
+            .style(theme::button_secondary(t))
+    } else {
+        button(text("准备执行").size(t.font_xs))
+            .padding([7, 14])
+            .style(theme::button_primary(t))
+            .on_press(Message::PrepareAgentAction)
+    };
+    action_form = action_form.push(
+        row![
+            prepare_btn,
+            if app.pending_agent_action.is_some() {
+                button(text("确认执行").size(t.font_xs))
+                    .padding([7, 14])
+                    .style(theme::button_primary(t))
+                    .on_press(Message::ConfirmAgentAction)
+            } else {
+                button(text("").size(t.font_xs)).padding([7, 14])
+            },
+            if app.pending_agent_action.is_some() {
+                button(text("取消").size(t.font_xs))
+                    .padding([7, 14])
+                    .style(theme::button_secondary(t))
+                    .on_press(Message::CancelAgentAction)
+            } else {
+                button(text("").size(t.font_xs)).padding([7, 14])
+            },
+            text(app.agent_action_status.as_deref().unwrap_or(
+                "动作不会写入 unified_messages；iLink 仅限已有最近 context_token 的联系人。"
+            ))
+            .size(t.font_xs)
+            .color(t.text_muted),
+        ]
+        .spacing(t.space_sm)
+        .align_y(Alignment::Center),
+    );
+    if !app.agent_action_audit.is_empty() {
+        action_form = action_form.push(
             text(format!(
-                "目录 {} 暂无持久化运行记录。",
-                demo::mask_path(&app.runs_dir.display().to_string(), app.demo_mode)
+                "最近动作: {}",
+                app.agent_action_audit
+                    .iter()
+                    .rev()
+                    .take(3)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(" | ")
             ))
             .size(t.font_xs)
             .color(t.text_muted),
         );
-    } else {
-        for run in &app.run_summaries {
-            let selected = app.selected_run_id.as_deref() == Some(run.id.as_str());
-            runs_col = runs_col.push(
-                button(
-                    row![
-                        text(demo::mask_content(&run.question, app.demo_mode))
-                            .size(t.font_sm)
-                            .color(t.text_primary)
-                            .width(Length::Fill),
-                        text(format!("{} 证据 · {}", run.evidence_count, format_timestamp_ms(run.created_at_ms)))
-                            .size(t.font_xs)
-                            .color(t.text_muted),
-                    ]
-                    .align_y(Alignment::Center),
-                )
-                .width(Length::Fill)
-                .padding([8, 12])
-                .style(theme::button_nav(t, selected))
-                .on_press(Message::LoadRunRecord(run.id.clone())),
-            );
-        }
     }
+    let action_card = container(action_form)
+        .width(Length::Fill)
+        .padding(t.space_md)
+        .style(theme::container_card(t));
 
-    let runs_card = container(
-        column![
-            text("历史运行记录 (~/.mosu/runs/)").size(t.font_md).color(t.text_primary),
-            runs_col,
+    let evidence = app.number_audit.primary_verified.len()
+        + app.number_audit.relayed.len()
+        + app.number_audit.unverified.len();
+    let details_label = if app.agent_run_details_open {
+        "收起运行详情"
+    } else {
+        "展开运行详情"
+    };
+    let details_toggle = container(
+        row![
+            button(
+                row![
+                    theme::icon("panel", t.text_secondary),
+                    text("运行详情").size(t.font_sm).color(t.text_primary),
+                    text(format!(
+                        "{evidence} 项审计 · {} 个契约环节",
+                        app.contract_report
+                            .as_ref()
+                            .map_or(0, |contract| contract.stages.len())
+                    ))
+                    .size(t.font_xs)
+                    .color(t.text_muted),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .padding([7, 10])
+            .style(theme::button_tool(t, app.agent_run_details_open))
+            .on_press(Message::ToggleAgentRunDetails),
+            Space::with_width(Length::Fill),
+            text(details_label).size(t.font_xs).color(t.text_muted),
         ]
-        .spacing(t.space_sm),
+        .align_y(Alignment::Center),
     )
     .width(Length::Fill)
-    .padding(t.space_md)
-    .style(theme::container_card(t));
+    .padding([6, 16])
+    .style(theme::container_canvas(t));
 
-    let body = column![ask_card, sql_card, tree_card, audit_card, runs_card]
-        .spacing(t.space_md)
-        .width(Length::Fill);
+    let transcript = container(
+        container(
+            column![conversation, Space::with_height(16),]
+                .width(Length::Fill)
+                .max_width(900.0),
+        )
+        .width(Length::Fill),
+    )
+    .width(Length::Fill)
+    .align_x(Alignment::Center)
+    .padding(iced::Padding {
+        top: 20.0,
+        right: 24.0,
+        bottom: 12.0,
+        left: 24.0,
+    });
 
-    scrollable(body).height(Length::Fill).into()
+    let mut main = column![details_toggle, scrollable(transcript).height(Length::Fill),]
+        .spacing(0)
+        .height(Length::Fill);
+    if app.agent_run_details_open {
+        let panel = container(
+            scrollable(column![sql_card, tree_card, audit_card, action_card,].spacing(10))
+                .height(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fixed(330.0))
+        .padding([10, 16])
+        .style(theme::container_elevated(t));
+        main = main.push(panel);
+    }
+    if let Some(request) = &app.pending_agent_action {
+        main = main.push(approval_card(request, app.demo_mode, t));
+    }
+
+    let ask_button: Element<'_, Message> = if app.agent_loading {
+        button(
+            row![
+                theme::icon("stop", t.text_secondary),
+                text("停止").size(t.font_sm),
+            ]
+            .spacing(5),
+        )
+        .padding([9, 14])
+        .style(theme::button_secondary(t))
+        .on_press(Message::StopAgent)
+        .into()
+    } else {
+        button(
+            row![
+                theme::icon("send", Color::WHITE),
+                text("发送").size(t.font_sm),
+            ]
+            .spacing(5),
+        )
+        .padding([9, 14])
+        .style(theme::button_primary(t))
+        .on_press(Message::AskAgent)
+        .into()
+    };
+    let input_row = row![
+        text_input("继续追问，或粘贴新的分析任务…", &app.agent_question)
+            .on_input(Message::AgentQuestionChanged)
+            .on_submit_maybe((!app.agent_loading).then_some(Message::AskAgent))
+            .padding([9, 6])
+            .size(t.font_sm)
+            .style(theme::text_input_style(t))
+            .width(Length::Fill),
+        ask_button,
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    let mut permission_row = row![text("权限").size(t.font_xs).color(t.text_muted)];
+    for mode in [
+        AgentPermissionMode::AskEveryTime,
+        AgentPermissionMode::SessionAllow,
+        AgentPermissionMode::FullAllow,
+    ] {
+        permission_row = permission_row.push(
+            button(text(mode.label()).size(t.font_xs))
+                .padding([4, 8])
+                .style(theme::button_chip(t, app.agent_permission_mode == mode))
+                .on_press(Message::AgentPermissionChanged(mode)),
+        );
+    }
+    let model_label = format!(
+        "取证 {} · 成文 {}",
+        app.collect_model_input,
+        if app.write_model_input.trim().is_empty() {
+            "单模型"
+        } else {
+            app.write_model_input.as_str()
+        }
+    );
+    let composer = container(
+        column![
+            input_row,
+            row![
+                permission_row.spacing(4).align_y(Alignment::Center),
+                Space::with_width(Length::Fill),
+                text(model_label).size(t.font_xs).color(t.text_muted),
+            ]
+            .align_y(Alignment::Center),
+        ]
+        .spacing(7),
+    )
+    .width(Length::Fill)
+    .padding(iced::Padding {
+        top: 9.0,
+        right: 16.0,
+        bottom: 10.0,
+        left: 16.0,
+    })
+    .style(theme::container_surface(t));
+
+    column![main, composer]
+        .spacing(0)
+        .height(Length::Fill)
+        .into()
+}
+
+fn approval_card(
+    request: &crate::backend::AgentActionRequest,
+    demo_mode: bool,
+    t: DesignTokens,
+) -> Element<'_, Message> {
+    let media = request
+        .media_path
+        .as_deref()
+        .map(|path| {
+            format!(
+                "{} · {}",
+                request.media_kind.label(),
+                demo::mask_path(path, demo_mode)
+            )
+        })
+        .unwrap_or_else(|| request.media_kind.label().to_string());
+    container(
+        column![
+            row![
+                theme::icon("shield", t.status_warn),
+                text("待审批外部动作").size(t.font_sm).color(t.status_warn),
+                Space::with_width(Length::Fill),
+                text(request.channel.label())
+                    .size(t.font_xs)
+                    .color(t.text_secondary),
+            ]
+            .spacing(7)
+            .align_y(Alignment::Center),
+            text(format!(
+                "目标  {}",
+                demo::mask_content(&request.target, demo_mode)
+            ))
+            .size(t.font_xs)
+            .color(t.text_secondary),
+            text(format!(
+                "正文  {}",
+                demo::mask_content(&request.text, demo_mode)
+            ))
+            .size(t.font_xs)
+            .color(t.text_primary),
+            text(format!("附件  {media}"))
+                .size(t.font_xs)
+                .color(t.text_muted),
+            row![
+                button(text("确认执行").size(t.font_xs))
+                    .padding([6, 11])
+                    .style(theme::button_primary(t))
+                    .on_press(Message::ConfirmAgentAction),
+                button(text("取消").size(t.font_xs))
+                    .padding([6, 11])
+                    .style(theme::button_secondary(t))
+                    .on_press(Message::CancelAgentAction),
+            ]
+            .spacing(6),
+        ]
+        .spacing(5),
+    )
+    .width(Length::Fill)
+    .padding([9, 16])
+    .style(theme::container_overlay(t))
+    .into()
 }
 
 fn audit_badge<'a>(
@@ -447,7 +796,9 @@ fn audit_badge<'a>(
     container(
         row![
             text(label).size(t.font_xs).color(color),
-            text(count.to_string()).size(t.font_md).color(t.text_primary),
+            text(count.to_string())
+                .size(t.font_md)
+                .color(t.text_primary),
         ]
         .spacing(t.space_sm)
         .align_y(Alignment::Center),
@@ -494,7 +845,10 @@ impl canvas::Program<Message> for BranchTreeCanvas {
                     Point::new(root_origin.x, first_on_lane.y),
                     Point::new(bounds.width - 16.0, first_on_lane.y),
                 );
-                frame.stroke(&guide, Stroke::default().with_color(lane_col).with_width(1.0));
+                frame.stroke(
+                    &guide,
+                    Stroke::default().with_color(lane_col).with_width(1.0),
+                );
             }
         }
 
@@ -528,6 +882,7 @@ impl canvas::Program<Message> for BranchTreeCanvas {
             position: Point::new(root_origin.x - 18.0, root_origin.y + 16.0),
             color: self.tokens.text_primary,
             size: Pixels(11.0),
+            font: crate::theme::default_cjk_font(),
             ..Text::default()
         });
 
@@ -571,10 +926,172 @@ impl canvas::Program<Message> for BranchTreeCanvas {
                 position: Point::new(center.x + 14.0, center.y - 7.0),
                 color: self.tokens.text_primary,
                 size: Pixels(11.0),
+                font: crate::theme::default_cjk_font(),
                 ..Text::default()
             });
         }
 
         vec![frame.into_geometry()]
     }
+}
+
+/// Conversation navigation, history and memory review — not another answer card.
+pub fn context_view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
+    let current = button(
+        row![
+            theme::icon("chat", t.accent_primary),
+            column![
+                text("新的取证分析").size(t.font_sm).color(t.text_primary),
+                text("全库只读 · 已选会话")
+                    .size(t.font_xs)
+                    .color(t.text_muted)
+            ]
+        ]
+        .spacing(8),
+    )
+    .width(Length::Fill)
+    .padding([8, 16])
+    .style(theme::button_nav(t, true))
+    .on_press(Message::AskAgent);
+    let mut runs = Column::new().spacing(2);
+    for run in &app.run_summaries {
+        runs = runs.push(
+            button(text(demo::mask_content(&run.question, app.demo_mode)).size(t.font_xs))
+                .width(Length::Fill)
+                .padding([8, 16])
+                .style(theme::button_nav(
+                    t,
+                    app.selected_run_id.as_deref() == Some(run.id.as_str()),
+                ))
+                .on_press(Message::LoadRunRecord(run.id.clone())),
+        );
+    }
+    if app.run_summaries.is_empty() {
+        runs = runs.push(
+            container(
+                text("运行记录会出现在这里")
+                    .size(t.font_xs)
+                    .color(t.text_muted),
+            )
+            .padding([8, 16]),
+        );
+    }
+    let mut candidates = Column::new().spacing(2);
+    if app.memory_candidates.is_empty() {
+        candidates = candidates.push(
+            container(text("暂无记忆候选").size(t.font_xs).color(t.text_muted)).padding([6, 16]),
+        );
+    } else {
+        for candidate in app.memory_candidates.iter().take(12) {
+            let action: Element<'_, Message> = if candidate.approved {
+                text("已确认").size(10.0).color(t.status_ok).into()
+            } else {
+                button(theme::icon("check", t.status_ok))
+                    .padding(5)
+                    .style(theme::button_tool(t, false))
+                    .on_press(Message::ApproveMemory(candidate.id))
+                    .into()
+            };
+            candidates = candidates.push(
+                row![
+                    text(demo::mask_content(&candidate.content, app.demo_mode))
+                        .size(t.font_xs)
+                        .color(t.text_secondary)
+                        .width(Length::Fill),
+                    action,
+                    button(theme::icon("trash", t.text_muted))
+                        .padding(5)
+                        .style(theme::button_tool(t, false))
+                        .on_press(Message::DeleteMemoryCandidate(candidate.id)),
+                ]
+                .spacing(3)
+                .align_y(Alignment::Start)
+                .padding(iced::Padding {
+                    top: 4.0,
+                    right: 10.0,
+                    bottom: 4.0,
+                    left: 16.0,
+                }),
+            );
+        }
+    }
+    let evidence = app.number_audit.primary_verified.len()
+        + app.number_audit.relayed.len()
+        + app.number_audit.unverified.len();
+    let mut body = column![
+        container(text("助手").size(t.font_lg).color(t.text_primary)).padding(iced::Padding {
+            top: 16.0,
+            right: 16.0,
+            bottom: 8.0,
+            left: 16.0
+        }),
+        current,
+        container(text("运行记录").size(t.font_xs).color(t.text_muted)).padding(iced::Padding {
+            top: 24.0,
+            right: 16.0,
+            bottom: 6.0,
+            left: 16.0
+        }),
+        runs,
+        container(
+            row![
+                text("记忆候选").size(t.font_xs).color(t.text_muted),
+                Space::with_width(Length::Fill),
+                button(theme::icon("refresh", t.text_muted))
+                    .padding(5)
+                    .style(theme::button_tool(t, false))
+                    .on_press(Message::RefreshMemories),
+                button(theme::icon("trash", t.text_muted))
+                    .padding(5)
+                    .style(theme::button_tool(t, false))
+                    .on_press(Message::ClearMemories),
+            ]
+            .spacing(2)
+            .align_y(Alignment::Center),
+        )
+        .padding(iced::Padding {
+            top: 18.0,
+            right: 10.0,
+            bottom: 4.0,
+            left: 16.0,
+        }),
+        candidates,
+        container(
+            row![
+                text_input("添加记忆候选…", &app.memory_input)
+                    .on_input(Message::MemoryInputChanged)
+                    .on_submit(Message::AddMemoryCandidate)
+                    .padding([6, 8])
+                    .size(t.font_xs)
+                    .style(theme::text_input_style(t))
+                    .width(Length::Fill),
+                button(theme::icon("plus", t.text_secondary))
+                    .padding(6)
+                    .style(theme::button_tool(t, false))
+                    .on_press(Message::AddMemoryCandidate),
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center),
+        )
+        .padding(iced::Padding {
+            top: 6.0,
+            right: 10.0,
+            bottom: 6.0,
+            left: 16.0,
+        }),
+    ]
+    .spacing(4);
+    if let Some(status) = &app.memory_status {
+        body =
+            body.push(container(text(status).size(t.font_xs).color(t.text_muted)).padding([2, 16]));
+    }
+    body = body.push(
+        container(
+            text(format!("{evidence} 项数字审计 · 外部动作须审批"))
+                .size(10.0)
+                .color(t.text_muted),
+        )
+        .padding(16),
+    );
+    body.into()
 }

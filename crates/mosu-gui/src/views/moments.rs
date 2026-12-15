@@ -39,9 +39,17 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
             .style(theme::container_badge(
                 Color {
                     a: 0.16,
-                    ..if using_sample { t.status_warn } else { t.status_ok }
+                    ..if using_sample {
+                        t.status_warn
+                    } else {
+                        t.status_ok
+                    }
                 },
-                if using_sample { t.status_warn } else { t.status_ok },
+                if using_sample {
+                    t.status_warn
+                } else {
+                    t.status_ok
+                },
                 t.radius_pill,
             )),
         ]
@@ -57,7 +65,11 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
             row![
                 container(text("微信").size(t.font_xs))
                     .padding([2, 6])
-                    .style(theme::container_badge(t.brand_wechat, Color::WHITE, t.radius_sm)),
+                    .style(theme::container_badge(
+                        t.brand_wechat,
+                        Color::WHITE,
+                        t.radius_sm
+                    )),
                 text(demo::mask_name(&m.author_name, app.demo_mode))
                     .size(t.font_md)
                     .color(t.text_primary)

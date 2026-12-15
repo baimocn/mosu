@@ -66,7 +66,10 @@ pub fn mask_path(raw: &str, enabled: bool) -> String {
                 return seg.to_string();
             }
             let is_last = seg_idx + 1 == total;
-            if is_last && let Some((stem, ext)) = seg.rsplit_once('.') && !stem.is_empty() {
+            if is_last
+                && let Some((stem, ext)) = seg.rsplit_once('.')
+                && !stem.is_empty()
+            {
                 let masked_stem = mask_segment_equal_len(stem, seed ^ (seg_idx as u64));
                 return format!("{masked_stem}.{ext}");
             }
@@ -131,8 +134,8 @@ fn mask_char_for_name(ch: char, seed: u64, idx: usize) -> char {
         if idx == 0 {
             CJK_SURNAMES[(seed as usize) % CJK_SURNAMES.len()]
         } else {
-            let pick = ((seed.wrapping_add((idx as u64).wrapping_mul(17))) as usize)
-                % CJK_GIVEN.len();
+            let pick =
+                ((seed.wrapping_add((idx as u64).wrapping_mul(17))) as usize) % CJK_GIVEN.len();
             CJK_GIVEN[pick]
         }
     } else if ch.is_ascii_uppercase() {

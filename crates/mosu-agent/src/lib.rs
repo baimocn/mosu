@@ -16,10 +16,10 @@ pub mod tree;
 pub const CRATE_NAME: &str = "mosu-agent";
 
 pub use audit::{
-    ContractEvaluationInput, ContractReport, ForbiddenRuleId, ForbiddenViolation,
-    NumberAuditEntry, NumberAuditReport, NumberAuditStatus, PipelineStage, StageEvaluation,
-    StageStatusCode, audit_numbers, classify_tool_stage, evaluate_contract,
-    extract_inference_sentences, extract_numbers, has_number_source, is_structural_number,
+    ContractEvaluationInput, ContractReport, ForbiddenRuleId, ForbiddenViolation, NumberAuditEntry,
+    NumberAuditReport, NumberAuditStatus, PipelineStage, StageEvaluation, StageStatusCode,
+    audit_numbers, classify_tool_stage, evaluate_contract, extract_inference_sentences,
+    extract_numbers, has_number_source, is_structural_number,
 };
 pub use engine::{
     AgentEngine, AgentLlm, AskOptions, CancellationHandle, DEFAULT_SYSTEM_PROMPT,
@@ -48,8 +48,8 @@ pub use tree::{
 mod tests {
     use std::collections::{BTreeSet, VecDeque};
     use std::path::PathBuf;
-    use std::sync::{Arc, Mutex};
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
 
     use async_trait::async_trait;
     use chrono::{Local, TimeZone};
@@ -123,7 +123,12 @@ mod tests {
                 .messages
                 .iter()
                 .filter(|m| query.source.is_none_or(|s| m.source == s))
-                .filter(|m| query.session_id.as_deref().is_none_or(|s| m.session_id == s))
+                .filter(|m| {
+                    query
+                        .session_id
+                        .as_deref()
+                        .is_none_or(|s| m.session_id == s)
+                })
                 .skip(query.offset)
                 .take(query.limit)
                 .cloned()
@@ -565,7 +570,10 @@ mod tests {
         assert_eq!(audit.unverified, vec!["9999".to_string()]);
         // Date numbers (2026, 2, 10) are structurally exempted
         assert!(!audit.unverified.contains(&"2026".to_string()));
-        assert_eq!(audit.inference_sentences, vec!["他可能在疏远你".to_string()]);
+        assert_eq!(
+            audit.inference_sentences,
+            vec!["他可能在疏远你".to_string()]
+        );
 
         let footnote = audit.markdown_footnote().expect("should generate footnote");
         assert!(footnote.contains("9999"));
@@ -629,10 +637,12 @@ mod tests {
             model_routing: &StageModelRouting::single_model("deepseek-chat"),
             branches: &BranchTree::new(),
         });
-        assert!(empty_contract
-            .forbidden_violations
-            .iter()
-            .any(|v| v.rule == ForbiddenRuleId::NoAnswerWithoutEvidence));
+        assert!(
+            empty_contract
+                .forbidden_violations
+                .iter()
+                .any(|v| v.rule == ForbiddenRuleId::NoAnswerWithoutEvidence)
+        );
     }
 
     // ------------------------------------------------------------------------
@@ -691,7 +701,10 @@ mod tests {
 
         let mut rx = engine.subscribe_events();
         let record = engine
-            .ask("帮我统计全库消息数，并找一下和咖啡相关的原话", AskOptions::default())
+            .ask(
+                "帮我统计全库消息数，并找一下和咖啡相关的原话",
+                AskOptions::default(),
+            )
             .await
             .expect("ask should succeed");
 
@@ -787,7 +800,8 @@ mod tests {
                 },
                 // Main turn 2: cite relayed number from subagent (plus primary tool call not executed)
                 LlmCompletionResponse {
-                    content: "数据库健康检查通过，参考子代理回报共 5 条消息，子代理提到 8848。".into(),
+                    content: "数据库健康检查通过，参考子代理回报共 5 条消息，子代理提到 8848。"
+                        .into(),
                     tool_calls: Vec::new(),
                     prompt_tokens: 100,
                     completion_tokens: 30,

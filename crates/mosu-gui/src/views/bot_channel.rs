@@ -33,6 +33,75 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
     .padding(t.space_md)
     .style(theme::container_card(t));
 
+    let clone_button = if app.clone_loading {
+        button(text("正在分批提炼克隆画像...").size(t.font_xs))
+            .padding([7, 14])
+            .style(theme::button_secondary(t))
+    } else {
+        button(text("构建会话级自画像").size(t.font_xs))
+            .padding([7, 14])
+            .style(theme::button_primary(t))
+            .on_press(Message::BuildCloneProfile)
+    };
+    let mut clone_col = column![
+        text("克隆自己 · 全局基础人设 + 会话级自画像")
+            .size(t.font_md)
+            .color(t.text_primary),
+        text("对所选会话与日期范围内的双方文本做分批提炼；开始前请确认隐私范围。图片、文件、语音不会被发送。")
+            .size(t.font_xs)
+            .color(t.text_muted),
+        row![
+            text_input("会话 ID", &app.clone_session_id)
+                .on_input(Message::CloneSessionChanged)
+                .padding(8)
+                .size(t.font_sm)
+                .style(theme::text_input_style(t))
+                .width(Length::Fill),
+            text_input("开始 YYYY-MM-DD", &app.clone_start_date)
+                .on_input(Message::CloneStartChanged)
+                .padding(8)
+                .size(t.font_sm)
+                .style(theme::text_input_style(t)),
+            text_input("结束 YYYY-MM-DD", &app.clone_end_date)
+                .on_input(Message::CloneEndChanged)
+                .padding(8)
+                .size(t.font_sm)
+                .style(theme::text_input_style(t)),
+            clone_button,
+        ]
+        .spacing(t.space_sm)
+        .align_y(Alignment::Center),
+    ]
+    .spacing(t.space_sm);
+    if let Some(error) = &app.clone_error {
+        clone_col = clone_col.push(text(error).size(t.font_xs).color(t.status_err));
+    }
+    if let Some(profile) = &app.clone_profile {
+        clone_col = clone_col
+            .push(
+                text(format!(
+                    "已处理 {} 条消息，分 {} 批提炼",
+                    profile.message_count, profile.chunk_count
+                ))
+                .size(t.font_xs)
+                .color(t.status_ok),
+            )
+            .push(
+                container(
+                    text(profile.profile.clone())
+                        .size(t.font_sm)
+                        .color(t.text_secondary),
+                )
+                .width(Length::Fill)
+                .padding(t.space_sm)
+                .style(theme::container_elevated(t)),
+            );
+    }
+    let clone_card = container(clone_col)
+        .width(Length::Fill)
+        .padding(t.space_md)
+        .style(theme::container_card(t));
+
     // Left column: Bot persona & AI-tone hard checker
     let persona_row = row![
         button(text("模仿者 (mimic)").size(t.font_xs))
@@ -47,7 +116,11 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
     .spacing(t.space_xs);
 
     let check_panel: Element<'_, Message> = if let Some(res) = &app.bot_check_result {
-        let color = if res.passed { t.status_ok } else { t.status_err };
+        let color = if res.passed {
+            t.status_ok
+        } else {
+            t.status_err
+        };
         let title = if res.passed {
             "AI 腔硬校验通过 (Passed)"
         } else {
@@ -62,20 +135,15 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
             );
         } else {
             for v in &res.violations {
-                violations_col = violations_col.push(text(format!("• {v}")).size(t.font_xs).color(t.status_err));
+                violations_col =
+                    violations_col.push(text(format!("• {v}")).size(t.font_xs).color(t.status_err));
             }
         }
-        container(
-            column![
-                text(title).size(t.font_sm).color(color),
-                violations_col,
-            ]
-            .spacing(4),
-        )
-        .width(Length::Fill)
-        .padding(t.space_sm)
-        .style(theme::container_elevated(t))
-        .into()
+        container(column![text(title).size(t.font_sm).color(color), violations_col,].spacing(4))
+            .width(Length::Fill)
+            .padding(t.space_sm)
+            .style(theme::container_elevated(t))
+            .into()
     } else {
         text("输入候选回复以实时运行 AI 腔硬校验")
             .size(t.font_xs)
@@ -96,7 +164,10 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
                 container(text(if *passed { "自然" } else { "AI腔" }).size(t.font_xs))
                     .padding([1, 6])
                     .style(theme::container_badge(
-                        Color { a: 0.16, ..badge_col },
+                        Color {
+                            a: 0.16,
+                            ..badge_col
+                        },
                         badge_col,
                         t.radius_sm,
                     )),
@@ -119,10 +190,13 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
 
     let mut bot_col = column![
         row![
-            text(format!("数字分身对话调试 & AI 腔硬校验（模型: {}）", app.bot_model_input))
-                .size(t.font_md)
-                .color(t.text_primary)
-                .width(Length::Fill),
+            text(format!(
+                "数字分身对话调试 & AI 腔硬校验（模型: {}）",
+                app.bot_model_input
+            ))
+            .size(t.font_md)
+            .color(t.text_primary)
+            .width(Length::Fill),
             persona_row,
         ]
         .align_y(Alignment::Center),
@@ -131,11 +205,14 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
             .padding(8)
             .size(t.font_sm)
             .style(theme::text_input_style(t)),
-        text_input("候选分身回复（实时检测「很高兴为您」「总而言之」等禁用词）...", &app.bot_draft_reply)
-            .on_input(Message::BotDraftChanged)
-            .padding(8)
-            .size(t.font_sm)
-            .style(theme::text_input_style(t)),
+        text_input(
+            "候选分身回复（实时检测「很高兴为您」「总而言之」等禁用词）...",
+            &app.bot_draft_reply
+        )
+        .on_input(Message::BotDraftChanged)
+        .padding(8)
+        .size(t.font_sm)
+        .style(theme::text_input_style(t)),
         row![
             live_btn,
             button(text("运行 AI 腔校验").size(t.font_xs))
@@ -157,21 +234,22 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
                 .width(Length::Fill)
                 .padding(t.space_sm)
                 .style(theme::container_badge(
-                    Color { a: 0.14, ..t.status_warn },
+                    Color {
+                        a: 0.14,
+                        ..t.status_warn
+                    },
                     t.status_warn,
                     t.radius_sm,
                 )),
         );
     }
 
-    bot_col = bot_col
-        .push(check_panel)
-        .push(
-            container(log_col)
-                .width(Length::Fill)
-                .padding(t.space_sm)
-                .style(theme::container_elevated(t)),
-        );
+    bot_col = bot_col.push(check_panel).push(
+        container(log_col)
+            .width(Length::Fill)
+            .padding(t.space_sm)
+            .style(theme::container_elevated(t)),
+    );
 
     let bot_card = container(bot_col)
         .width(Length::Fill)
@@ -200,7 +278,10 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
                 container(text(ilink_status_text).size(t.font_xs))
                     .padding([3, 10])
                     .style(theme::container_badge(
-                        Color { a: 0.18, ..ilink_color },
+                        Color {
+                            a: 0.18,
+                            ..ilink_color
+                        },
                         ilink_color,
                         t.radius_pill,
                     )),
@@ -238,15 +319,21 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
                 container(text(&app.dispatch_state).size(t.font_xs))
                     .padding([3, 10])
                     .style(theme::container_badge(
-                        Color { a: 0.16, ..t.status_ok },
+                        Color {
+                            a: 0.16,
+                            ..t.status_ok
+                        },
                         t.status_ok,
                         t.radius_pill,
                     )),
             ]
             .align_y(Alignment::Center),
-            text(format!("监听地址: {} (仅限 loopback 127.0.0.1)", app.dispatch_endpoint))
-                .size(t.font_xs)
-                .color(t.text_muted),
+            text(format!(
+                "监听地址: {} (仅限 loopback 127.0.0.1)",
+                app.dispatch_endpoint
+            ))
+            .size(t.font_xs)
+            .color(t.text_muted),
             container(dispatch_logs)
                 .width(Length::Fill)
                 .padding(t.space_sm)
@@ -260,6 +347,7 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
 
     let body = column![
         isolation_banner,
+        clone_card,
         row![
             bot_card,
             column![ilink_card, dispatch_card]

@@ -1,7 +1,5 @@
 //! LLM client abstraction (`LlmClient`) and OpenAI-compatible HTTP client (`OpenAiCompatClient`).
 
-use std::time::Duration;
-
 use async_trait::async_trait;
 use mosu_model::{MosuError, Result};
 use serde::{Deserialize, Serialize};
@@ -58,30 +56,7 @@ pub struct OpenAiCompatClient {
     model: String,
     temperature: f32,
     max_tokens: u32,
-    http: reqwest::Client,
-}
-
-#[derive(Serialize)]
-struct ChatCompletionRequest<'a> {
-    model: &'a str,
-    messages: &'a [ChatMessage],
-    temperature: f32,
-    max_tokens: u32,
-}
-
-#[derive(Deserialize)]
-struct ChatCompletionResponse {
-    choices: Vec<ChatChoice>,
-}
-
-#[derive(Deserialize)]
-struct ChatChoice {
-    message: ChatChoiceMessage,
-}
-
-#[derive(Deserialize)]
-struct ChatChoiceMessage {
-    content: Option<String>,
+    protocol: mosu_ai::Protocol,
 }
 
 impl OpenAiCompatClient {
@@ -91,18 +66,13 @@ impl OpenAiCompatClient {
         api_key: impl Into<String>,
         model: impl Into<String>,
     ) -> Result<Self> {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(60))
-            .build()
-            .map_err(|e| MosuError::Other(format!("failed to build HTTP client: {e}")))?;
-
         Ok(Self {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             api_key: api_key.into(),
             model: model.into(),
             temperature: 0.8,
             max_tokens: 300,
-            http,
+            protocol: mosu_ai::Protocol::OpenAiChat,
         })
     }
 
@@ -118,9 +88,9 @@ impl OpenAiCompatClient {
         self
     }
 
-    /// Override the underlying `reqwest::Client` (e.g. custom timeout or proxy).
-    pub fn with_http_client(mut self, http: reqwest::Client) -> Self {
-        self.http = http;
+    /// Select one of the unified OpenAI/Anthropic/Gemini protocols.
+    pub fn with_protocol(mut self, protocol: mosu_ai::Protocol) -> Self {
+        self.protocol = protocol;
         self
     }
 
@@ -143,54 +113,39 @@ impl OpenAiCompatClient {
 #[async_trait]
 impl LlmClient for OpenAiCompatClient {
     async fn chat(&self, messages: &[ChatMessage]) -> Result<String> {
-        let payload = ChatCompletionRequest {
-            model: &self.model,
-            messages,
-            temperature: self.temperature,
-            max_tokens: self.max_tokens,
+        let client = mosu_ai::AiClient::new(&self.base_url, &self.api_key, self.protocol)
+            .map_err(|e| MosuError::Other(format!("初始化 LLM 客户端失败: {e}")))?;
+        let request = mosu_ai::CompletionRequest {
+            model: self.model.clone(),
+            messages: messages
+                .iter()
+                .map(|message| mosu_ai::Message {
+                    role: match message.role.as_str() {
+                        "system" => mosu_ai::Role::System,
+                        "assistant" => mosu_ai::Role::Assistant,
+                        _ => mosu_ai::Role::User,
+                    },
+                    content: message.content.clone(),
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                    name: None,
+                })
+                .collect(),
+            tools: Vec::new(),
+            temperature: Some(self.temperature),
+            max_tokens: Some(self.max_tokens),
         };
-
-        let mut req = self
-            .http
-            .post(self.completions_url())
-            .header("Content-Type", "application/json")
-            .json(&payload);
-
-        if !self.api_key.is_empty() {
-            req = req.bearer_auth(&self.api_key);
-        }
-
-        let resp = req
-            .send()
+        let response = client
+            .complete(request)
             .await
             .map_err(|e| MosuError::Other(format!("LLM request failed: {e}")))?;
-
-        let status = resp.status();
-        let body = resp
-            .text()
-            .await
-            .map_err(|e| MosuError::Other(format!("failed to read LLM response body: {e}")))?;
-
-        if !status.is_success() {
-            return Err(MosuError::Other(format!(
-                "LLM API returned HTTP {}: {}",
-                status.as_u16(),
-                body
-            )));
+        let content = response.content.trim().to_string();
+        if content.is_empty() {
+            return Err(MosuError::Parse(
+                "LLM response contained no message content".into(),
+            ));
         }
-
-        let parsed: ChatCompletionResponse = serde_json::from_str(&body).map_err(|e| {
-            MosuError::Parse(format!("failed to parse LLM response JSON: {e}"))
-        })?;
-
-        let content = parsed
-            .choices
-            .into_iter()
-            .next()
-            .and_then(|c| c.message.content)
-            .ok_or_else(|| MosuError::Parse("LLM response contained no message content".into()))?;
-
-        Ok(content.trim().to_string())
+        Ok(content)
     }
 }
 

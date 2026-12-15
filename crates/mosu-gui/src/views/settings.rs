@@ -65,9 +65,12 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
                     .size(t.font_md)
                     .color(t.text_primary)
                     .width(Length::Fill),
-                text(format!("配置文件: {}", demo::mask_path(&app.config_path.display().to_string(), app.demo_mode)))
-                    .size(t.font_xs)
-                    .color(t.text_muted),
+                text(format!(
+                    "配置文件: {}",
+                    demo::mask_path(&app.config_path.display().to_string(), app.demo_mode)
+                ))
+                .size(t.font_xs)
+                .color(t.text_muted),
             ]
             .align_y(Alignment::Center),
             row![
@@ -96,7 +99,9 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
             .spacing(t.space_md),
             row![
                 column![
-                    text("输出协议 (Protocol)").size(t.font_xs).color(t.text_muted),
+                    text("输出协议 (Protocol)")
+                        .size(t.font_xs)
+                        .color(t.text_muted),
                     proto_row,
                 ]
                 .spacing(4)
@@ -146,7 +151,10 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
                             container(text(state_label).size(t.font_xs))
                                 .padding([1, 5])
                                 .style(theme::container_badge(
-                                    Color { a: 0.16, ..state_color },
+                                    Color {
+                                        a: 0.16,
+                                        ..state_color
+                                    },
                                     state_color,
                                     t.radius_sm,
                                 )),
@@ -169,7 +177,9 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
                 }
             } else {
                 model_rows = model_rows.push(
-                    text("未检测到该家族模型").size(t.font_xs).color(t.text_muted),
+                    text("未检测到该家族模型")
+                        .size(t.font_xs)
+                        .color(t.text_muted),
                 );
             }
 
@@ -180,7 +190,11 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
                         row![
                             container(text(info.badge).size(t.font_xs))
                                 .padding([2, 6])
-                                .style(theme::container_badge(fam_color, Color::WHITE, t.radius_sm)),
+                                .style(theme::container_badge(
+                                    fam_color,
+                                    Color::WHITE,
+                                    t.radius_sm
+                                )),
                             text(info.label).size(t.font_sm).color(t.text_primary),
                         ]
                         .spacing(t.space_xs)
@@ -239,7 +253,10 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
                 container(text(app.stage_routing.status_label()).size(t.font_xs))
                     .padding([3, 10])
                     .style(theme::container_badge(
-                        Color { a: 0.16, ..routing_color },
+                        Color {
+                            a: 0.16,
+                            ..routing_color
+                        },
                         routing_color,
                         t.radius_pill,
                     )),
@@ -247,7 +264,9 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
             .align_y(Alignment::Center),
             row![
                 column![
-                    text("IM 管家取证模型 (Collect)").size(t.font_xs).color(t.text_muted),
+                    text("IM 管家取证模型 (Collect)")
+                        .size(t.font_xs)
+                        .color(t.text_muted),
                     text_input("例如 deepseek-chat", &app.collect_model_input)
                         .on_input(Message::CollectModelChanged)
                         .padding(8)
@@ -257,7 +276,9 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
                 .spacing(4)
                 .width(Length::Fill),
                 column![
-                    text("IM 管家成文模型 (Write，留空则单模型)").size(t.font_xs).color(t.text_muted),
+                    text("IM 管家成文模型 (Write，留空则单模型)")
+                        .size(t.font_xs)
+                        .color(t.text_muted),
                     text_input("例如 claude-sonnet-4", &app.write_model_input)
                         .on_input(Message::WriteModelChanged)
                         .padding(8)
@@ -267,7 +288,9 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
                 .spacing(4)
                 .width(Length::Fill),
                 column![
-                    text("数字分身模型 (Bot)").size(t.font_xs).color(t.text_muted),
+                    text("数字分身模型 (Bot)")
+                        .size(t.font_xs)
+                        .color(t.text_muted),
                     text_input("例如 gpt-4o-mini", &app.bot_model_input)
                         .on_input(Message::BotModelChanged)
                         .padding(8)
@@ -280,6 +303,50 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
                     .padding([8, 16])
                     .style(theme::button_primary(t))
                     .on_press(Message::ApplyStageRouting),
+            ]
+            .spacing(t.space_md)
+            .align_y(Alignment::End),
+            row![
+                column![
+                    text("回复建议模型 (Reply)")
+                        .size(t.font_xs)
+                        .color(t.text_muted),
+                    text_input("例如 deepseek-chat", &app.reply_model_input)
+                        .on_input(Message::ReplyModelChanged)
+                        .padding(8)
+                        .size(t.font_sm)
+                        .style(theme::text_input_style(t)),
+                ]
+                .spacing(4)
+                .width(Length::Fill),
+                column![
+                    text("分析摘要模型 (Analytics)")
+                        .size(t.font_xs)
+                        .color(t.text_muted),
+                    text_input("例如 deepseek-chat", &app.analytics_model_input)
+                        .on_input(Message::AnalyticsModelChanged)
+                        .padding(8)
+                        .size(t.font_sm)
+                        .style(theme::text_input_style(t)),
+                ]
+                .spacing(4)
+                .width(Length::Fill),
+                column![
+                    text("克隆画像模型 (Clone)")
+                        .size(t.font_xs)
+                        .color(t.text_muted),
+                    text_input("例如 claude-sonnet-4", &app.clone_model_input)
+                        .on_input(Message::CloneModelChanged)
+                        .padding(8)
+                        .size(t.font_sm)
+                        .style(theme::text_input_style(t)),
+                ]
+                .spacing(4)
+                .width(Length::Fill),
+                button(text("保存配置").size(t.font_sm))
+                    .padding([8, 16])
+                    .style(theme::button_secondary(t))
+                    .on_press(Message::SaveConfig),
             ]
             .spacing(t.space_md)
             .align_y(Alignment::End),

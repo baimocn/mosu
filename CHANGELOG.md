@@ -3,6 +3,31 @@
 本项目的重大变更都记录在此。格式遵循
 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [2.0.0-alpha.3] - 2026-12-16
+
+### 新增
+
+- **桌面工作台重设计**：56px 图标轨 + 48px 顶栏 + 可折叠/可拖拽调宽的上下文侧栏；
+  统一浅色/深色 Token、Lucide 线性图标、命令栏 `Ctrl/Cmd+K` 与可用性反馈。
+- **聊天三栏体验**：消息按发送者与 5 分钟窗口分组、会话详情/选中消息侧栏、固定 composer、
+  多选与日期跳转、媒体卡、草稿上的回复建议面板；回复建议仅填草稿，不自动发送。
+- **Agent 与分析工作台**：Agent 单列对话、运行详情折叠区、子代理分支与数字审计展示、
+  内联外部动作审批、记忆候选；分析页紧凑筛选、KPI、24 小时主图、AI 摘要、会话排行和情感。
+- **AI 通道升级**：新增纯 Rust `mosu-ai` 统一多协议客户端、流式 SSE/工具调用聚合、
+  OneBot 11 通道与 iLink 能力；兼容旧版 camelCase 网关配置。
+
+### 修复
+
+- 修复 OpenAI Chat 流式 `tool_calls` 分片未聚合导致 Agent 任务提前结束。
+- 兼容 `openai_chat` / `openai_responses` 配置别名，并在解析失败时不再静默丢失网关模型。
+
+### 验证
+
+- 真机 `~/.mosu/index.db` 启动与隔离 Xvfb 截图验收；3008 网关 `deepseek-v4.1-flash`
+  实测回复建议、分析摘要和 Agent 只读取证。
+- `cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings` 与
+  真实索引分页/媒体/语音门禁通过。
+
 ## [Unreleased]
 
 ### 新增

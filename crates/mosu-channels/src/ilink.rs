@@ -13,7 +13,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use aes::Aes128;
+use base64::Engine;
 use chrono::Utc;
+use ecb::cipher::{BlockEncryptMut, KeyInit, block_padding::Pkcs7};
+use md5::{Digest as _, Md5};
 use mosu_bot::BotService;
 use mosu_model::{MosuError, Result};
 use reqwest::Client;
@@ -40,6 +44,8 @@ pub const ITEM_VIDEO: u32 = 5;
 
 /// Default long-poll hold timeout in seconds (server holds ~35s).
 pub const DEFAULT_LONG_POLL_TIMEOUT_SECS: u64 = 35;
+/// WeChat CDN used by the iLink media upload flow.
+pub const DEFAULT_ILINK_CDN_BASE_URL: &str = "https://novac2c.cdn.weixin.qq.com/c2c";
 
 static UIN_NONCE: AtomicU64 = AtomicU64::new(1);
 
@@ -213,6 +219,7 @@ pub struct HttpILinkTransport {
     base_url: String,
     token: String,
     long_poll_timeout: Duration,
+    cdn_base_url: String,
 }
 
 impl HttpILinkTransport {
@@ -227,7 +234,15 @@ impl HttpILinkTransport {
             base_url: config.base_url.trim_end_matches('/').to_string(),
             token: config.token.clone(),
             long_poll_timeout: Duration::from_secs(config.long_poll_timeout_secs),
+            cdn_base_url: DEFAULT_ILINK_CDN_BASE_URL.to_string(),
         })
+    }
+
+    /// Overrides the CDN base URL (used by deterministic protocol tests).
+    #[must_use]
+    pub fn with_cdn_base_url(mut self, cdn_base_url: impl Into<String>) -> Self {
+        self.cdn_base_url = cdn_base_url.into().trim_end_matches('/').to_string();
+        self
     }
 
     fn base_info() -> Value {
@@ -252,6 +267,198 @@ impl HttpILinkTransport {
         }
         req
     }
+
+    /// Uploads and sends an image through the official iLink CDN flow.
+    pub async fn send_image(
+        &self,
+        to_user_id: &str,
+        context_token: &str,
+        file_name: &str,
+        bytes: &[u8],
+    ) -> Result<()> {
+        self.send_media(to_user_id, context_token, file_name, bytes, 1)
+            .await
+    }
+
+    /// Uploads and sends a file through the official iLink CDN flow.
+    pub async fn send_file(
+        &self,
+        to_user_id: &str,
+        context_token: &str,
+        file_name: &str,
+        bytes: &[u8],
+    ) -> Result<()> {
+        self.send_media(to_user_id, context_token, file_name, bytes, 3)
+            .await
+    }
+
+    async fn send_media(
+        &self,
+        to_user_id: &str,
+        context_token: &str,
+        file_name: &str,
+        plain: &[u8],
+        media_type: u32,
+    ) -> Result<()> {
+        if plain.is_empty() {
+            return Err(MosuError::InvalidArgument("empty media payload".to_string()));
+        }
+        let filekey = uuid::Uuid::new_v4().simple().to_string();
+        let aes_key = uuid::Uuid::new_v4().into_bytes();
+        let aes_key_hex = hex_encode(&aes_key);
+        let ciphertext = encrypt_aes_ecb_pkcs7(plain, &aes_key)?;
+        let raw_md5 = format!("{:x}", Md5::digest(plain));
+        let upload_body = json!({
+            "filekey": filekey,
+            "media_type": media_type,
+            "to_user_id": to_user_id,
+            "rawsize": plain.len(),
+            "rawfilemd5": raw_md5,
+            "filesize": ciphertext.len(),
+            "no_need_thumb": true,
+            "aeskey": aes_key_hex,
+            "base_info": Self::base_info(),
+        });
+        let upload_url = format!("{}/ilink/bot/getuploadurl", self.base_url);
+        let response = self
+            .apply_headers(self.client.post(&upload_url))
+            .timeout(Duration::from_secs(20))
+            .json(&upload_body)
+            .send()
+            .await
+            .map_err(|e| MosuError::Other(format!("iLink getuploadurl failed: {e}")))?;
+        let status = response.status();
+        let raw = response
+            .text()
+            .await
+            .map_err(|e| MosuError::Other(format!("iLink getuploadurl read failed: {e}")))?;
+        if !status.is_success() {
+            return Err(MosuError::Other(format!(
+                "iLink getuploadurl HTTP {status}: {}",
+                raw.chars().take(300).collect::<String>()
+            )));
+        }
+        let parsed: Value = serde_json::from_str(&raw)?;
+        let upload_param = parsed
+            .get("upload_param")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| MosuError::Parse("iLink getuploadurl missing upload_param".to_string()))?;
+
+        let cdn_url = format!(
+            "{}/upload?encrypted_query_param={}&filekey={filekey}",
+            self.cdn_base_url,
+            urlencoding_encode(upload_param)
+        );
+        let response = self
+            .client
+            .post(cdn_url)
+            .header("Content-Type", "application/octet-stream")
+            .timeout(Duration::from_secs(60))
+            .body(ciphertext)
+            .send()
+            .await
+            .map_err(|e| MosuError::Other(format!("iLink CDN upload failed: {e}")))?;
+        let status = response.status();
+        let encrypted_param = response
+            .headers()
+            .get("x-encrypted-param")
+            .and_then(|value| value.to_str().ok())
+            .map(ToOwned::to_owned);
+        if !status.is_success() {
+            return Err(MosuError::Other(format!("iLink CDN upload HTTP {status}")));
+        }
+        let encrypted_param = encrypted_param.ok_or_else(|| {
+            MosuError::Parse("iLink CDN response missing x-encrypted-param".to_string())
+        })?;
+
+        let aes_key_b64 = base64::engine::general_purpose::STANDARD.encode(aes_key_hex.as_bytes());
+        let media = json!({
+            "encrypt_query_param": encrypted_param,
+            "aes_key": aes_key_b64,
+            "encrypt_type": 1,
+        });
+        let item = if media_type == 1 {
+            json!({
+                "type": ITEM_IMAGE,
+                "image_item": { "media": media }
+            })
+        } else {
+            json!({
+                "type": ITEM_FILE,
+                "file_item": {
+                    "media": media,
+                    "file_name": file_name,
+                    "md5": format!("{:x}", Md5::digest(plain)),
+                    "len": plain.len().to_string(),
+                }
+            })
+        };
+        let body = json!({
+            "msg": {
+                "to_user_id": to_user_id,
+                "client_id": format!("mosu-{}", uuid::Uuid::new_v4().simple()),
+                "message_type": MSG_TYPE_BOT,
+                "message_state": MSG_STATE_FINISH,
+                "context_token": context_token,
+                "item_list": [item],
+            },
+            "base_info": Self::base_info(),
+        });
+        let url = format!("{}/ilink/bot/sendmessage", self.base_url);
+        let response = self
+            .apply_headers(self.client.post(&url))
+            .timeout(Duration::from_secs(20))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| MosuError::Other(format!("iLink media sendmessage failed: {e}")))?;
+        let status = response.status();
+        if !status.is_success() {
+            let raw = response.text().await.unwrap_or_default();
+            return Err(MosuError::Other(format!(
+                "iLink media sendmessage HTTP {status}: {}",
+                raw.chars().take(300).collect::<String>()
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn encrypt_aes_ecb_pkcs7(plain: &[u8], key: &[u8; 16]) -> Result<Vec<u8>> {
+    let cipher = ecb::Encryptor::<Aes128>::new_from_slice(key)
+        .map_err(|_| MosuError::Crypto("invalid iLink AES key".to_string()))?;
+    let mut buffer = plain.to_vec();
+    buffer.resize(plain.len() + 16, 0);
+    let encrypted_len = cipher
+        .encrypt_padded_mut::<Pkcs7>(&mut buffer, plain.len())
+        .map_err(|_| MosuError::Crypto("iLink media padding failed".to_string()))?
+        .len();
+    buffer.truncate(encrypted_len);
+    Ok(buffer)
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(char::from(HEX[usize::from(byte >> 4)]));
+        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    out
+}
+
+fn urlencoding_encode(value: &str) -> String {
+    value
+        .bytes()
+        .map(|byte| {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+                char::from(byte).to_string()
+            } else {
+                format!("%{byte:02X}")
+            }
+        })
+        .collect()
 }
 
 #[async_trait]

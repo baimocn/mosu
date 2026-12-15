@@ -12,13 +12,17 @@ mosu-source-wechat.workspace = true
 mosu-source-qqnt.workspace = true
 mosu-index.workspace = true
 mosu-analytics.workspace = true
+mosu-ai.workspace = true
 mosu-agent.workspace = true
 mosu-bot.workspace = true
 mosu-channels.workspace = true
 
-iced = { version = "0.13", features = ["tokio", "canvas", "advanced", "image"] }
+iced = { version = "0.13", features = ["tokio", "canvas", "advanced", "image", "svg"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }
 chrono = "0.4"
+silk-codec = "=0.4.1"
+rodio = { version = "0.23", default-features = false, features = ["playback"] }
+futures-util = "0.3"

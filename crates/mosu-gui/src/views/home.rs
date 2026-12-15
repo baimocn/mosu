@@ -29,10 +29,30 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
     let source_row = row![wc_card, qq_card].spacing(t.space_md);
 
     let kpi_row = row![
-        kpi_card("总消息数", app.overview.total_messages.to_string(), t.accent_primary, t),
-        kpi_card("本人发出", app.overview.my_messages.to_string(), t.brand_wechat, t),
-        kpi_card("会话总数", app.overview.total_sessions.to_string(), t.brand_qq, t),
-        kpi_card("联系人", app.overview.total_contacts.to_string(), t.status_warn, t),
+        kpi_card(
+            "总消息数",
+            app.overview.total_messages.to_string(),
+            t.accent_primary,
+            t
+        ),
+        kpi_card(
+            "本人发出",
+            app.overview.my_messages.to_string(),
+            t.brand_wechat,
+            t
+        ),
+        kpi_card(
+            "会话总数",
+            app.overview.total_sessions.to_string(),
+            t.brand_qq,
+            t
+        ),
+        kpi_card(
+            "联系人",
+            app.overview.total_contacts.to_string(),
+            t.status_warn,
+            t
+        ),
     ]
     .spacing(t.space_md);
 
@@ -40,15 +60,45 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
         column![
             text("快速入口").size(t.font_md).color(t.text_primary),
             row![
-                quick_entry_btn("浏览双源聊天", "按微信 / QQ NT 筛选会话与气泡流", NavTab::Browse, t),
-                quick_entry_btn("FTS5 全文检索", "跨平台毫秒级中文子串与精确计数", NavTab::Search, t),
-                quick_entry_btn("离线数据分析", "24h 活跃度 / 情感分布 / 四格式导出", NavTab::Analytics, t),
+                quick_entry_btn(
+                    "浏览双源聊天",
+                    "按微信 / QQ NT 筛选会话与气泡流",
+                    NavTab::Browse,
+                    t
+                ),
+                quick_entry_btn(
+                    "FTS5 全文检索",
+                    "跨平台毫秒级中文子串与精确计数",
+                    NavTab::Search,
+                    t
+                ),
+                quick_entry_btn(
+                    "离线数据分析",
+                    "24h 活跃度 / 情感分布 / 四格式导出",
+                    NavTab::Analytics,
+                    t
+                ),
             ]
             .spacing(t.space_md),
             row![
-                quick_entry_btn("IM 管家 Agent", "只读 SQL 沙箱 / 多代理分支树 / 审计", NavTab::Agent, t),
-                quick_entry_btn("数字分身与通道", "AI 腔硬校验 / iLink 心跳 / Dispatch", NavTab::BotChannel, t),
-                quick_entry_btn("模型与系统设置", "9 大家族目录 / 双模型交叉核验", NavTab::Settings, t),
+                quick_entry_btn(
+                    "IM 管家 Agent",
+                    "只读 SQL 沙箱 / 多代理分支树 / 审计",
+                    NavTab::Agent,
+                    t
+                ),
+                quick_entry_btn(
+                    "数字分身与通道",
+                    "AI 腔硬校验 / iLink 心跳 / Dispatch",
+                    NavTab::BotChannel,
+                    t
+                ),
+                quick_entry_btn(
+                    "模型与系统设置",
+                    "9 大家族目录 / 双模型交叉核验",
+                    NavTab::Settings,
+                    t
+                ),
             ]
             .spacing(t.space_md),
         ]
@@ -106,8 +156,16 @@ fn source_status_card<'a>(
     path_display: &str,
     t: DesignTokens,
 ) -> Element<'a, Message> {
-    let status_text = if msg_count > 0 { "已索引 · 只读" } else { "未检测到数据" };
-    let status_color = if msg_count > 0 { t.status_ok } else { t.status_warn };
+    let status_text = if msg_count > 0 {
+        "已索引 · 只读"
+    } else {
+        "未检测到数据"
+    };
+    let status_color = if msg_count > 0 {
+        t.status_ok
+    } else {
+        t.status_warn
+    };
 
     container(
         column![
@@ -116,7 +174,10 @@ fn source_status_card<'a>(
                 container(text(status_text).size(t.font_xs))
                     .padding([3, 8])
                     .style(theme::container_badge(
-                        Color { a: 0.16, ..status_color },
+                        Color {
+                            a: 0.16,
+                            ..status_color
+                        },
                         status_color,
                         t.radius_pill,
                     )),

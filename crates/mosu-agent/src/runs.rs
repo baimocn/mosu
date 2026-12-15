@@ -34,6 +34,15 @@ pub enum AgentEvent {
         step_index: usize,
         model: String,
     },
+    TextDelta {
+        run_id: String,
+        stage: String,
+        delta: String,
+    },
+    ReasoningDelta {
+        run_id: String,
+        delta: String,
+    },
     ToolExecuted {
         run_id: String,
         step_index: usize,
@@ -251,9 +260,7 @@ impl RunStore {
         record.saved_at_ms = Utc::now().timestamp_millis();
 
         let payload = serde_json::to_vec_pretty(record)?;
-        let tmp_path = self
-            .dir
-            .join(format!(".{rid}.{}.tmp", std::process::id()));
+        let tmp_path = self.dir.join(format!(".{rid}.{}.tmp", std::process::id()));
         std::fs::write(&tmp_path, payload)?;
         if let Err(err) = std::fs::rename(&tmp_path, &path) {
             let _ = std::fs::remove_file(&tmp_path);

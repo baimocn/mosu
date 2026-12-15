@@ -65,7 +65,11 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
         row![
             container(text("WeChat").size(t.font_xs))
                 .padding([2, 8])
-                .style(theme::container_badge(t.brand_wechat, Color::WHITE, t.radius_sm)),
+                .style(theme::container_badge(
+                    t.brand_wechat,
+                    Color::WHITE,
+                    t.radius_sm
+                )),
             text("微信数据接入（只读解密副本）")
                 .size(t.font_md)
                 .color(t.text_primary)
@@ -77,7 +81,9 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
         ]
         .spacing(t.space_sm)
         .align_y(Alignment::Center),
-        text("微信账号目录或 db_path").size(t.font_xs).color(t.text_muted),
+        text("微信账号目录或 db_path")
+            .size(t.font_xs)
+            .color(t.text_muted),
         text_input(
             "例如 ~/Documents/xwechat_files/wxid_xxx",
             &demo::mask_path(&app.wechat_data_path, app.demo_mode)
@@ -88,7 +94,9 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
         .style(theme::text_input_style(t)),
         row![
             column![
-                text("SQLCipher 密钥 (64位 hex 或 passphrase)").size(t.font_xs).color(t.text_muted),
+                text("SQLCipher 密钥 (64位 hex 或 passphrase)")
+                    .size(t.font_xs)
+                    .color(t.text_muted),
                 text_input("可选：key_hex 或 passphrase", &app.wechat_key_input)
                     .secure(true)
                     .on_input(Message::WeChatKeyChanged)
@@ -99,7 +107,9 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
             .spacing(4)
             .width(Length::Fill),
             column![
-                text("图片 V2 AES 密钥 (32位 hex)").size(t.font_xs).color(t.text_muted),
+                text("图片 V2 AES 密钥 (32位 hex)")
+                    .size(t.font_xs)
+                    .color(t.text_muted),
                 text_input("可选：img_key_hex", &app.wechat_img_key_input)
                     .secure(true)
                     .on_input(Message::WeChatImgKeyChanged)
@@ -162,7 +172,11 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
         row![
             container(text("QQ NT").size(t.font_xs))
                 .padding([2, 8])
-                .style(theme::container_badge(t.brand_qq, Color::WHITE, t.radius_sm)),
+                .style(theme::container_badge(
+                    t.brand_qq,
+                    Color::WHITE,
+                    t.radius_sm
+                )),
             text("QQ NT 数据接入（零进程干涉 · 仅离线文件操作）")
                 .size(t.font_md)
                 .color(t.text_primary)
@@ -189,7 +203,9 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
             .spacing(4)
             .width(Length::Fill),
             column![
-                text("QQ NT 密钥 (qqnt_key)").size(t.font_xs).color(t.text_muted),
+                text("QQ NT 密钥 (qqnt_key)")
+                    .size(t.font_xs)
+                    .color(t.text_muted),
                 text_input("输入 passphrase 或 64 位 hex", &app.qqnt_key_input)
                     .secure(true)
                     .on_input(Message::QqNtKeyChanged)
@@ -231,7 +247,40 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
         .padding(t.space_md)
         .style(theme::container_card(t));
 
-    let body = column![index_banner, wechat_card, qq_card]
+    let rebuild_button = if app.index_rebuilding {
+        button(text("正在全量重建并校验...").size(t.font_sm))
+            .padding([8, 16])
+            .style(theme::button_secondary(t))
+    } else {
+        button(text("全量重建统一索引").size(t.font_sm))
+            .padding([8, 16])
+            .style(theme::button_primary(t))
+            .on_press(Message::RebuildIndex)
+    };
+    let rebuild_card = container(
+        column![
+            text("可恢复全量重建").size(t.font_md).color(t.text_primary),
+            text(
+                "先写入临时索引，完成消息、会话、联系人与 XML 泄露校验后才替换当前库；旧库自动保存为 index.db.bak。"
+            )
+            .size(t.font_xs)
+            .color(t.text_muted),
+            row![
+                rebuild_button,
+                text(app.index_rebuild_status.as_deref().unwrap_or("当前索引可直接增量同步"))
+                    .size(t.font_xs)
+                    .color(t.text_secondary),
+            ]
+            .spacing(t.space_md)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(t.space_sm),
+    )
+    .width(Length::Fill)
+    .padding(t.space_md)
+    .style(theme::container_card(t));
+
+    let body = column![index_banner, wechat_card, qq_card, rebuild_card]
         .spacing(t.space_md)
         .width(Length::Fill);
 
