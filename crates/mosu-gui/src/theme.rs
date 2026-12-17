@@ -53,6 +53,7 @@ impl ThemeMode {
                 primary: t.accent_primary,
                 success: t.status_ok,
                 danger: t.status_err,
+                warning: t.status_warn,
             },
         )
     }
@@ -362,6 +363,7 @@ pub fn container_card(t: DesignTokens) -> impl Fn(&Theme) -> container::Style {
             radius: t.radius_lg.into(),
         },
         shadow: Shadow::default(),
+        ..Default::default()
     }
 }
 
@@ -478,6 +480,7 @@ pub fn button_nav(
                 radius: t.radius_sm.into(),
             },
             shadow: Shadow::default(),
+            ..Default::default()
         }
     }
 }
@@ -501,6 +504,7 @@ pub fn button_primary(t: DesignTokens) -> impl Fn(&Theme, button::Status) -> but
                 radius: t.radius_sm.into(),
             },
             shadow: Shadow::default(),
+            ..Default::default()
         }
     }
 }
@@ -522,6 +526,7 @@ pub fn button_secondary(t: DesignTokens) -> impl Fn(&Theme, button::Status) -> b
                 radius: t.radius_sm.into(),
             },
             shadow: Shadow::default(),
+            ..Default::default()
         }
     }
 }
@@ -552,6 +557,7 @@ pub fn button_chip(
                 radius: t.radius_pill.into(),
             },
             shadow: Shadow::default(),
+            ..Default::default()
         }
     }
 }
@@ -562,7 +568,7 @@ pub fn text_input_style(
 ) -> impl Fn(&Theme, text_input::Status) -> text_input::Style {
     move |_, status| {
         let border_color = match status {
-            text_input::Status::Focused => t.accent_primary,
+            text_input::Status::Focused { .. } => t.accent_primary,
             text_input::Status::Hovered => t.text_muted,
             _ => t.divider,
         };
@@ -657,6 +663,7 @@ pub fn container_overlay(t: DesignTokens) -> impl Fn(&Theme) -> container::Style
             offset: Vector::new(0.0, 6.0),
             blur_radius: 24.0,
         },
+        ..container::Style::default()
     }
 }
 
@@ -709,6 +716,7 @@ pub fn button_tool(
                 ..Border::default()
             },
             shadow: Shadow::default(),
+            ..Default::default()
         }
     }
 }
@@ -721,27 +729,27 @@ pub fn scroll(
         background: None,
         border: Border::default(),
         scroller: iced::widget::scrollable::Scroller {
-            color: Color {
+            background: Background::Color(Color {
                 a: 0.42,
                 ..t.text_muted
-            },
+            }),
             border: Border {
                 radius: 2.0.into(),
                 ..Border::default()
             },
         },
     };
-    move |_, _| iced::widget::scrollable::Style {
+    move |theme, status| iced::widget::scrollable::Style {
         gap: None,
         container: container::Style::default(),
         vertical_rail: iced::widget::scrollable::Rail {
             background: None,
             border: Border::default(),
             scroller: iced::widget::scrollable::Scroller {
-                color: Color {
+                background: Background::Color(Color {
                     a: 0.42,
                     ..t.text_muted
-                },
+                }),
                 border: Border {
                     radius: 2.0.into(),
                     ..Border::default()
@@ -749,6 +757,7 @@ pub fn scroll(
             },
         },
         horizontal_rail: rail,
+        ..iced::widget::scrollable::default(theme, status)
     }
 }
 

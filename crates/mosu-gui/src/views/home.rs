@@ -28,7 +28,7 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
 
     let source_row = row![wc_card, qq_card].spacing(t.space_md);
 
-    let kpi_row = row![
+    let kpi_primary = row![
         kpi_card(
             "总消息数",
             app.overview.total_messages.to_string(),
@@ -41,6 +41,9 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
             t.brand_wechat,
             t
         ),
+    ]
+    .spacing(t.space_md);
+    let kpi_secondary = row![
         kpi_card(
             "会话总数",
             app.overview.total_sessions.to_string(),
@@ -72,21 +75,24 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
                     NavTab::Search,
                     t
                 ),
+            ]
+            .spacing(t.space_md),
+            row![
                 quick_entry_btn(
                     "离线数据分析",
                     "24h 活跃度 / 情感分布 / 四格式导出",
                     NavTab::Analytics,
                     t
                 ),
-            ]
-            .spacing(t.space_md),
-            row![
                 quick_entry_btn(
                     "IM 管家 Agent",
                     "只读 SQL 沙箱 / 多代理分支树 / 审计",
                     NavTab::Agent,
                     t
                 ),
+            ]
+            .spacing(t.space_md),
+            row![
                 quick_entry_btn(
                     "数字分身与通道",
                     "AI 腔硬校验 / iLink 心跳 / Dispatch",
@@ -142,9 +148,21 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
     .padding(t.space_md)
     .style(theme::container_card(t));
 
-    let content = column![source_row, kpi_row, quick_actions, demo_banner]
-        .spacing(t.space_lg)
-        .width(Length::Fill);
+    let content = column![
+        column![
+            text("归档概览").size(t.font_xl).color(t.text_primary),
+            text("本地消息、会话与来源")
+                .size(t.font_sm)
+                .color(t.text_muted),
+        ]
+        .spacing(t.space_xs),
+        column![kpi_primary, kpi_secondary].spacing(t.space_sm),
+        source_row,
+        quick_actions,
+        demo_banner,
+    ]
+    .spacing(t.space_lg)
+    .width(Length::Fill);
 
     scrollable(content).height(Length::Fill).into()
 }

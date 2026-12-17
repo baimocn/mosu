@@ -18,7 +18,7 @@
   - **IM 管家 Agent (`mosu-agent`)**：全放开只读 SQL 沙箱 + 高层分析工具、多代理分支树泳道与三层子树结算、分池数字审计、五环节契约与 9 大家族模型目录（支持 dsh 风格 `Base URL` + `API Key` + 4 协议自动检测模型）。
   - **数字分身 Bot (`mosu-bot`)**：个人发言语料 BM25 RAG + 多风格 Persona + AI 腔硬校验与自动反馈重写，对接微信 iLink 通道。
 - **纯 Rust 三端原生桌面端 (`mosu-gui`)**
-  - 基于 **Iced 0.13**（Linux / Windows / macOS 同步编译），内置 11 个核心视图：总览首页、聊天浏览（微信/QQ 一次性加载 200 条，按 source 分页）、全文检索、数据分析、朋友圈、IM 管家、分身与通道、导出中心（HTML/JSON/CSV/TXT 增量续跑）、数据接入中心、MCP 接入与诊断、系统设置。
+  - 基于 **Iced 0.14**（Linux / Windows / macOS 同步编译），内置 11 个核心视图：总览首页、聊天浏览（微信/QQ 一次性加载 200 条，按 source 分页）、全文检索、数据分析、朋友圈、IM 管家、分身与通道、导出中心（HTML/JSON/CSV/TXT 增量续跑）、数据接入中心、MCP 接入与诊断、系统设置。
 
 ---
 
@@ -37,7 +37,7 @@ crates/
 ├── mosu-channels       # 微信 iLink Bot 通道 & 本地 127.0.0.1 Dispatch 派活流
 ├── mosu-mcp            # 标准 MCP stdio JSON-RPC 2.0 Server
 ├── mosu-cli            # 全功能命令行工具 (clap)
-└── mosu-gui            # 纯 Rust 原生桌面应用 (Iced 0.13)
+└── mosu-gui            # 纯 Rust 原生桌面应用 (Iced 0.14)
 ```
 
 ---
@@ -50,10 +50,10 @@ crates/
 `mosu-<版本>-linux-x86_64.tar.gz` 与对应 `.sha256`，校验后解压即可运行：
 
 ```bash
-sha256sum -c mosu-v2.0.0-alpha.3-linux-x86_64.tar.gz.sha256
-tar -xzf mosu-v2.0.0-alpha.3-linux-x86_64.tar.gz
+sha256sum -c mosu-v2.0.0-alpha.6-linux-x86_64.tar.gz.sha256
+tar -xzf mosu-v2.0.0-alpha.6-linux-x86_64.tar.gz
 # 可选：安装到 ~/.local/bin 并创建桌面入口
-./mosu-v2.0.0-alpha.3-linux-x86_64/install.sh
+./mosu-v2.0.0-alpha.6-linux-x86_64/install.sh
 mosu-gui
 ```
 
