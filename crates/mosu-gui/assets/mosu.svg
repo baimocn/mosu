@@ -1,4 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
-  <rect width="128" height="128" rx="28" fill="#07c160"/>
-  <path d="M32 92V36h12l20 28 20-28h12v56H84V57L64 84 44 57v35H32z" fill="#fff"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <title>Mosu · 对话时钟</title>
+  <rect width="512" height="512" rx="116" fill="#102B22"/>
+  <path fill="#F7F3E8" fill-rule="evenodd" d="M256 66a182 182 0 1 1-73 349l-81 24c-13 4-23-7-19-20l24-83A182 182 0 0 1 256 66Zm0 56a126 126 0 1 0 0 252 126 126 0 1 0 0-252Z"/>
+  <path d="M256 173v76l56 34" fill="none" stroke="#70DBAE" stroke-width="44" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>

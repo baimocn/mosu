@@ -46,13 +46,15 @@ impl Workbench {
         self.apply_width();
     }
 
+    fn context_ratio(&self) -> f32 {
+        let max = if self.viewport < 800.0 { 0.30 } else { 0.45 };
+        (self.context_width / self.viewport).clamp(0.16, max)
+    }
+
     fn apply_width(&mut self) {
         let split = self.panes.layout().splits().next().copied();
         if let Some(split) = split {
-            self.panes.resize(
-                split,
-                (self.context_width / self.viewport).clamp(0.16, 0.48),
-            );
+            self.panes.resize(split, self.context_ratio());
         }
     }
 
@@ -90,6 +92,17 @@ impl Workbench {
 mod tests {
     use super::*;
     #[test]
+    fn compact_window_keeps_most_of_the_width_for_content() {
+        let mut workbench = Workbench::default();
+        let saved_width = workbench.context_width;
+        workbench.set_viewport(660.0);
+        assert!(workbench.context_ratio() <= 0.30);
+        assert_eq!(workbench.context_width, saved_width);
+        workbench.set_viewport(900.0);
+        assert_eq!(workbench.context_ratio(), saved_width / 900.0);
+    }
+
+    #[test]
     fn width_is_clamped_and_context_can_reopen() {
         let mut workbench = Workbench::default();
         workbench.set_viewport(880.0);
@@ -113,7 +126,7 @@ mod tests {
                 .any(|(_, p)| *p == WorkPane::Workspace)
         );
         let sizes = iced::Size::new(824.0, 700.0);
-        let regions = workbench.panes.layout().pane_regions(0.0, sizes);
+        let regions = workbench.panes.layout().pane_regions(0.0, 50.0, sizes);
         let context = workbench.pane_of(WorkPane::Context).unwrap();
         let workspace = workbench.pane_of(WorkPane::Workspace).unwrap();
         assert!(regions[&context].x < regions[&workspace].x);

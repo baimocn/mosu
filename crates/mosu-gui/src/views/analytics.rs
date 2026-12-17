@@ -4,7 +4,7 @@
 use iced::mouse;
 use iced::widget::canvas::{self, Canvas, Frame, Geometry, Text};
 use iced::widget::{
-    Column, Row, Space, button, column, container, row, scrollable, text, text_input,
+    Column, NativeSpace as Space, Row, button, column, container, row, scrollable, text, text_input,
 };
 use iced::{Alignment, Color, Element, Length, Pixels, Point, Rectangle, Renderer, Size, Theme};
 use mosu_analytics::ExportFormat;
@@ -139,7 +139,7 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
         .style(theme::button_tool(t, app.analytics_filters_open))
         .on_press(Message::ToggleAnalyticsFilters),
         filter_context_label,
-        Space::with_width(Length::Fill),
+        Space::new().width(Length::Fill),
         run_button,
     ]
     .spacing(8)
@@ -161,7 +161,7 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
             row![
                 text("对象").size(t.font_xs).color(t.text_muted),
                 scope_filters,
-                Space::with_width(Length::Fill),
+                Space::new().width(Length::Fill),
                 text("来源").size(t.font_xs).color(t.text_muted),
                 source_filters,
             ]
@@ -221,7 +221,7 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
     let chart_column = column![
         row![
             text("24 小时活跃度").size(t.font_sm).color(t.text_primary),
-            Space::with_width(Length::Fill),
+            Space::new().width(Length::Fill),
             text(format!("{} 条消息", app.time_distribution.total))
                 .size(t.font_xs)
                 .color(t.text_muted),
@@ -270,14 +270,14 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
             )
             .into()
     } else {
-        Space::with_width(0).into()
+        Space::new().width(0).into()
     };
     let insight_panel = container(
         column![
             row![
                 text("AI 洞察").size(t.font_sm).color(t.text_primary),
                 text("仅基于统计").size(10.0).color(t.text_muted),
-                Space::with_width(Length::Fill),
+                Space::new().width(Length::Fill),
                 summary_refresh,
             ]
             .spacing(6)
@@ -347,7 +347,7 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
     let ranking_section = column![
         row![
             text("高频会话").size(t.font_sm).color(t.text_primary),
-            Space::with_width(Length::Fill),
+            Space::new().width(Length::Fill),
             app.top_sessions.first().map_or_else(
                 || text("").size(t.font_xs),
                 |top| text(format!("最高 {} 条", top.message_count))
@@ -404,7 +404,7 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
     let sentiment_section = column![
         row![
             text("情感倾向").size(t.font_sm).color(t.text_primary),
-            Space::with_width(Length::Fill),
+            Space::new().width(Length::Fill),
             text(format!("均值 {:+.2}", sentiment.avg_score))
                 .size(t.font_xs)
                 .color(t.text_muted),
@@ -447,9 +447,21 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
         .spacing(18)
         .align_y(Alignment::Start);
 
-    let mut body = column![filter_bar, kpi_row, headline_row, secondary_row]
-        .spacing(14)
-        .width(Length::Fill);
+    let mut body = column![
+        column![
+            text("分析概览").size(t.font_xl).color(t.text_primary),
+            text("按范围、来源与类型查看本地归档")
+                .size(t.font_sm)
+                .color(t.text_muted),
+        ]
+        .spacing(t.space_xs),
+        filter_bar,
+        kpi_row,
+        headline_row,
+        secondary_row,
+    ]
+    .spacing(14)
+    .width(Length::Fill);
 
     if let Some(profile) = &app.user_profile {
         let mut insights = Column::new().spacing(2);
@@ -488,7 +500,7 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
 
     let export_row = row![
         text("导出").size(t.font_xs).color(t.text_muted),
-        Space::with_width(Length::Fill),
+        Space::new().width(Length::Fill),
         export_btn("HTML", ExportFormat::Html, t),
         export_btn("JSON", ExportFormat::Json, t),
         export_btn("CSV", ExportFormat::Csv, t),

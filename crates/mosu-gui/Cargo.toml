@@ -3,7 +3,7 @@ name = "mosu-gui"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Mosu pure-Rust native desktop GUI (Iced 0.13)."
+description = "Mosu pure-Rust native desktop GUI (Iced 0.14)."
 
 [dependencies]
 mosu-model.workspace = true
@@ -17,7 +17,7 @@ mosu-agent.workspace = true
 mosu-bot.workspace = true
 mosu-channels.workspace = true
 
-iced = { version = "0.13", features = ["tokio", "canvas", "advanced", "image", "svg"] }
+iced = { package = "mosu-iced-compat", path = "iced-compat" }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
