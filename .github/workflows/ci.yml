@@ -39,6 +39,8 @@ jobs:
             xvfb x11-utils xdotool xclip imagemagick dbus-x11 \
             fcitx5 fcitx5-chinese-addons fonts-noto-cjk desktop-file-utils
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       - name: Check GUI formatting
         run: cargo fmt -p mosu-gui -p mosu-iced-compat -- --check
       - name: Check the workspace

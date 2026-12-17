@@ -43,16 +43,19 @@ cleanup() {
     done
 }
 trap cleanup EXIT
+trap 'printf "IME check failed at line %s: %s\n" "$LINENO" "$BASH_COMMAND" >&2; tail -n 40 "$MOSU_IME_DIR"/{xvfb,fcitx,app}.log 2>/dev/null || true' ERR
 : > "$MOSU_IME_DIR/display"
 Xvfb -displayfd 9 -screen 0 1600x1000x24 -nolisten tcp \
     9>"$MOSU_IME_DIR/display" 2>"$MOSU_IME_DIR/xvfb.log" &
 MOSU_X_PID=$!
-for _ in {1..100}; do
+for _ in {1..600}; do
     [[ -s "$MOSU_IME_DIR/display" ]] && break
+    kill -0 "$MOSU_X_PID"
     sleep 0.05
 done
 [[ -s "$MOSU_IME_DIR/display" ]]
 export DISPLAY=":$(cat "$MOSU_IME_DIR/display")"
+printf 'Xvfb ready on %s\n' "$DISPLAY"
 dbus-update-activation-environment DISPLAY XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR LANG LC_ALL LC_CTYPE
 fcitx5 -D --disable wayland,waylandim,cloudpinyin,ibusfrontend \
     >"$MOSU_IME_DIR/fcitx.log" 2>&1 &
