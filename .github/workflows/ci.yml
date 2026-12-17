@@ -1,27 +1,72 @@
-name: tests
+name: Rust CI
 
 on:
   push:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  pytest:
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: ["3.10", "3.11", "3.12", "3.13"]
+  linux:
+    name: Rust / Linux / native IME
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          python-version: ${{ matrix.python-version }}
-      - name: Install dependencies
+          components: rustfmt, clippy
+      - name: Install native build and IME test dependencies
         run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          pip install pytest
-      - name: Run tests (offline)
-        run: python -m pytest tests/ -q
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libasound2-dev libudev-dev libxkbcommon-dev libwayland-dev \
+            libx11-dev libxcursor-dev libxi-dev libxrandr-dev libxinerama-dev libgl1-mesa-dev \
+            xvfb x11-utils xdotool xclip imagemagick dbus-x11 \
+            fcitx5 fcitx5-chinese-addons fonts-noto-cjk desktop-file-utils
+      - uses: Swatinem/rust-cache@v2
+      - name: Check GUI formatting
+        run: cargo fmt -p mosu-gui -p mosu-iced-compat -- --check
+      - name: Check the workspace
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Test the workspace
+        run: cargo test --workspace --locked
+      - name: Build release binaries
+        run: cargo build --release --locked -p mosu-gui -p mosu-cli
+      - name: Verify native X11 input methods
+        run: bash packaging/linux/verify-ime-x11.sh target/release/mosu-gui "$RUNNER_TEMP/ime-evidence"
+      - name: Package and verify installation
+        run: |
+          bash packaging/linux/package.sh
+          package="mosu-v$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml)-linux-x86_64"
+          (cd dist && sha256sum -c "$package.tar.gz.sha256")
+          tar -xzf "dist/$package.tar.gz" -C "$RUNNER_TEMP"
+          PREFIX="$RUNNER_TEMP/mosu-install" sh "$RUNNER_TEMP/$package/install.sh"
+          "$RUNNER_TEMP/mosu-install/bin/mosu-cli" --version
+          cmp target/release/mosu-gui "$RUNNER_TEMP/mosu-install/bin/mosu-gui"
+          desktop-file-validate "$RUNNER_TEMP/mosu-install/share/applications/mosu.desktop"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x86_64
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ime-x11-evidence
+          path: ${{ runner.temp }}/ime-evidence
+          if-no-files-found: ignore

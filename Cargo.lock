@@ -2860,7 +2860,7 @@ dependencies = [
 
 [[package]]
 name = "mosu-agent"
-version = "2.0.0-alpha.3"
+version = "2.0.0-alpha.6"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2878,7 +2878,7 @@ dependencies = [
 
 [[package]]
 name = "mosu-ai"
-version = "2.0.0-alpha.3"
+version = "2.0.0-alpha.6"
 dependencies = [
  "futures-util",
  "reqwest",
@@ -2891,7 +2891,7 @@ dependencies = [
 
 [[package]]
 name = "mosu-analytics"
-version = "2.0.0-alpha.3"
+version = "2.0.0-alpha.6"
 dependencies = [
  "chrono",
  "mosu-index",
@@ -2902,7 +2902,7 @@ dependencies = [
 
 [[package]]
 name = "mosu-bot"
-version = "2.0.0-alpha.3"
+version = "2.0.0-alpha.6"
 dependencies = [
  "async-trait",
  "mosu-ai",
@@ -2915,7 +2915,7 @@ dependencies = [
 
 [[package]]
 name = "mosu-channels"
-version = "2.0.0-alpha.3"
+version = "2.0.0-alpha.6"
 dependencies = [
  "aes",
  "async-trait",
@@ -2939,7 +2939,7 @@ dependencies = [
 
 [[package]]
 name = "mosu-cli"
-version = "2.0.0-alpha.3"
+version = "2.0.0-alpha.6"
 dependencies = [
  "clap",
  "mosu-agent",
@@ -2960,7 +2960,7 @@ dependencies = [
 
 [[package]]
 name = "mosu-crypto"
-version = "2.0.0-alpha.3"
+version = "2.0.0-alpha.6"
 dependencies = [
  "aes",
  "cbc",
@@ -2978,7 +2978,7 @@ dependencies = [
 
 [[package]]
 name = "mosu-gui"
-version = "2.0.0-alpha.3"
+version = "2.0.0-alpha.6"
 dependencies = [
  "chrono",
  "futures-util",
@@ -3010,7 +3010,7 @@ dependencies = [
 
 [[package]]
 name = "mosu-index"
-version = "2.0.0-alpha.3"
+version = "2.0.0-alpha.6"
 dependencies = [
  "mosu-model",
  "rusqlite",
@@ -3020,7 +3020,7 @@ dependencies = [
 
 [[package]]
 name = "mosu-mcp"
-version = "2.0.0-alpha.3"
+version = "2.0.0-alpha.6"
 dependencies = [
  "mosu-agent",
  "mosu-analytics",
@@ -3032,7 +3032,7 @@ dependencies = [
 
 [[package]]
 name = "mosu-model"
-version = "2.0.0-alpha.3"
+version = "2.0.0-alpha.6"
 dependencies = [
  "serde",
  "serde_json",
@@ -3041,7 +3041,7 @@ dependencies = [
 
 [[package]]
 name = "mosu-source-qqnt"
-version = "2.0.0-alpha.3"
+version = "2.0.0-alpha.6"
 dependencies = [
  "aes",
  "cbc",
@@ -3058,7 +3058,7 @@ dependencies = [
 
 [[package]]
 name = "mosu-source-wechat"
-version = "2.0.0-alpha.3"
+version = "2.0.0-alpha.6"
 dependencies = [
  "aes",
  "cbc",

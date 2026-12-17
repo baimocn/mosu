@@ -1,4 +1,4 @@
-//! Pure-Rust cross-platform native desktop GUI for Mosu built on Iced 0.13.
+//! Pure-Rust cross-platform native desktop GUI for Mosu built on Iced 0.14.
 //!
 //! Zero WebView, Node.js, or Python runtime dependencies.
 
@@ -11,7 +11,7 @@ pub mod views;
 pub use state::{Message, MosuApp, NavTab, SourceFilter, WindowKind};
 pub use theme::{DesignTokens, ThemeMode, default_cjk_font, load_system_cjk_font_bytes};
 
-/// Launches the native Iced 0.13 desktop application.
+/// Launches the native Iced 0.14 desktop application.
 pub fn run() -> iced::Result {
     let mut app = iced::daemon(MosuApp::title, MosuApp::update, MosuApp::view)
         .theme(MosuApp::theme)
@@ -489,6 +489,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires MOSU_REAL_INDEX_DB and local source/media fixtures"]
     fn real_index_session_pages_are_200_and_non_overlapping_when_configured() {
         let Some(path) = std::env::var_os("MOSU_REAL_INDEX_DB").map(PathBuf::from) else {
             eprintln!("skip: MOSU_REAL_INDEX_DB is not set");
@@ -564,6 +565,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires MOSU_REAL_INDEX_DB and local source/media fixtures"]
     async fn real_media_samples_resolve_when_configured() {
         let Some(path) = std::env::var_os("MOSU_REAL_INDEX_DB").map(PathBuf::from) else {
             eprintln!("skip: MOSU_REAL_INDEX_DB is not set");
@@ -594,6 +596,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires MOSU_REAL_INDEX_DB and local source/media fixtures"]
     async fn real_wechat_voice_silk_samples_decode_when_configured() {
         let Some(path) = std::env::var_os("MOSU_REAL_INDEX_DB").map(PathBuf::from) else {
             eprintln!("skip: MOSU_REAL_INDEX_DB is not set");
@@ -619,6 +622,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires MOSU_REAL_INDEX_DB and local source/media fixtures"]
     async fn real_analytics_session_filter_when_configured() {
         let Some(path) = std::env::var_os("MOSU_REAL_INDEX_DB").map(PathBuf::from) else {
             eprintln!("skip: MOSU_REAL_INDEX_DB is not set");
