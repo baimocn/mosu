@@ -996,6 +996,7 @@ fn persist_execution(
 pub async fn stream_agent_ask(
     db_path: PathBuf,
     runs_dir: PathBuf,
+    ai_db_path: PathBuf,
     base_url: String,
     api_key: String,
     collect_model: String,
@@ -1008,6 +1009,7 @@ pub async fn stream_agent_ask(
     let result = run_agent_streaming(
         db_path,
         runs_dir,
+        ai_db_path,
         base_url,
         api_key,
         collect_model,
@@ -1028,6 +1030,7 @@ pub async fn stream_agent_ask(
 async fn run_agent_streaming(
     db_path: PathBuf,
     runs_dir: PathBuf,
+    ai_db_path: PathBuf,
     base_url: String,
     api_key: String,
     collect_model: String,
@@ -1041,8 +1044,7 @@ async fn run_agent_streaming(
     if question.is_empty() {
         return Err("请输入要分析的问题。".to_string());
     }
-    let store = AiStore::open(mosu_home().join("ai.db"))
-        .map_err(|error| format!("打开会话存储失败: {error}"))?;
+    let store = AiStore::open(ai_db_path).map_err(|error| format!("打开会话存储失败: {error}"))?;
     store
         .create_conversation(&request.conversation_id, "IM 管家连续会话")
         .map_err(|error| format!("创建会话失败: {error}"))?;

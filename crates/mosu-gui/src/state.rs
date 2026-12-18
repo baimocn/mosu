@@ -4,19 +4,18 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use chrono::{Local, TimeZone};
+use chrono::{Days, Local, NaiveDate, TimeZone};
 use iced::{Element, Task, Theme, window};
 use mosu_agent::{
     ApiProtocol, BranchState, BranchTree, CancellationHandle, ContractEvaluationInput,
     ContractReport, DetectedModel, EndpointConfig, EndpointModelEntry, EvidenceItem, EvidenceScope,
     EvidenceSource, ModelCatalog, NumberAuditReport, RunRecord, RunStore, RunSummary,
     StageModelRouting, StageModelSpec, audit_numbers, build_catalog, default_runs_dir,
-    evaluate_contract,
+    evaluate_contract, make_run_id,
 };
-use mosu_ai::{AiStore, MemoryCandidate, Scope};
+use mosu_ai::{AiStore, Conversation, MemoryCandidate, Scope, Turn, TurnStatus};
 use mosu_analytics::{
     AnalyticsEngine, ExportFormat, HourBucket, KeywordCount, MonthBucket, OverviewStats,
     SentimentSummary, SessionRank, SourceDistribution, TimeDistribution, UserProfile,
@@ -378,6 +377,20 @@ pub enum Message {
 
     // IM Butler Agent view
     AgentQuestionChanged(String),
+    AgentDraftEdited(iced::widget::text_editor::Action),
+    NewAgentConversation,
+    SelectAgentConversation(String),
+    ToggleAgentLegacyRuns,
+    CloseAgentLegacyRun,
+    ToggleAgentScopeEditor,
+    AgentScopeSourceChanged(SourceFilter),
+    AgentScopeSessionChanged(String),
+    AgentScopeStartChanged(String),
+    AgentScopeEndChanged(String),
+    ApplyAgentScope,
+    ClearAgentScopeDates,
+    ClearAgentScope,
+    RetryAgentTurn(String),
     AskAgent,
     StopAgent,
     AgentStreamUpdate(backend::AgentStreamUpdate),
@@ -548,6 +561,7 @@ pub struct MosuApp {
 
     // IM Butler Agent
     pub agent_question: String,
+    pub agent_draft_content: iced::widget::text_editor::Content,
     pub agent_answer: String,
     pub agent_loading: bool,
     pub agent_error: Option<String>,
@@ -555,7 +569,19 @@ pub struct MosuApp {
     pub agent_reasoning: String,
     pub agent_cancel: Option<CancellationHandle>,
     pub agent_conversation_id: String,
+    pub agent_conversations: Vec<Conversation>,
+    pub agent_turns: Vec<Turn>,
+    pub agent_scope: Scope,
+    pub agent_scope_source: SourceFilter,
+    pub agent_scope_session_input: String,
+    pub agent_scope_start_input: String,
+    pub agent_scope_end_input: String,
+    pub agent_scope_editor_open: bool,
+    pub agent_scope_error: Option<String>,
+    pub agent_legacy_runs_open: bool,
+    pub agent_legacy_record: Option<Box<RunRecord>>,
     pub agent_active_turn: Option<(String, u64)>,
+    pub agent_executions: HashMap<String, (String, u64, CancellationHandle)>,
     pub sql_input: String,
     pub sql_result: Option<SqlQueryResult>,
     pub sql_error: Option<String>,
@@ -711,7 +737,11 @@ impl MosuApp {
         let demo_mode = demo::is_demo_env_enabled();
         let snapshot = load_snapshot(&db_path, &runs_dir);
 
-        let config_path = backend::default_config_path();
+        let config_path = runs_dir
+            .parent()
+            .map_or_else(backend::default_config_path, |home| {
+                home.join("config.json")
+            });
         let loaded_cfg = GuiConfig::load_from(&config_path).unwrap_or_default();
         let llm_cfg = loaded_cfg.llm.clone().unwrap_or_default();
         let onebot_cfg = loaded_cfg.onebot.clone().unwrap_or_default();
@@ -800,6 +830,55 @@ impl MosuApp {
         let qqnt_key_input = loaded_cfg.qqnt_key.unwrap_or_default();
 
         let export_dir_input = default_mosu_home().join("exports").display().to_string();
+        let ai_db_path = ai_db_path_for_runs(&runs_dir);
+        let recovered_turns = AiStore::open(&ai_db_path)
+            .and_then(|store| store.recover_interrupted())
+            .unwrap_or(0);
+        let mut agent_conversations = AiStore::open(&ai_db_path)
+            .and_then(|store| store.list_conversations())
+            .unwrap_or_default();
+        if agent_conversations.is_empty()
+            && let Ok(store) = AiStore::open(&ai_db_path)
+            && let Ok(conversation) = store.create_conversation(&make_run_id(), "新会话")
+        {
+            let scope = Scope {
+                time_zone: Some(Local::now().offset().to_string()),
+                ..Scope::default()
+            };
+            let _ = store.set_scope(&conversation.id, &scope);
+            agent_conversations.push(Conversation {
+                scope,
+                ..conversation
+            });
+        }
+        let initial_conversation = agent_conversations.first().cloned();
+        let agent_conversation_id = initial_conversation
+            .as_ref()
+            .map(|conversation| conversation.id.clone())
+            .unwrap_or_else(|| "im-agent-main".to_string());
+        let agent_question = initial_conversation
+            .as_ref()
+            .map(|conversation| conversation.draft.clone())
+            .unwrap_or_default();
+        let mut agent_scope = initial_conversation
+            .as_ref()
+            .map(|conversation| conversation.scope.clone())
+            .unwrap_or_default();
+        if agent_scope.time_zone.is_none() {
+            agent_scope.time_zone = Some(Local::now().offset().to_string());
+            if let Ok(store) = AiStore::open(&ai_db_path) {
+                let _ = store.set_scope(&agent_conversation_id, &agent_scope);
+            }
+        }
+        let agent_turns = AiStore::open(&ai_db_path)
+            .and_then(|store| store.list_turns(&agent_conversation_id))
+            .unwrap_or_default();
+        let agent_scope_source = source_filter_for_scope(&agent_scope);
+        let agent_scope_session_input = agent_scope.session_id.clone().unwrap_or_default();
+        let agent_scope_start_input = scope_date(agent_scope.start_at_ms);
+        let agent_scope_end_input = scope_end_date(agent_scope.end_at_ms);
+        let agent_recovery_status = (recovered_turns > 0)
+            .then(|| format!("已恢复 {recovered_turns} 个中断轮次，可在消息流中手动重试"));
 
         let mut app = Self {
             windows: HashMap::new(),
@@ -868,15 +947,33 @@ impl MosuApp {
             analytics_snapshot: None,
             analytics_ai_summary: None,
             analytics_ai_loading: false,
-            agent_question: "帮我统计微信和 QQ NT 的消息分布，并分析深夜活跃规律".to_string(),
-            agent_answer: "已完成全库只读核查：当前索引包含跨平台消息与会话，已通过数字出处审计与五环节契约校验。你可以在下方直接运行任意只读 SQL 查验原始数据。".to_string(),
+            agent_question: agent_question.clone(),
+            agent_draft_content: iced::widget::text_editor::Content::with_text(&agent_question),
+            agent_answer: agent_turns
+                .iter()
+                .rev()
+                .find(|turn| !turn.assistant_text.is_empty())
+                .map(|turn| turn.assistant_text.clone())
+                .unwrap_or_default(),
             agent_loading: false,
-            agent_error: None,
+            agent_error: agent_recovery_status,
             agent_stream_status: None,
             agent_reasoning: String::new(),
             agent_cancel: None,
-            agent_conversation_id: "im-agent-main".to_string(),
+            agent_conversation_id,
+            agent_conversations,
+            agent_turns,
+            agent_scope,
+            agent_scope_source,
+            agent_scope_session_input,
+            agent_scope_start_input,
+            agent_scope_end_input,
+            agent_scope_editor_open: false,
+            agent_scope_error: None,
+            agent_legacy_runs_open: false,
+            agent_legacy_record: None,
             agent_active_turn: None,
+            agent_executions: HashMap::new(),
             sql_input: "SELECT source, COUNT(*) AS msg_count FROM unified_messages GROUP BY source ORDER BY msg_count DESC".to_string(),
             sql_result: None,
             sql_error: None,
@@ -900,7 +997,7 @@ impl MosuApp {
             agent_action_status: None,
             agent_action_audit: Vec::new(),
             memory_input: String::new(),
-            memory_candidates: AiStore::open(backend::mosu_home().join("ai.db"))
+            memory_candidates: AiStore::open(&ai_db_path)
                 .ok()
                 .and_then(|store| store.list_memory_candidates(true).ok())
                 .unwrap_or_default(),
@@ -966,30 +1063,20 @@ impl MosuApp {
             settings_save_status: None,
         };
 
-        // Opening a second connection never cancels a live turn. Recovery is explicit
-        // at GUI startup so persisted partial text survives an actual process exit.
-        let _ = AiStore::open(backend::mosu_home().join("ai.db"))
-            .and_then(|store| store.recover_interrupted());
-
         // Run initial style check on the sample draft so the Bot view shows live results immediately.
         app.run_bot_style_check();
         app
     }
 
-    fn agent_scope(&self) -> Scope {
-        Scope {
-            source: self
-                .selected_session_source
-                .map(|source| source.as_str().to_string()),
-            session_id: self.selected_session_id.clone(),
-            start_at_ms: None,
-            end_at_ms: None,
-            time_zone: Some(chrono::Local::now().offset().to_string()),
-            restrictions: vec![
-                "只允许当前固定 Scope 的结构化取证工具；禁止 SQL、全库统计和扩大来源/会话/时间范围"
-                    .to_string(),
-            ],
-        }
+    pub fn ai_db_path(&self) -> PathBuf {
+        ai_db_path_for_runs(&self.runs_dir)
+    }
+
+    /// Scope explicitly chosen for this Agent conversation. Browsing another chat
+    /// never silently changes its source, contact or time restrictions.
+    #[must_use]
+    pub fn current_agent_scope(&self) -> Scope {
+        self.agent_scope.clone()
     }
 
     /// Resolves the role for an Iced window. Unknown ids are treated as the main
@@ -1102,6 +1189,7 @@ impl MosuApp {
                 self.command_open = false;
                 self.message_menu_open = false;
                 self.active_tab = tab;
+                self.close_agent_context_on_narrow_screen();
             }
             Message::OpenWindow(kind) => {
                 return self.open_window(kind);
@@ -1117,6 +1205,7 @@ impl MosuApp {
             }
             Message::WindowResized { id, size } if self.window_kind(id) == WindowKind::Main => {
                 self.layout.set_viewport((size.width - 56.0).max(640.0));
+                self.close_agent_context_on_narrow_screen();
             }
             Message::WindowResized { .. } => {}
             Message::ToggleTheme => {
@@ -1682,126 +1771,163 @@ impl MosuApp {
                     }
                 }
             }
-            Message::AgentQuestionChanged(q) => {
-                self.agent_question = q;
+            Message::AgentQuestionChanged(q) => self.set_agent_draft(q),
+            Message::AgentDraftEdited(action) => {
+                self.agent_draft_content.perform(action);
+                self.agent_question = self.agent_draft_content.text();
+                self.persist_agent_draft();
             }
-            Message::AskAgent => {
-                if let Some(cancellation) = self.agent_cancel.take() {
-                    cancellation.cancel();
-                }
-                static NEXT_TURN: AtomicU64 = AtomicU64::new(1);
-                let turn_id = format!(
-                    "turn-{}-{}",
-                    chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default(),
-                    NEXT_TURN.fetch_add(1, Ordering::Relaxed)
-                );
-                let request = AgentConversationRequest {
-                    conversation_id: self.agent_conversation_id.clone(),
-                    turn_id: turn_id.clone(),
-                    generation: 0,
-                    question: self.agent_question.clone(),
-                    scope: self.agent_scope(),
+            Message::NewAgentConversation => {
+                let scope = Scope {
+                    time_zone: Some(Local::now().offset().to_string()),
+                    ..Scope::default()
                 };
-                self.agent_active_turn = Some((turn_id, 0));
-                self.agent_loading = true;
-                self.agent_error = None;
-                self.agent_stream_status = Some("正在启动取证 Agent...".to_string());
-                self.agent_answer.clear();
-                self.agent_reasoning.clear();
-                let cancellation = CancellationHandle::new();
-                self.agent_cancel = Some(cancellation.clone());
-                let db_path = self.db_path.clone();
-                let runs_dir = self.runs_dir.clone();
-                let base_url = self.llm_base_url.clone();
-                let api_key = self.llm_api_key.clone();
-                let collect_model = self.collect_model_input.clone();
-                let write_model = self.write_model_input.clone();
-                let protocol = self.llm_protocol;
-                let (update_tx, update_rx) = tokio::sync::mpsc::unbounded_channel();
-                let backend_request = request.clone();
-                tokio::spawn(async move {
-                    backend::stream_agent_ask(
-                        db_path,
-                        runs_dir,
-                        base_url,
-                        api_key,
-                        collect_model,
-                        write_model,
-                        protocol,
-                        backend_request,
-                        cancellation,
-                        update_tx,
-                    )
-                    .await;
-                });
-                let stream = futures_util::stream::unfold(update_rx, |mut rx| async move {
-                    rx.recv()
-                        .await
-                        .map(|update| (Message::AgentStreamUpdate(update), rx))
-                });
-                return Task::stream(stream);
+                match AiStore::open(self.ai_db_path()).and_then(|store| {
+                    let conversation = store.create_conversation(&make_run_id(), "新会话")?;
+                    store.set_scope(&conversation.id, &scope)?;
+                    Ok(Conversation {
+                        scope,
+                        ..conversation
+                    })
+                }) {
+                    Ok(conversation) => {
+                        self.agent_conversations.insert(0, conversation.clone());
+                        self.select_agent_conversation(conversation.id);
+                    }
+                    Err(error) => self.agent_error = Some(format!("创建会话失败：{error}")),
+                }
             }
+            Message::SelectAgentConversation(id) => self.select_agent_conversation(id),
+            Message::ToggleAgentLegacyRuns => {
+                self.agent_legacy_runs_open = !self.agent_legacy_runs_open;
+            }
+            Message::CloseAgentLegacyRun => self.agent_legacy_record = None,
+            Message::ToggleAgentScopeEditor => {
+                self.agent_scope_editor_open = !self.agent_scope_editor_open;
+                if !self.agent_scope_editor_open {
+                    self.reset_agent_scope_inputs();
+                    self.agent_scope_error = None;
+                }
+            }
+            Message::AgentScopeSourceChanged(source) => {
+                self.agent_scope_source = source;
+                if source == SourceFilter::All {
+                    self.agent_scope_session_input.clear();
+                }
+            }
+            Message::AgentScopeSessionChanged(value) => self.agent_scope_session_input = value,
+            Message::AgentScopeStartChanged(value) => self.agent_scope_start_input = value,
+            Message::AgentScopeEndChanged(value) => self.agent_scope_end_input = value,
+            Message::ApplyAgentScope => self.apply_agent_scope(),
+            Message::ClearAgentScopeDates => {
+                self.agent_scope_start_input.clear();
+                self.agent_scope_end_input.clear();
+                self.apply_agent_scope();
+            }
+            Message::ClearAgentScope => {
+                self.agent_scope_source = SourceFilter::All;
+                self.agent_scope_session_input.clear();
+                self.agent_scope_start_input.clear();
+                self.agent_scope_end_input.clear();
+                self.apply_agent_scope();
+            }
+            Message::AskAgent => match self.prepare_new_agent_turn() {
+                Ok(request) => return self.launch_agent_request(request),
+                Err(error) => self.agent_error = Some(error),
+            },
+            Message::RetryAgentTurn(turn_id) => match self.prepare_agent_retry(&turn_id) {
+                Ok(request) => return self.launch_agent_request(request),
+                Err(error) => self.agent_error = Some(error),
+            },
             Message::StopAgent => {
                 if let Some(cancellation) = &self.agent_cancel {
                     cancellation.cancel();
-                    self.agent_stream_status = Some("正在停止模型请求…".to_string());
+                    self.agent_stream_status = Some("正在停止实际模型请求…".to_string());
                 } else {
                     self.agent_loading = false;
-                    self.agent_stream_status = Some("已停止生成".to_string());
+                    self.agent_stream_status = Some("已停止：当前没有正在运行的轮次".to_string());
                 }
             }
             Message::AgentStreamUpdate(update) => {
-                if update.conversation_id != self.agent_conversation_id
-                    || self.agent_active_turn.as_ref()
-                        != Some(&(update.turn_id.clone(), update.generation))
-                {
+                let matches_execution = self
+                    .agent_executions
+                    .get(&update.conversation_id)
+                    .is_some_and(|(turn_id, generation, _)| {
+                        turn_id == &update.turn_id && *generation == update.generation
+                    });
+                if !matches_execution {
                     return Task::none();
                 }
+                let is_current = update.conversation_id == self.agent_conversation_id;
                 match update.event {
-                    AgentStreamEvent::TextDelta(delta) => self.agent_answer.push_str(&delta),
-                    AgentStreamEvent::ReasoningDelta(delta) => {
+                    AgentStreamEvent::TextDelta(delta) if is_current => {
+                        self.agent_answer.push_str(&delta);
+                        if let Some(turn) = self
+                            .agent_turns
+                            .iter_mut()
+                            .find(|turn| turn.id == update.turn_id)
+                        {
+                            turn.assistant_text.push_str(&delta);
+                        }
+                    }
+                    AgentStreamEvent::ReasoningDelta(delta) if is_current => {
                         self.agent_reasoning.push_str(&delta)
                     }
-                    AgentStreamEvent::Progress(progress) => {
+                    AgentStreamEvent::Progress(progress) if is_current => {
                         self.agent_stream_status = Some(progress)
                     }
                     AgentStreamEvent::Completed(result) => {
-                        self.agent_cancel = None;
-                        self.agent_active_turn = None;
-                        self.agent_loading = false;
+                        self.agent_executions.remove(&update.conversation_id);
+                        if is_current {
+                            self.agent_cancel = None;
+                            self.agent_active_turn = None;
+                            self.agent_loading = false;
+                        }
                         match *result {
                             Ok(record) => {
-                                self.agent_error = None;
-                                self.agent_stream_status =
-                                    Some(if record.status == mosu_agent::RunStatus::Cancelled {
-                                        "已停止生成".to_string()
-                                    } else {
-                                        "Agent 运行结束".to_string()
-                                    });
-                                let candidate = format!(
-                                    "问题: {}\n结论: {}",
-                                    record.question,
-                                    record.answer.chars().take(800).collect::<String>()
-                                );
-                                if let Ok(store) = AiStore::open(backend::mosu_home().join("ai.db"))
-                                {
-                                    let _ = store.add_memory_candidate(
-                                        &update.conversation_id,
-                                        &candidate,
-                                        "agent-auto",
+                                if record.status == mosu_agent::RunStatus::Completed {
+                                    let candidate = format!(
+                                        "问题: {}\n结论: {}",
+                                        record.question,
+                                        record.answer.chars().take(800).collect::<String>()
                                     );
+                                    if let Ok(store) = AiStore::open(self.ai_db_path()) {
+                                        let _ = store.add_memory_candidate(
+                                            &update.conversation_id,
+                                            &candidate,
+                                            "agent-auto",
+                                        );
+                                    }
                                 }
-                                self.apply_run_record(record);
+                                if is_current {
+                                    self.agent_error = record.error.clone();
+                                    self.agent_stream_status = Some(match record.status {
+                                        mosu_agent::RunStatus::Cancelled => {
+                                            "已停止生成".to_string()
+                                        }
+                                        mosu_agent::RunStatus::Failed => {
+                                            "本轮失败，可手动重试".to_string()
+                                        }
+                                        _ => "本轮已完成".to_string(),
+                                    });
+                                    self.apply_run_record(record);
+                                }
                                 self.run_summaries =
                                     RunStore::new(&self.runs_dir).list(20).unwrap_or_default();
+                                if is_current {
+                                    self.refresh_agent_turns();
+                                }
                                 let _ = self.update(Message::RefreshMemories);
                             }
-                            Err(error) => {
+                            Err(error) if is_current => {
                                 self.agent_error = Some(error);
-                                self.agent_stream_status = Some("Agent 运行失败".to_string());
+                                self.agent_stream_status = Some("本轮失败，可手动重试".to_string());
+                                self.refresh_agent_turns();
                             }
+                            Err(_) => {}
                         }
                     }
+                    _ => {}
                 }
             }
             Message::AgentCompleted(res) => {
@@ -1813,9 +1939,7 @@ impl MosuApp {
                         self.run_summaries =
                             RunStore::new(&self.runs_dir).list(20).unwrap_or_default();
                     }
-                    Err(err) => {
-                        self.agent_error = Some(err);
-                    }
+                    Err(err) => self.agent_error = Some(err),
                 }
             }
             Message::SqlInputChanged(sql) => {
@@ -1954,7 +2078,7 @@ impl MosuApp {
                 self.memory_input = value;
             }
             Message::RefreshMemories => {
-                match AiStore::open(backend::mosu_home().join("ai.db"))
+                match AiStore::open(self.ai_db_path())
                     .and_then(|store| store.list_memory_candidates(true))
                 {
                     Ok(candidates) => {
@@ -1972,7 +2096,7 @@ impl MosuApp {
                     self.memory_status = Some("记忆候选不能为空".to_string());
                     return Task::none();
                 }
-                match AiStore::open(backend::mosu_home().join("ai.db")).and_then(|store| {
+                match AiStore::open(self.ai_db_path()).and_then(|store| {
                     store.add_memory_candidate(&self.agent_conversation_id, content, "manual")
                 }) {
                     Ok(_) => {
@@ -1987,9 +2111,7 @@ impl MosuApp {
                 }
             }
             Message::ApproveMemory(id) => {
-                match AiStore::open(backend::mosu_home().join("ai.db"))
-                    .and_then(|store| store.approve_memory(id))
-                {
+                match AiStore::open(self.ai_db_path()).and_then(|store| store.approve_memory(id)) {
                     Ok(()) => {
                         self.memory_status = Some("记忆候选已确认并写入长期记忆".to_string());
                         let _ = self.update(Message::RefreshMemories);
@@ -2000,7 +2122,7 @@ impl MosuApp {
                 }
             }
             Message::DeleteMemoryCandidate(id) => {
-                match AiStore::open(backend::mosu_home().join("ai.db"))
+                match AiStore::open(self.ai_db_path())
                     .and_then(|store| store.delete_memory_candidate(id))
                 {
                     Ok(()) => {
@@ -2013,9 +2135,7 @@ impl MosuApp {
                 }
             }
             Message::ClearMemories => {
-                match AiStore::open(backend::mosu_home().join("ai.db"))
-                    .and_then(|store| store.clear_memories())
-                {
+                match AiStore::open(self.ai_db_path()).and_then(|store| store.clear_memories()) {
                     Ok(()) => {
                         self.memory_candidates.clear();
                         self.memory_status = Some("全部长期记忆与候选已清空".to_string());
@@ -2451,6 +2571,295 @@ impl MosuApp {
         )
     }
 
+    fn set_agent_draft(&mut self, value: String) {
+        self.agent_question = value.clone();
+        self.agent_draft_content = iced::widget::text_editor::Content::with_text(&value);
+        self.persist_agent_draft();
+    }
+
+    fn persist_agent_draft(&mut self) {
+        let value = self.agent_question.clone();
+        if let Some(conversation) = self
+            .agent_conversations
+            .iter_mut()
+            .find(|conversation| conversation.id == self.agent_conversation_id)
+        {
+            conversation.draft = value.clone();
+        }
+        if let Ok(store) = AiStore::open(self.ai_db_path()) {
+            self.agent_error = store
+                .set_draft(&self.agent_conversation_id, &value)
+                .err()
+                .map(|error| format!("草稿保存失败：{error}"));
+        }
+    }
+
+    fn select_agent_conversation(&mut self, id: String) {
+        self.close_agent_context_on_narrow_screen();
+        if id == self.agent_conversation_id {
+            self.agent_legacy_record = None;
+            return;
+        }
+        self.agent_conversation_id = id;
+        self.agent_legacy_record = None;
+        self.agent_scope_editor_open = false;
+        self.agent_scope_error = None;
+        self.agent_error = None;
+        self.agent_stream_status = None;
+        self.agent_reasoning.clear();
+        if let Ok(store) = AiStore::open(self.ai_db_path()) {
+            if let Ok(conversations) = store.list_conversations() {
+                self.agent_conversations = conversations;
+            }
+            self.agent_turns = store
+                .list_turns(&self.agent_conversation_id)
+                .unwrap_or_default();
+        }
+        if let Some(conversation) = self
+            .agent_conversations
+            .iter()
+            .find(|conversation| conversation.id == self.agent_conversation_id)
+            .cloned()
+        {
+            self.agent_question = conversation.draft;
+            self.agent_draft_content =
+                iced::widget::text_editor::Content::with_text(&self.agent_question);
+            self.agent_scope = conversation.scope;
+        }
+        self.agent_scope_source = source_filter_for_scope(&self.agent_scope);
+        self.agent_scope_session_input = self.agent_scope.session_id.clone().unwrap_or_default();
+        self.agent_scope_start_input = scope_date(self.agent_scope.start_at_ms);
+        self.agent_scope_end_input = scope_end_date(self.agent_scope.end_at_ms);
+        if let Some((turn_id, generation, cancellation)) = self
+            .agent_executions
+            .get(&self.agent_conversation_id)
+            .cloned()
+        {
+            self.agent_active_turn = Some((turn_id.clone(), generation));
+            self.agent_cancel = Some(cancellation);
+            self.agent_loading = true;
+            self.agent_stream_status = Some("该会话仍在后台运行".to_string());
+        } else {
+            self.agent_active_turn = None;
+            self.agent_cancel = None;
+            self.agent_loading = false;
+        }
+        self.agent_answer = self
+            .agent_turns
+            .iter()
+            .rev()
+            .find(|turn| !turn.assistant_text.is_empty())
+            .map(|turn| turn.assistant_text.clone())
+            .unwrap_or_default();
+    }
+
+    fn prepare_new_agent_turn(&mut self) -> Result<AgentConversationRequest, String> {
+        if self.agent_loading {
+            return Err("当前会话已有轮次运行，请等待完成或先停止".to_string());
+        }
+        let question = self.agent_question.trim().to_string();
+        if question.is_empty() {
+            return Err("请输入问题后再发送".to_string());
+        }
+        let store = AiStore::open(self.ai_db_path()).map_err(|error| error.to_string())?;
+        let turn = store
+            .create_turn(&self.agent_conversation_id, &make_run_id(), &question)
+            .map_err(|error| format!("轮次保存失败：{error}"))?;
+        store
+            .set_title(
+                &self.agent_conversation_id,
+                &question.chars().take(32).collect::<String>(),
+            )
+            .map_err(|error| error.to_string())?;
+        store
+            .set_draft(&self.agent_conversation_id, "")
+            .map_err(|error| error.to_string())?;
+        self.agent_question.clear();
+        self.agent_draft_content = iced::widget::text_editor::Content::new();
+        self.agent_turns.push(turn.clone());
+        if let Ok(conversations) = store.list_conversations() {
+            self.agent_conversations = conversations;
+        }
+        Ok(AgentConversationRequest {
+            conversation_id: self.agent_conversation_id.clone(),
+            turn_id: turn.id,
+            generation: 0,
+            question,
+            scope: self.current_agent_scope(),
+        })
+    }
+
+    fn prepare_agent_retry(&mut self, turn_id: &str) -> Result<AgentConversationRequest, String> {
+        if self.agent_loading {
+            return Err("请先停止当前轮次，再重试历史轮次".to_string());
+        }
+        let turn = self
+            .agent_turns
+            .iter()
+            .find(|turn| turn.id == turn_id)
+            .cloned()
+            .ok_or_else(|| "找不到要重试的轮次".to_string())?;
+        if turn.status == TurnStatus::InProgress {
+            return Err("该轮次仍在运行".to_string());
+        }
+        let store = AiStore::open(self.ai_db_path()).map_err(|error| error.to_string())?;
+        let retried = store
+            .retry_turn(&self.agent_conversation_id, turn_id, turn.generation)
+            .map_err(|error| format!("重试保存失败：{error}"))?;
+        Ok(AgentConversationRequest {
+            conversation_id: self.agent_conversation_id.clone(),
+            turn_id: turn.id,
+            generation: retried.generation,
+            question: retried.user_text,
+            scope: self.current_agent_scope(),
+        })
+    }
+
+    fn launch_agent_request(&mut self, request: AgentConversationRequest) -> Task<Message> {
+        self.agent_active_turn = Some((request.turn_id.clone(), request.generation));
+        self.agent_loading = true;
+        self.agent_error = None;
+        self.agent_stream_status = Some("正在启动本轮 Agent…".to_string());
+        self.agent_answer.clear();
+        self.agent_reasoning.clear();
+        if let Some(turn) = self
+            .agent_turns
+            .iter_mut()
+            .find(|turn| turn.id == request.turn_id)
+        {
+            turn.status = TurnStatus::InProgress;
+            turn.generation = request.generation;
+            turn.assistant_text.clear();
+            turn.error = None;
+        }
+        let cancellation = CancellationHandle::new();
+        self.agent_cancel = Some(cancellation.clone());
+        self.agent_executions.insert(
+            request.conversation_id.clone(),
+            (
+                request.turn_id.clone(),
+                request.generation,
+                cancellation.clone(),
+            ),
+        );
+        let db_path = self.db_path.clone();
+        let runs_dir = self.runs_dir.clone();
+        let ai_db_path = self.ai_db_path();
+        let base_url = self.llm_base_url.clone();
+        let api_key = self.llm_api_key.clone();
+        let collect_model = self.collect_model_input.clone();
+        let write_model = self.write_model_input.clone();
+        let protocol = self.llm_protocol;
+        let (update_tx, update_rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            backend::stream_agent_ask(
+                db_path,
+                runs_dir,
+                ai_db_path,
+                base_url,
+                api_key,
+                collect_model,
+                write_model,
+                protocol,
+                request,
+                cancellation,
+                update_tx,
+            )
+            .await;
+        });
+        Task::stream(futures_util::stream::unfold(
+            update_rx,
+            |mut rx| async move {
+                rx.recv()
+                    .await
+                    .map(|update| (Message::AgentStreamUpdate(update), rx))
+            },
+        ))
+    }
+
+    fn refresh_agent_turns(&mut self) {
+        if let Ok(store) = AiStore::open(self.ai_db_path()) {
+            self.agent_turns = store
+                .list_turns(&self.agent_conversation_id)
+                .unwrap_or_default();
+            self.agent_conversations = store.list_conversations().unwrap_or_default();
+        }
+    }
+
+    fn reset_agent_scope_inputs(&mut self) {
+        self.agent_scope_source = source_filter_for_scope(&self.agent_scope);
+        self.agent_scope_session_input = self.agent_scope.session_id.clone().unwrap_or_default();
+        self.agent_scope_start_input = scope_date(self.agent_scope.start_at_ms);
+        self.agent_scope_end_input = scope_end_date(self.agent_scope.end_at_ms);
+    }
+
+    fn apply_agent_scope(&mut self) {
+        let session_id = non_empty_opt(&self.agent_scope_session_input);
+        let source = self
+            .agent_scope_source
+            .as_source_kind()
+            .map(|source| source.as_str().to_string());
+        if source.is_none() && session_id.is_some() {
+            self.agent_scope_error = Some("限定会话前请先选择来源平台".to_string());
+            return;
+        }
+        if source.is_some() && session_id.is_none() {
+            self.agent_scope_error =
+                Some("限定来源时请填写会话 ID；如需全部数据请选择“全部数据源”".to_string());
+            return;
+        }
+        let start_at_ms = match parse_scope_date(&self.agent_scope_start_input, false) {
+            Ok(value) => value,
+            Err(error) => {
+                self.agent_scope_error = Some(error);
+                return;
+            }
+        };
+        let end_at_ms = match parse_scope_date(&self.agent_scope_end_input, true) {
+            Ok(value) => value,
+            Err(error) => {
+                self.agent_scope_error = Some(error);
+                return;
+            }
+        };
+        if start_at_ms
+            .zip(end_at_ms)
+            .is_some_and(|(start, end)| start > end)
+        {
+            self.agent_scope_error = Some("开始日期必须早于或等于结束日期".to_string());
+            return;
+        }
+        let scope = Scope {
+            source,
+            session_id,
+            start_at_ms,
+            end_at_ms,
+            time_zone: Some(Local::now().offset().to_string()),
+            restrictions: self.agent_scope.restrictions.clone(),
+        };
+        match AiStore::open(self.ai_db_path())
+            .and_then(|store| store.set_scope(&self.agent_conversation_id, &scope))
+        {
+            Ok(()) => {
+                self.agent_scope = scope;
+                self.agent_scope_error = None;
+                self.agent_scope_editor_open = false;
+                self.agent_stream_status = Some("范围已保存，下一轮起生效".to_string());
+                self.refresh_agent_turns();
+            }
+            Err(error) => self.agent_scope_error = Some(format!("范围保存失败：{error}")),
+        }
+    }
+
+    fn close_agent_context_on_narrow_screen(&mut self) {
+        if self.active_tab == NavTab::Agent
+            && self.layout.viewport < 900.0
+            && self.layout.context_open
+        {
+            self.layout.toggle_context();
+        }
+    }
+
     /// Returns sessions matching the active browse source filter and search text.
     #[must_use]
     pub fn filtered_sessions(&self) -> Vec<&Session> {
@@ -2700,20 +3109,16 @@ impl MosuApp {
         let store = RunStore::new(&self.runs_dir);
         match store.load(run_id) {
             Ok(Some(rec)) => {
-                self.apply_run_record(rec);
+                self.apply_run_record(rec.clone());
+                self.agent_legacy_record = Some(Box::new(rec));
             }
-            Ok(None) => {
-                self.status_banner = Some(format!("未找到运行记录: {run_id}"));
-            }
-            Err(err) => {
-                self.status_banner = Some(format!("读取运行记录失败: {err}"));
-            }
+            Ok(None) => self.status_banner = Some(format!("未找到运行记录: {run_id}")),
+            Err(err) => self.status_banner = Some(format!("读取运行记录失败: {err}")),
         }
     }
 
     fn apply_run_record(&mut self, rec: RunRecord) {
         self.selected_run_id = Some(rec.id);
-        self.agent_question = rec.question;
         self.agent_answer = rec.answer;
         self.branch_tree = rec.branches;
         self.number_audit = rec.number_audit;
@@ -3075,6 +3480,53 @@ fn nav_tab_from_env(value: &str) -> Option<NavTab> {
         "settings" => Some(NavTab::Settings),
         _ => None,
     }
+}
+
+fn ai_db_path_for_runs(runs_dir: &Path) -> PathBuf {
+    runs_dir.parent().unwrap_or(runs_dir).join("ai.db")
+}
+
+pub(crate) fn source_filter_for_scope(scope: &Scope) -> SourceFilter {
+    match scope.source.as_deref() {
+        Some("wechat") => SourceFilter::WeChat,
+        Some("qqnt") => SourceFilter::QqNt,
+        _ => SourceFilter::All,
+    }
+}
+
+pub(crate) fn scope_date(timestamp_ms: Option<i64>) -> String {
+    timestamp_ms
+        .and_then(|value| Local.timestamp_millis_opt(value).single())
+        .map(|date| date.format("%Y-%m-%d").to_string())
+        .unwrap_or_default()
+}
+
+pub(crate) fn scope_end_date(timestamp_ms: Option<i64>) -> String {
+    // Scope end is the next midnight (exclusive); display the inclusive day.
+    scope_date(timestamp_ms.map(|value| value.saturating_sub(1)))
+}
+
+fn parse_scope_date(value: &str, exclusive_end: bool) -> Result<Option<i64>, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    let date = NaiveDate::parse_from_str(value, "%Y-%m-%d")
+        .map_err(|_| format!("日期格式无效：{value}，请使用 YYYY-MM-DD"))?;
+    let date = if exclusive_end {
+        date.checked_add_days(Days::new(1))
+            .ok_or_else(|| "结束日期超出支持范围".to_string())?
+    } else {
+        date
+    };
+    let datetime = date
+        .and_hms_opt(0, 0, 0)
+        .ok_or_else(|| "日期无效".to_string())?;
+    Local
+        .from_local_datetime(&datetime)
+        .single()
+        .map(|value| Some(value.timestamp_millis()))
+        .ok_or_else(|| "本地时区无法解析该日期".to_string())
 }
 
 fn non_empty_opt(s: &str) -> Option<String> {
@@ -3902,4 +4354,177 @@ fn open_ephemeral_sample_sandbox(
         }
     }
     store.open_readonly_sandbox()
+}
+
+#[cfg(test)]
+mod conversation_state_tests {
+    use std::sync::Arc;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use iced::widget::text_editor::{Action, Edit};
+
+    use super::*;
+    use crate::backend::{AgentStreamEvent, AgentStreamUpdate};
+
+    fn temporary_home(label: &str) -> PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let home =
+            std::env::temp_dir().join(format!("mosu-1c-{label}-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(home.join("runs")).unwrap();
+        home
+    }
+
+    #[test]
+    fn drafts_are_isolated_and_accept_chinese_text() {
+        let home = temporary_home("drafts");
+        let mut app = MosuApp::with_paths(home.join("index.db"), home.join("runs"));
+        let first = app.agent_conversation_id.clone();
+        let _ = app.update(Message::AgentDraftEdited(Action::Edit(Edit::Paste(
+            Arc::new("中文草稿".to_string()),
+        ))));
+        let _ = app.update(Message::NewAgentConversation);
+        let second = app.agent_conversation_id.clone();
+        assert_ne!(first, second);
+        assert_eq!(app.agent_draft_content.text(), "");
+        let _ = app.update(Message::SelectAgentConversation(first.clone()));
+        assert_eq!(app.agent_draft_content.text(), "中文草稿");
+        drop(app);
+        let _reopened = MosuApp::with_paths(home.join("index.db"), home.join("runs"));
+        let store = AiStore::open(home.join("ai.db")).unwrap();
+        assert_eq!(
+            store.get_conversation(&first).unwrap().unwrap().draft,
+            "中文草稿"
+        );
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn narrow_agent_context_closes_for_selection_and_can_reopen() {
+        let home = temporary_home("narrow");
+        let mut app = MosuApp::with_paths(home.join("index.db"), home.join("runs"));
+        app.layout.set_viewport(664.0);
+        let first = app.agent_conversation_id.clone();
+        let _ = app.update(Message::SelectTab(NavTab::Agent));
+        assert!(!app.layout.context_open);
+        assert_eq!(app.layout.panes.len(), 1);
+
+        let _ = app.update(Message::ToggleLayoutContext);
+        assert!(app.layout.context_open);
+        assert_eq!(app.layout.panes.len(), 2);
+        let _ = app.update(Message::SelectAgentConversation(first));
+        assert!(!app.layout.context_open);
+        assert_eq!(app.layout.panes.len(), 1);
+
+        let _ = app.update(Message::ToggleLayoutContext);
+        let _ = app.update(Message::NewAgentConversation);
+        assert!(!app.layout.context_open);
+        assert_eq!(app.layout.panes.len(), 1);
+        let _ = app.update(Message::ToggleLayoutContext);
+        assert!(app.layout.context_open);
+        assert_eq!(app.layout.panes.len(), 2);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn late_failure_does_not_overwrite_selected_conversation() {
+        let home = temporary_home("late");
+        let mut app = MosuApp::with_paths(home.join("index.db"), home.join("runs"));
+        let old = app.agent_conversation_id.clone();
+        let _ = app.update(Message::NewAgentConversation);
+        let current = app.agent_conversation_id.clone();
+        let _ = app.update(Message::AgentStreamUpdate(AgentStreamUpdate {
+            conversation_id: old,
+            turn_id: "old-turn".to_string(),
+            generation: 0,
+            event: AgentStreamEvent::Completed(Box::new(Err("旧会话失败".to_string()))),
+        }));
+        assert_eq!(app.agent_conversation_id, current);
+        assert_eq!(app.agent_error, None);
+        assert!(!app.agent_loading);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn source_without_session_keeps_saved_scope_and_shows_chinese_error() {
+        let home = temporary_home("scope-source");
+        let mut app = MosuApp::with_paths(home.join("index.db"), home.join("runs"));
+        app.agent_scope_source = SourceFilter::WeChat;
+        app.agent_scope_session_input = "sess-A".to_string();
+        app.agent_scope_start_input = "2026-12-14".to_string();
+        app.agent_scope_end_input = "2026-12-18".to_string();
+        app.apply_agent_scope();
+        let saved = app.agent_scope.clone();
+
+        app.agent_scope_session_input.clear();
+        app.agent_scope_editor_open = true;
+        app.apply_agent_scope();
+
+        assert_eq!(
+            app.agent_scope_error.as_deref(),
+            Some("限定来源时请填写会话 ID；如需全部数据请选择“全部数据源”")
+        );
+        assert_eq!(app.agent_scope, saved);
+        assert!(app.agent_scope_editor_open);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn collapsing_scope_editor_discards_unsaved_inputs() {
+        let home = temporary_home("scope-collapse");
+        let mut app = MosuApp::with_paths(home.join("index.db"), home.join("runs"));
+        app.agent_scope_source = SourceFilter::WeChat;
+        app.agent_scope_session_input = "sess-A".to_string();
+        app.agent_scope_start_input = "2026-12-14".to_string();
+        app.agent_scope_end_input = "2026-12-18".to_string();
+        app.apply_agent_scope();
+        let saved = app.agent_scope.clone();
+
+        let _ = app.update(Message::ToggleAgentScopeEditor);
+        app.agent_scope_source = SourceFilter::QqNt;
+        app.agent_scope_session_input = "unsaved".to_string();
+        app.agent_scope_start_input = "2027-01-01".to_string();
+        app.agent_scope_end_input = "2027-01-02".to_string();
+        let _ = app.update(Message::ToggleAgentScopeEditor);
+
+        assert_eq!(app.agent_scope, saved);
+        assert_eq!(app.agent_scope_source, SourceFilter::WeChat);
+        assert_eq!(app.agent_scope_session_input, "sess-A");
+        assert_eq!(app.agent_scope_start_input, "2026-12-14");
+        assert_eq!(app.agent_scope_end_input, "2026-12-18");
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn same_day_scope_and_interrupted_turn_survive_reopen() {
+        let home = temporary_home("reopen");
+        let db = home.join("index.db");
+        let runs = home.join("runs");
+        let mut app = MosuApp::with_paths(db.clone(), runs.clone());
+        let conversation = app.agent_conversation_id.clone();
+        app.agent_scope_start_input = "2026-12-18".to_string();
+        app.agent_scope_end_input = "2026-12-18".to_string();
+        app.apply_agent_scope();
+        assert_eq!(app.agent_scope_error, None);
+        assert!(app.agent_scope.end_at_ms.unwrap() > app.agent_scope.start_at_ms.unwrap());
+        let store = AiStore::open(home.join("ai.db")).unwrap();
+        for (id, question) in [("t1", "第一轮"), ("t2", "第二轮"), ("t3", "第三轮")] {
+            store.create_turn(&conversation, id, question).unwrap();
+        }
+        drop(store);
+        drop(app);
+        let reopened = MosuApp::with_paths(db, runs);
+        assert_eq!(reopened.agent_turns.len(), 3);
+        assert!(
+            reopened
+                .agent_turns
+                .iter()
+                .all(|turn| turn.status == TurnStatus::Interrupted)
+        );
+        assert_eq!(reopened.agent_scope_start_input, "2026-12-18");
+        assert_eq!(reopened.agent_scope_end_input, "2026-12-18");
+        std::fs::remove_dir_all(home).unwrap();
+    }
 }

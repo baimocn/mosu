@@ -1,6 +1,7 @@
 //! Desktop shell, navigation and window router.
 
 pub mod agent;
+mod agent_conversation;
 pub mod analytics;
 pub mod bot_channel;
 pub mod browse;

@@ -375,6 +375,26 @@ impl AiStore {
             .map_err(StoreError::from)
     }
 
+    /// Updates the navigation title without changing the conversation history.
+    pub fn set_title(&self, conversation_id: &str, title: &str) -> Result<()> {
+        let title = title.trim();
+        if title.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "conversation title cannot be empty".to_string(),
+            ));
+        }
+        let changed = self.conn.execute(
+            "UPDATE conversations SET title = ?2, updated_at_ms = ?3 WHERE id = ?1",
+            params![conversation_id, title, now_ms()],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound(format!(
+                "conversation not found: {conversation_id}"
+            )));
+        }
+        Ok(())
+    }
+
     /// Updates only this conversation's draft, leaving scope and turns untouched.
     pub fn set_draft(&self, conversation_id: &str, draft: &str) -> Result<()> {
         let changed = self.conn.execute(

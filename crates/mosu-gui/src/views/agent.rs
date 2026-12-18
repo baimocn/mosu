@@ -18,6 +18,8 @@ use crate::demo;
 use crate::state::{AgentPermissionMode, Message, MosuApp};
 use crate::theme::{self, DesignTokens};
 
+pub use super::agent_conversation::{context_view, view};
+
 /// Flattened layout node computed from a [`BranchTree`] for Canvas rendering
 /// and headless unit-test verification.
 #[derive(Debug, Clone, PartialEq)]
@@ -103,8 +105,9 @@ pub fn layout_branch_tree(tree: &BranchTree, width: f32, height: f32) -> Vec<Bra
 }
 
 /// Renders the IM Butler Agent workbench view.
+#[allow(dead_code)]
 #[must_use]
-pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
+fn legacy_view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
     let user_bubble = container(
         column![
             text("你").size(t.font_xs).color(t.text_muted),
@@ -724,7 +727,7 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
         .into()
 }
 
-fn approval_card(
+pub(super) fn approval_card(
     request: &crate::backend::AgentActionRequest,
     demo_mode: bool,
     t: DesignTokens,
@@ -787,6 +790,7 @@ fn approval_card(
     .into()
 }
 
+#[allow(dead_code)]
 fn audit_badge<'a>(
     label: &'a str,
     count: usize,
@@ -936,7 +940,8 @@ impl canvas::Program<Message> for BranchTreeCanvas {
 }
 
 /// Conversation navigation, history and memory review — not another answer card.
-pub fn context_view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
+#[allow(dead_code)]
+fn legacy_context_view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
     let current = button(
         row![
             theme::icon("chat", t.accent_primary),
