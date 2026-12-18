@@ -1,0 +1,412 @@
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use mosu_ai::{
+    AiStore, ExecutionEvent, ExecutionOutcome, ExecutionUpdate, Scope, StoreError, TurnStatus,
+};
+use rusqlite::Connection;
+
+static NEXT_DB: AtomicU64 = AtomicU64::new(0);
+
+struct TestDb(PathBuf);
+
+impl TestDb {
+    fn new(label: &str) -> Self {
+        let id = NEXT_DB.fetch_add(1, Ordering::Relaxed);
+        Self(std::env::temp_dir().join(format!(
+            "mosu_ai_conversation_{label}_{}_{id}.db",
+            std::process::id()
+        )))
+    }
+}
+
+impl Drop for TestDb {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_file(self.0.with_extension("db-wal"));
+        let _ = std::fs::remove_file(self.0.with_extension("db-shm"));
+    }
+}
+
+fn update(
+    event_id: &str,
+    conversation_id: &str,
+    turn_id: &str,
+    generation: u64,
+    event: ExecutionEvent,
+) -> ExecutionUpdate {
+    ExecutionUpdate {
+        event_id: event_id.to_owned(),
+        conversation_id: conversation_id.to_owned(),
+        turn_id: turn_id.to_owned(),
+        generation,
+        run_id: Some(format!("run-{turn_id}-{generation}")),
+        event,
+    }
+}
+
+fn apply(store: &AiStore, update: &ExecutionUpdate) {
+    assert_eq!(
+        store.apply_execution_update(update).unwrap(),
+        ExecutionOutcome::Applied
+    );
+}
+
+#[test]
+fn three_turns_two_conversations_reopen_and_idempotent_creation() {
+    let path = TestDb::new("round_trips");
+    {
+        let store = AiStore::open(&path.0).unwrap();
+        store.create_conversation("c1", "合成会话一").unwrap();
+        store.create_conversation("c2", "合成会话二").unwrap();
+
+        for (index, question) in ["第一问", "第二问", "第三问"].iter().enumerate() {
+            let turn_id = format!("c1-t{index}");
+            let turn = store.create_turn("c1", &turn_id, question).unwrap();
+            assert_eq!(turn.sequence, index as i64 + 1);
+            let duplicate = store.create_turn("c1", &turn_id, question).unwrap();
+            assert_eq!(duplicate, turn);
+            apply(
+                &store,
+                &update(
+                    &format!("{turn_id}-text"),
+                    "c1",
+                    &turn_id,
+                    0,
+                    ExecutionEvent::AssistantText(format!("回答{}", index + 1)),
+                ),
+            );
+            apply(
+                &store,
+                &update(
+                    &format!("{turn_id}-done"),
+                    "c1",
+                    &turn_id,
+                    0,
+                    ExecutionEvent::Complete,
+                ),
+            );
+        }
+        store.create_turn("c2", "c2-t0", "另一会话").unwrap();
+        apply(
+            &store,
+            &update("c2-t0-done", "c2", "c2-t0", 0, ExecutionEvent::Stop),
+        );
+
+        store.set_draft("c1", "仅会话一的草稿").unwrap();
+        store.set_draft("c2", "仅会话二的草稿").unwrap();
+        let scope = Scope {
+            source: Some("wechat".to_owned()),
+            session_id: Some("same-id".to_owned()),
+            start_at_ms: Some(100),
+            end_at_ms: Some(200),
+            time_zone: Some("Asia/Shanghai".to_owned()),
+            restrictions: vec!["只看合成记录".to_owned()],
+        };
+        store.set_scope("c1", &scope).unwrap();
+    }
+
+    let reopened = AiStore::open(&path.0).unwrap();
+    let turns = reopened.list_turns("c1").unwrap();
+    assert_eq!(turns.len(), 3);
+    assert_eq!(
+        turns.iter().map(|turn| turn.sequence).collect::<Vec<_>>(),
+        [1, 2, 3]
+    );
+    assert_eq!(
+        turns
+            .iter()
+            .map(|turn| turn.assistant_text.as_str())
+            .collect::<Vec<_>>(),
+        ["回答1", "回答2", "回答3"]
+    );
+    assert!(
+        turns
+            .iter()
+            .all(|turn| turn.status == TurnStatus::Completed)
+    );
+    assert_eq!(reopened.list_turns("c2").unwrap().len(), 1);
+
+    let c1 = reopened.get_conversation("c1").unwrap().unwrap();
+    let c2 = reopened.get_conversation("c2").unwrap().unwrap();
+    assert_eq!(c1.draft, "仅会话一的草稿");
+    assert_eq!(c2.draft, "仅会话二的草稿");
+    assert_eq!(c1.scope.session_id.as_deref(), Some("same-id"));
+    assert_eq!(c2.scope, Scope::default());
+}
+
+#[test]
+fn partial_text_terminal_retry_and_late_updates_are_durable() {
+    let path = TestDb::new("lifecycle");
+    let store = AiStore::open(&path.0).unwrap();
+    store.create_conversation("c", "生命周期").unwrap();
+    store.create_turn("c", "t", "合成问题").unwrap();
+
+    let first = update(
+        "e1",
+        "c",
+        "t",
+        0,
+        ExecutionEvent::AssistantText("部分".to_owned()),
+    );
+    apply(&store, &first);
+    assert_eq!(
+        store.apply_execution_update(&first).unwrap(),
+        ExecutionOutcome::Duplicate
+    );
+    apply(
+        &store,
+        &update(
+            "e2",
+            "c",
+            "t",
+            0,
+            ExecutionEvent::AssistantText("文本".to_owned()),
+        ),
+    );
+    apply(&store, &update("e3", "c", "t", 0, ExecutionEvent::Complete));
+    let completed = store.get_turn("t").unwrap().unwrap();
+    assert_eq!(completed.assistant_text, "部分文本");
+    assert_eq!(completed.status, TurnStatus::Completed);
+    assert_eq!(completed.run_id.as_deref(), Some("run-t-0"));
+
+    assert_eq!(
+        store
+            .apply_execution_update(&update(
+                "late-terminal",
+                "c",
+                "t",
+                0,
+                ExecutionEvent::AssistantText("迟到".to_owned()),
+            ))
+            .unwrap(),
+        ExecutionOutcome::TurnTerminal
+    );
+    let retried = store.retry_turn("c", "t", 0).unwrap();
+    assert_eq!(retried.generation, 1);
+    assert_eq!(retried.status, TurnStatus::InProgress);
+    assert_eq!(retried.assistant_text, "");
+    assert_eq!(store.retry_turn("c", "t", 0).unwrap(), retried);
+
+    assert_eq!(
+        store
+            .apply_execution_update(&update(
+                "late-generation",
+                "c",
+                "t",
+                0,
+                ExecutionEvent::AssistantText("旧代次".to_owned()),
+            ))
+            .unwrap(),
+        ExecutionOutcome::StaleGeneration
+    );
+    apply(
+        &store,
+        &update(
+            "retry-text",
+            "c",
+            "t",
+            1,
+            ExecutionEvent::AssistantText("新结果".to_owned()),
+        ),
+    );
+    apply(
+        &store,
+        &update(
+            "retry-failed",
+            "c",
+            "t",
+            1,
+            ExecutionEvent::Fail("合成错误".to_owned()),
+        ),
+    );
+    let failed = store.get_turn("t").unwrap().unwrap();
+    assert_eq!(failed.assistant_text, "新结果");
+    assert_eq!(failed.status, TurnStatus::Failed);
+    assert_eq!(failed.error.as_deref(), Some("合成错误"));
+
+    let mut reused = update("retry-text", "c", "t", 1, ExecutionEvent::Complete);
+    reused.run_id = Some("run-t-1".to_owned());
+    assert!(matches!(
+        store.apply_execution_update(&reused),
+        Err(StoreError::Conflict(_))
+    ));
+    assert_eq!(store.get_turn("t").unwrap().unwrap(), failed);
+}
+
+#[test]
+fn explicit_startup_recovery_marks_active_turn_interrupted_and_preserves_saved_text() {
+    let path = TestDb::new("recovery");
+    {
+        let store = AiStore::open(&path.0).unwrap();
+        store.create_conversation("c", "恢复").unwrap();
+        store.create_turn("c", "active", "崩溃前输入").unwrap();
+        apply(
+            &store,
+            &update(
+                "saved-prefix",
+                "c",
+                "active",
+                0,
+                ExecutionEvent::AssistantText("已保存前缀".to_owned()),
+            ),
+        );
+        store.create_turn("c", "stopped", "已停止输入").unwrap();
+        apply(
+            &store,
+            &update("stop", "c", "stopped", 0, ExecutionEvent::Stop),
+        );
+    }
+
+    let store = AiStore::open(&path.0).unwrap();
+    assert_eq!(
+        store.get_turn("active").unwrap().unwrap().status,
+        TurnStatus::InProgress
+    );
+    assert_eq!(store.recover_interrupted().unwrap(), 1);
+    let active = store.get_turn("active").unwrap().unwrap();
+    assert_eq!(active.status, TurnStatus::Interrupted);
+    assert_eq!(active.user_text, "崩溃前输入");
+    assert_eq!(active.assistant_text, "已保存前缀");
+    assert_eq!(active.run_id.as_deref(), Some("run-active-0"));
+    assert_eq!(
+        store.get_turn("stopped").unwrap().unwrap().status,
+        TurnStatus::Stopped
+    );
+    assert_eq!(store.recover_interrupted().unwrap(), 0);
+
+    let retry = store.retry_turn("c", "active", 0).unwrap();
+    assert_eq!(retry.generation, 1);
+    assert_eq!(retry.status, TurnStatus::InProgress);
+}
+
+#[test]
+fn second_connection_for_memory_refresh_does_not_interrupt_active_turn() {
+    let path = TestDb::new("two_connections");
+    let active_store = AiStore::open(&path.0).unwrap();
+    active_store.create_conversation("c", "双连接").unwrap();
+    active_store
+        .create_turn("c", "active", "仍在执行的问题")
+        .unwrap();
+    apply(
+        &active_store,
+        &update(
+            "before-refresh",
+            "c",
+            "active",
+            0,
+            ExecutionEvent::AssistantText("刷新前".to_owned()),
+        ),
+    );
+
+    // GUI memory refresh opens its own ordinary store connection.
+    let refresh_store = AiStore::open(&path.0).unwrap();
+    refresh_store
+        .add_memory_candidate("c", "合成记忆", "test")
+        .unwrap();
+    assert_eq!(
+        refresh_store.list_memory_candidates(false).unwrap().len(),
+        1
+    );
+    assert_eq!(
+        refresh_store.get_turn("active").unwrap().unwrap().status,
+        TurnStatus::InProgress
+    );
+
+    apply(
+        &active_store,
+        &update(
+            "after-refresh",
+            "c",
+            "active",
+            0,
+            ExecutionEvent::AssistantText("刷新后".to_owned()),
+        ),
+    );
+    let active = refresh_store.get_turn("active").unwrap().unwrap();
+    assert_eq!(active.status, TurnStatus::InProgress);
+    assert_eq!(active.assistant_text, "刷新前刷新后");
+
+    apply(
+        &active_store,
+        &update("complete", "c", "active", 0, ExecutionEvent::Complete),
+    );
+    assert_eq!(
+        refresh_store.get_turn("active").unwrap().unwrap().status,
+        TurnStatus::Completed
+    );
+}
+
+#[test]
+fn legacy_memory_and_action_data_survive_versioned_migration() {
+    let path = TestDb::new("legacy");
+    {
+        let conn = Connection::open(&path.0).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE memory_candidates (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                thread_id TEXT NOT NULL,
+                content TEXT NOT NULL,
+                source TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL,
+                approved INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE memories (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                content TEXT NOT NULL,
+                source TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL
+            );
+            CREATE TABLE action_audit (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                action_kind TEXT NOT NULL,
+                channel TEXT NOT NULL,
+                target TEXT NOT NULL,
+                preview TEXT NOT NULL,
+                outcome TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL
+            );
+            INSERT INTO memories(content, source, created_at_ms)
+                VALUES ('合成旧记忆', 'test', 1);
+            INSERT INTO action_audit(action_kind, channel, target, preview, outcome, created_at_ms)
+                VALUES ('send_text', 'test', 'synthetic', '旧审计', 'ok', 2);
+            PRAGMA user_version = 0;
+            "#,
+        )
+        .unwrap();
+    }
+
+    let store = AiStore::open(&path.0).unwrap();
+    assert_eq!(store.list_actions(10).unwrap()[0].preview, "旧审计");
+    let id = store
+        .add_memory_candidate("legacy", "合成候选", "test")
+        .unwrap();
+    store.approve_memory(id).unwrap();
+    assert!(
+        store
+            .list_memory_candidates(true)
+            .unwrap()
+            .iter()
+            .any(|candidate| candidate.content == "合成候选")
+    );
+
+    let scope = Scope {
+        source: Some("wechat".to_owned()),
+        ..Scope::default()
+    };
+    store.create_conversation("c", "范围校验").unwrap();
+    assert!(matches!(
+        store.set_scope("c", &scope),
+        Err(StoreError::InvalidInput(_))
+    ));
+    assert_eq!(
+        store.get_conversation("c").unwrap().unwrap().scope,
+        Scope::default()
+    );
+    store.set_draft("c", "范围失败后草稿仍独立").unwrap();
+    assert_eq!(
+        store.get_conversation("c").unwrap().unwrap().draft,
+        "范围失败后草稿仍独立"
+    );
+}

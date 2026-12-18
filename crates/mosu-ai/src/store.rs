@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, Row, params, types::Type};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -13,6 +13,16 @@ pub enum StoreError {
     Sqlite(#[from] rusqlite::Error),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
+    #[error("conversation or turn conflict: {0}")]
+    Conflict(String),
+    #[error("conversation or turn not found: {0}")]
+    NotFound(String),
+    #[error("database schema version {0} is newer than this application supports")]
+    UnsupportedSchemaVersion(i64),
 }
 
 pub type Result<T> = std::result::Result<T, StoreError>;
@@ -40,6 +50,114 @@ pub struct ActionAuditRecord {
     pub created_at_ms: i64,
 }
 
+/// Explicit retrieval boundaries for a conversation. Both chat reference fields
+/// must be present together so equal session IDs from different sources cannot mix.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Scope {
+    pub source: Option<String>,
+    pub session_id: Option<String>,
+    pub start_at_ms: Option<i64>,
+    pub end_at_ms: Option<i64>,
+    pub time_zone: Option<String>,
+    #[serde(default)]
+    pub restrictions: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Conversation {
+    pub id: String,
+    pub title: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    pub scope: Scope,
+    pub draft: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnStatus {
+    InProgress,
+    Completed,
+    Stopped,
+    Failed,
+    Interrupted,
+}
+
+impl TurnStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::InProgress => "in_progress",
+            Self::Completed => "completed",
+            Self::Stopped => "stopped",
+            Self::Failed => "failed",
+            Self::Interrupted => "interrupted",
+        }
+    }
+
+    fn from_str(value: &str) -> Option<Self> {
+        match value {
+            "in_progress" => Some(Self::InProgress),
+            "completed" => Some(Self::Completed),
+            "stopped" => Some(Self::Stopped),
+            "failed" => Some(Self::Failed),
+            "interrupted" => Some(Self::Interrupted),
+            _ => None,
+        }
+    }
+
+    fn is_terminal(self) -> bool {
+        self != Self::InProgress
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Turn {
+    pub id: String,
+    pub conversation_id: String,
+    pub sequence: i64,
+    pub user_text: String,
+    pub assistant_text: String,
+    pub status: TurnStatus,
+    pub run_id: Option<String>,
+    pub generation: u64,
+    pub error: Option<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// One durable stream update. `event_id` makes transport retries idempotent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionUpdate {
+    pub event_id: String,
+    pub conversation_id: String,
+    pub turn_id: String,
+    pub generation: u64,
+    pub run_id: Option<String>,
+    pub event: ExecutionEvent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum ExecutionEvent {
+    AssistantText(String),
+    Complete,
+    Stop,
+    Fail(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecutionOutcome {
+    Applied,
+    Duplicate,
+    StaleGeneration,
+    TurnTerminal,
+}
+
+const SCHEMA_VERSION: i64 = 1;
+const CONVERSATION_COLUMNS: &str = "id, title, created_at_ms, updated_at_ms, scope_json, draft";
+const TURN_COLUMNS: &str = "id, conversation_id, sequence, user_text, assistant_text, status, \
+     run_id, generation, error, created_at_ms, updated_at_ms";
+
 /// `~/.mosu/ai.db` with memory candidates and irreversible-action audit records.
 pub struct AiStore {
     conn: Connection,
@@ -53,7 +171,13 @@ impl AiStore {
         }
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.execute_batch(
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version > SCHEMA_VERSION {
+            return Err(StoreError::UnsupportedSchemaVersion(version));
+        }
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS memory_candidates (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -78,8 +202,42 @@ impl AiStore {
                 outcome TEXT NOT NULL,
                 created_at_ms INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS conversations (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL,
+                scope_json TEXT NOT NULL,
+                draft TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS turns (
+                id TEXT PRIMARY KEY,
+                conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+                sequence INTEGER NOT NULL,
+                user_text TEXT NOT NULL,
+                assistant_text TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL,
+                run_id TEXT,
+                generation INTEGER NOT NULL DEFAULT 0,
+                error TEXT,
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL,
+                UNIQUE(conversation_id, sequence)
+            );
+            CREATE INDEX IF NOT EXISTS turns_conversation_order
+                ON turns(conversation_id, sequence);
+            CREATE TABLE IF NOT EXISTS execution_events (
+                event_id TEXT PRIMARY KEY,
+                conversation_id TEXT NOT NULL,
+                turn_id TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+                generation INTEGER NOT NULL,
+                update_json TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL
+            );
             "#,
         )?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        tx.commit()?;
         Ok(Self { conn })
     }
 
@@ -181,6 +339,398 @@ impl AiStore {
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(StoreError::from)
     }
+
+    /// Creates a conversation, or returns the existing one for an idempotent retry.
+    pub fn create_conversation(&self, id: &str, title: &str) -> Result<Conversation> {
+        require_nonempty(id, "conversation ID")?;
+        let now = now_ms();
+        self.conn.execute(
+            "INSERT INTO conversations(id, title, created_at_ms, updated_at_ms, scope_json, draft) \
+             VALUES (?1, ?2, ?3, ?3, ?4, '') ON CONFLICT(id) DO NOTHING",
+            params![id, title, now, serde_json::to_string(&Scope::default())?],
+        )?;
+        self.get_conversation(id)?
+            .ok_or_else(|| StoreError::NotFound(id.to_owned()))
+    }
+
+    pub fn get_conversation(&self, id: &str) -> Result<Option<Conversation>> {
+        self.conn
+            .query_row(
+                &format!("SELECT {CONVERSATION_COLUMNS} FROM conversations WHERE id = ?1"),
+                [id],
+                conversation_from_row,
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    pub fn list_conversations(&self) -> Result<Vec<Conversation>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {CONVERSATION_COLUMNS} FROM conversations ORDER BY updated_at_ms DESC, id"
+        ))?;
+        let rows = stmt.query_map([], conversation_from_row)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Updates only this conversation's draft, leaving scope and turns untouched.
+    pub fn set_draft(&self, conversation_id: &str, draft: &str) -> Result<()> {
+        let changed = self.conn.execute(
+            "UPDATE conversations SET draft = ?2, updated_at_ms = ?3 WHERE id = ?1",
+            params![conversation_id, draft, now_ms()],
+        )?;
+        ensure_conversation_changed(changed, conversation_id)
+    }
+
+    /// Updates only this conversation's explicit retrieval scope.
+    pub fn set_scope(&self, conversation_id: &str, scope: &Scope) -> Result<()> {
+        validate_scope(scope)?;
+        let changed = self.conn.execute(
+            "UPDATE conversations SET scope_json = ?2, updated_at_ms = ?3 WHERE id = ?1",
+            params![conversation_id, serde_json::to_string(scope)?, now_ms()],
+        )?;
+        ensure_conversation_changed(changed, conversation_id)
+    }
+
+    /// Starts a user turn. Repeating the same request returns the original turn
+    /// without consuming another sequence number.
+    pub fn create_turn(
+        &self,
+        conversation_id: &str,
+        turn_id: &str,
+        user_text: &str,
+    ) -> Result<Turn> {
+        require_nonempty(turn_id, "turn ID")?;
+        let now = now_ms();
+        let tx = self.conn.unchecked_transaction()?;
+        let existing = tx
+            .query_row(
+                &format!("SELECT {TURN_COLUMNS} FROM turns WHERE id = ?1"),
+                [turn_id],
+                turn_from_row,
+            )
+            .optional()?;
+        if let Some(turn) = existing {
+            if turn.conversation_id != conversation_id || turn.user_text != user_text {
+                return Err(StoreError::Conflict(format!(
+                    "turn ID {turn_id} already belongs to a different request"
+                )));
+            }
+            return Ok(turn);
+        }
+        let conversation_exists = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM conversations WHERE id = ?1)",
+            [conversation_id],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if !conversation_exists {
+            return Err(StoreError::NotFound(conversation_id.to_owned()));
+        }
+        let sequence = tx.query_row(
+            "SELECT COALESCE(MAX(sequence), 0) + 1 FROM turns WHERE conversation_id = ?1",
+            [conversation_id],
+            |row| row.get::<_, i64>(0),
+        )?;
+        tx.execute(
+            "INSERT INTO turns(id, conversation_id, sequence, user_text, assistant_text, status, \
+             run_id, generation, error, created_at_ms, updated_at_ms) \
+             VALUES (?1, ?2, ?3, ?4, '', 'in_progress', NULL, 0, NULL, ?5, ?5)",
+            params![turn_id, conversation_id, sequence, user_text, now],
+        )?;
+        tx.execute(
+            "UPDATE conversations SET updated_at_ms = ?2 WHERE id = ?1",
+            params![conversation_id, now],
+        )?;
+        let turn = tx.query_row(
+            &format!("SELECT {TURN_COLUMNS} FROM turns WHERE id = ?1"),
+            [turn_id],
+            turn_from_row,
+        )?;
+        tx.commit()?;
+        Ok(turn)
+    }
+
+    pub fn get_turn(&self, turn_id: &str) -> Result<Option<Turn>> {
+        self.conn
+            .query_row(
+                &format!("SELECT {TURN_COLUMNS} FROM turns WHERE id = ?1"),
+                [turn_id],
+                turn_from_row,
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    pub fn list_turns(&self, conversation_id: &str) -> Result<Vec<Turn>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {TURN_COLUMNS} FROM turns WHERE conversation_id = ?1 ORDER BY sequence"
+        ))?;
+        let rows = stmt.query_map([conversation_id], turn_from_row)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Applies one stream event and records its ID in the same transaction.
+    /// Old generations and post-terminal events are acknowledged as no-ops.
+    pub fn apply_execution_update(&self, update: &ExecutionUpdate) -> Result<ExecutionOutcome> {
+        require_nonempty(&update.event_id, "execution event ID")?;
+        let update_json = serde_json::to_string(update)?;
+        let now = now_ms();
+        let tx = self.conn.unchecked_transaction()?;
+
+        // Check duplicates before lifecycle checks so a delayed transport retry
+        // remains idempotent even after a retry starts or the turn terminates.
+        let previous_json = tx
+            .query_row(
+                "SELECT update_json FROM execution_events WHERE event_id = ?1",
+                [&update.event_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        if let Some(previous_json) = previous_json {
+            if previous_json != update_json {
+                return Err(StoreError::Conflict(format!(
+                    "execution event ID {} was reused for different data",
+                    update.event_id
+                )));
+            }
+            return Ok(ExecutionOutcome::Duplicate);
+        }
+
+        let turn = tx
+            .query_row(
+                &format!("SELECT {TURN_COLUMNS} FROM turns WHERE id = ?1"),
+                [&update.turn_id],
+                turn_from_row,
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(update.turn_id.clone()))?;
+        if turn.conversation_id != update.conversation_id {
+            return Err(StoreError::Conflict(format!(
+                "turn {} does not belong to conversation {}",
+                update.turn_id, update.conversation_id
+            )));
+        }
+        if turn.generation != update.generation {
+            return Ok(ExecutionOutcome::StaleGeneration);
+        }
+        if turn.status.is_terminal() {
+            return Ok(ExecutionOutcome::TurnTerminal);
+        }
+        if let (Some(existing), Some(incoming)) = (&turn.run_id, &update.run_id)
+            && existing != incoming
+        {
+            return Err(StoreError::Conflict(format!(
+                "turn {} already belongs to run {existing}",
+                update.turn_id
+            )));
+        }
+
+        tx.execute(
+            "INSERT INTO execution_events(event_id, conversation_id, turn_id, generation, \
+             update_json, created_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                update.event_id,
+                update.conversation_id,
+                update.turn_id,
+                update.generation,
+                update_json,
+                now
+            ],
+        )?;
+        match &update.event {
+            ExecutionEvent::AssistantText(text) => {
+                tx.execute(
+                    "UPDATE turns SET assistant_text = assistant_text || ?3, \
+                     run_id = COALESCE(?4, run_id), updated_at_ms = ?5 \
+                     WHERE id = ?1 AND conversation_id = ?2 AND generation = ?6 \
+                     AND status = 'in_progress'",
+                    params![
+                        update.turn_id,
+                        update.conversation_id,
+                        text,
+                        update.run_id,
+                        now,
+                        update.generation
+                    ],
+                )?;
+            }
+            ExecutionEvent::Complete | ExecutionEvent::Stop | ExecutionEvent::Fail(_) => {
+                let (status, error) = match &update.event {
+                    ExecutionEvent::Complete => (TurnStatus::Completed, None),
+                    ExecutionEvent::Stop => (TurnStatus::Stopped, None),
+                    ExecutionEvent::Fail(error) => (TurnStatus::Failed, Some(error.as_str())),
+                    ExecutionEvent::AssistantText(_) => unreachable!(),
+                };
+                tx.execute(
+                    "UPDATE turns SET status = ?3, error = ?4, \
+                     run_id = COALESCE(?5, run_id), updated_at_ms = ?6 \
+                     WHERE id = ?1 AND conversation_id = ?2 AND generation = ?7 \
+                     AND status = 'in_progress'",
+                    params![
+                        update.turn_id,
+                        update.conversation_id,
+                        status.as_str(),
+                        error,
+                        update.run_id,
+                        now,
+                        update.generation
+                    ],
+                )?;
+            }
+        }
+        tx.execute(
+            "UPDATE conversations SET updated_at_ms = ?2 WHERE id = ?1",
+            params![update.conversation_id, now],
+        )?;
+        tx.commit()?;
+        Ok(ExecutionOutcome::Applied)
+    }
+
+    /// Starts a new execution generation for a terminal turn. Repeating the
+    /// exact retry request returns that generation instead of incrementing again.
+    pub fn retry_turn(
+        &self,
+        conversation_id: &str,
+        turn_id: &str,
+        previous_generation: u64,
+    ) -> Result<Turn> {
+        let now = now_ms();
+        let tx = self.conn.unchecked_transaction()?;
+        let turn = tx
+            .query_row(
+                &format!("SELECT {TURN_COLUMNS} FROM turns WHERE id = ?1"),
+                [turn_id],
+                turn_from_row,
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(turn_id.to_owned()))?;
+        if turn.conversation_id != conversation_id {
+            return Err(StoreError::Conflict(format!(
+                "turn {turn_id} does not belong to conversation {conversation_id}"
+            )));
+        }
+        if turn.generation == previous_generation.saturating_add(1)
+            && turn.status == TurnStatus::InProgress
+        {
+            return Ok(turn);
+        }
+        if turn.generation != previous_generation {
+            return Err(StoreError::Conflict(format!(
+                "turn {turn_id} is at generation {}, not {previous_generation}",
+                turn.generation
+            )));
+        }
+        if turn.status == TurnStatus::InProgress {
+            return Err(StoreError::Conflict(format!(
+                "turn {turn_id} is still in progress"
+            )));
+        }
+        tx.execute(
+            "UPDATE turns SET generation = generation + 1, status = 'in_progress', \
+             assistant_text = '', run_id = NULL, error = NULL, updated_at_ms = ?3 \
+             WHERE id = ?1 AND conversation_id = ?2 AND generation = ?4 AND status != 'in_progress'",
+            params![turn_id, conversation_id, now, previous_generation],
+        )?;
+        tx.execute(
+            "UPDATE conversations SET updated_at_ms = ?2 WHERE id = ?1",
+            params![conversation_id, now],
+        )?;
+        let turn = tx.query_row(
+            &format!("SELECT {TURN_COLUMNS} FROM turns WHERE id = ?1"),
+            [turn_id],
+            turn_from_row,
+        )?;
+        tx.commit()?;
+        Ok(turn)
+    }
+
+    /// Explicit startup recovery: converts executions left active by a process
+    /// exit into durable interrupted turns. Opening another connection does not
+    /// call this, so read-only maintenance cannot interrupt an active execution.
+    /// Saved user/assistant text and retry generation remain available.
+    pub fn recover_interrupted(&self) -> Result<usize> {
+        self.conn
+            .execute(
+                "UPDATE turns SET status = 'interrupted', updated_at_ms = ?1 \
+                 WHERE status = 'in_progress'",
+                [now_ms()],
+            )
+            .map_err(StoreError::from)
+    }
+}
+
+fn require_nonempty(value: &str, field: &str) -> Result<()> {
+    if value.is_empty() {
+        Err(StoreError::InvalidInput(format!("{field} cannot be empty")))
+    } else {
+        Ok(())
+    }
+}
+
+fn ensure_conversation_changed(changed: usize, conversation_id: &str) -> Result<()> {
+    if changed == 0 {
+        Err(StoreError::NotFound(conversation_id.to_owned()))
+    } else {
+        Ok(())
+    }
+}
+
+fn validate_scope(scope: &Scope) -> Result<()> {
+    if scope.source.is_some() != scope.session_id.is_some() {
+        return Err(StoreError::InvalidInput(
+            "scope source and session_id must be set together".to_owned(),
+        ));
+    }
+    if matches!((scope.start_at_ms, scope.end_at_ms), (Some(start), Some(end)) if start > end) {
+        return Err(StoreError::InvalidInput(
+            "scope start_at_ms cannot be after end_at_ms".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn conversation_from_row(row: &Row<'_>) -> rusqlite::Result<Conversation> {
+    let scope_json = row.get::<_, String>(4)?;
+    let scope = serde_json::from_str(&scope_json).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(4, Type::Text, Box::new(error))
+    })?;
+    Ok(Conversation {
+        id: row.get(0)?,
+        title: row.get(1)?,
+        created_at_ms: row.get(2)?,
+        updated_at_ms: row.get(3)?,
+        scope,
+        draft: row.get(5)?,
+    })
+}
+
+fn turn_from_row(row: &Row<'_>) -> rusqlite::Result<Turn> {
+    let status = row.get::<_, String>(5)?;
+    let status = TurnStatus::from_str(&status).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            5,
+            Type::Text,
+            StoreError::InvalidInput(format!("unknown turn status {status}")).into(),
+        )
+    })?;
+    let generation = row.get::<_, i64>(7)?;
+    let generation = u64::try_from(generation).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(7, Type::Integer, Box::new(error))
+    })?;
+    Ok(Turn {
+        id: row.get(0)?,
+        conversation_id: row.get(1)?,
+        sequence: row.get(2)?,
+        user_text: row.get(3)?,
+        assistant_text: row.get(4)?,
+        status,
+        run_id: row.get(6)?,
+        generation,
+        error: row.get(8)?,
+        created_at_ms: row.get(9)?,
+        updated_at_ms: row.get(10)?,
+    })
 }
 
 fn now_ms() -> i64 {
