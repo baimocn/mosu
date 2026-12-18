@@ -4,17 +4,19 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use chrono::{Local, TimeZone};
 use iced::{Element, Task, Theme, window};
 use mosu_agent::{
-    ApiProtocol, BranchState, BranchTree, ContractEvaluationInput, ContractReport, DetectedModel,
-    EndpointConfig, EndpointModelEntry, EvidenceItem, EvidenceScope, EvidenceSource, ModelCatalog,
-    NumberAuditReport, RunRecord, RunStore, RunSummary, StageModelRouting, StageModelSpec,
-    audit_numbers, build_catalog, default_runs_dir, evaluate_contract,
+    ApiProtocol, BranchState, BranchTree, CancellationHandle, ContractEvaluationInput,
+    ContractReport, DetectedModel, EndpointConfig, EndpointModelEntry, EvidenceItem, EvidenceScope,
+    EvidenceSource, ModelCatalog, NumberAuditReport, RunRecord, RunStore, RunSummary,
+    StageModelRouting, StageModelSpec, audit_numbers, build_catalog, default_runs_dir,
+    evaluate_contract,
 };
-use mosu_ai::{AiStore, MemoryCandidate};
+use mosu_ai::{AiStore, MemoryCandidate, Scope};
 use mosu_analytics::{
     AnalyticsEngine, ExportFormat, HourBucket, KeywordCount, MonthBucket, OverviewStats,
     SentimentSummary, SessionRank, SourceDistribution, TimeDistribution, UserProfile,
@@ -32,7 +34,9 @@ use mosu_model::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::backend::{self, GuiConfig, SourceSyncResult};
+use crate::backend::{
+    self, AgentConversationRequest, AgentStreamEvent, GuiConfig, SourceSyncResult,
+};
 use crate::demo;
 use crate::theme::ThemeMode;
 use crate::views;
@@ -549,7 +553,9 @@ pub struct MosuApp {
     pub agent_error: Option<String>,
     pub agent_stream_status: Option<String>,
     pub agent_reasoning: String,
-    pub agent_abort: Option<tokio::task::AbortHandle>,
+    pub agent_cancel: Option<CancellationHandle>,
+    pub agent_conversation_id: String,
+    pub agent_active_turn: Option<(String, u64)>,
     pub sql_input: String,
     pub sql_result: Option<SqlQueryResult>,
     pub sql_error: Option<String>,
@@ -868,7 +874,9 @@ impl MosuApp {
             agent_error: None,
             agent_stream_status: None,
             agent_reasoning: String::new(),
-            agent_abort: None,
+            agent_cancel: None,
+            agent_conversation_id: "im-agent-main".to_string(),
+            agent_active_turn: None,
             sql_input: "SELECT source, COUNT(*) AS msg_count FROM unified_messages GROUP BY source ORDER BY msg_count DESC".to_string(),
             sql_result: None,
             sql_error: None,
@@ -958,9 +966,30 @@ impl MosuApp {
             settings_save_status: None,
         };
 
+        // Opening a second connection never cancels a live turn. Recovery is explicit
+        // at GUI startup so persisted partial text survives an actual process exit.
+        let _ = AiStore::open(backend::mosu_home().join("ai.db"))
+            .and_then(|store| store.recover_interrupted());
+
         // Run initial style check on the sample draft so the Bot view shows live results immediately.
         app.run_bot_style_check();
         app
+    }
+
+    fn agent_scope(&self) -> Scope {
+        Scope {
+            source: self
+                .selected_session_source
+                .map(|source| source.as_str().to_string()),
+            session_id: self.selected_session_id.clone(),
+            start_at_ms: None,
+            end_at_ms: None,
+            time_zone: Some(chrono::Local::now().offset().to_string()),
+            restrictions: vec![
+                "只允许当前固定 Scope 的结构化取证工具；禁止 SQL、全库统计和扩大来源/会话/时间范围"
+                    .to_string(),
+            ],
+        }
     }
 
     /// Resolves the role for an Iced window. Unknown ids are treated as the main
@@ -1657,24 +1686,40 @@ impl MosuApp {
                 self.agent_question = q;
             }
             Message::AskAgent => {
-                if let Some(handle) = self.agent_abort.take() {
-                    handle.abort();
+                if let Some(cancellation) = self.agent_cancel.take() {
+                    cancellation.cancel();
                 }
+                static NEXT_TURN: AtomicU64 = AtomicU64::new(1);
+                let turn_id = format!(
+                    "turn-{}-{}",
+                    chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default(),
+                    NEXT_TURN.fetch_add(1, Ordering::Relaxed)
+                );
+                let request = AgentConversationRequest {
+                    conversation_id: self.agent_conversation_id.clone(),
+                    turn_id: turn_id.clone(),
+                    generation: 0,
+                    question: self.agent_question.clone(),
+                    scope: self.agent_scope(),
+                };
+                self.agent_active_turn = Some((turn_id, 0));
                 self.agent_loading = true;
                 self.agent_error = None;
                 self.agent_stream_status = Some("正在启动取证 Agent...".to_string());
                 self.agent_answer.clear();
                 self.agent_reasoning.clear();
+                let cancellation = CancellationHandle::new();
+                self.agent_cancel = Some(cancellation.clone());
                 let db_path = self.db_path.clone();
                 let runs_dir = self.runs_dir.clone();
                 let base_url = self.llm_base_url.clone();
                 let api_key = self.llm_api_key.clone();
                 let collect_model = self.collect_model_input.clone();
                 let write_model = self.write_model_input.clone();
-                let question = self.agent_question.clone();
                 let protocol = self.llm_protocol;
                 let (update_tx, update_rx) = tokio::sync::mpsc::unbounded_channel();
-                let handle = tokio::spawn(async move {
+                let backend_request = request.clone();
+                tokio::spawn(async move {
                     backend::stream_agent_ask(
                         db_path,
                         runs_dir,
@@ -1683,12 +1728,12 @@ impl MosuApp {
                         collect_model,
                         write_model,
                         protocol,
-                        question,
+                        backend_request,
+                        cancellation,
                         update_tx,
                     )
                     .await;
                 });
-                self.agent_abort = Some(handle.abort_handle());
                 let stream = futures_util::stream::unfold(update_rx, |mut rx| async move {
                     rx.recv()
                         .await
@@ -1697,56 +1742,68 @@ impl MosuApp {
                 return Task::stream(stream);
             }
             Message::StopAgent => {
-                if let Some(handle) = self.agent_abort.take() {
-                    handle.abort();
-                }
-                self.agent_loading = false;
-                self.agent_stream_status = Some("已停止生成".to_string());
-            }
-            Message::AgentStreamUpdate(update) => match update {
-                backend::AgentStreamUpdate::TextDelta(delta) => {
-                    self.agent_answer.push_str(&delta);
-                }
-                backend::AgentStreamUpdate::ReasoningDelta(delta) => {
-                    self.agent_reasoning.push_str(&delta);
-                }
-                backend::AgentStreamUpdate::Progress(progress) => {
-                    self.agent_stream_status = Some(progress);
-                }
-                backend::AgentStreamUpdate::Completed(result) => {
-                    self.agent_abort = None;
+                if let Some(cancellation) = &self.agent_cancel {
+                    cancellation.cancel();
+                    self.agent_stream_status = Some("正在停止模型请求…".to_string());
+                } else {
                     self.agent_loading = false;
-                    self.agent_stream_status = Some("Agent 运行结束".to_string());
-                    match *result {
-                        Ok(record) => {
-                            self.agent_error = None;
-                            let candidate = format!(
-                                "问题: {}\n结论: {}",
-                                record.question,
-                                record.answer.chars().take(800).collect::<String>()
-                            );
-                            if let Ok(store) = AiStore::open(backend::mosu_home().join("ai.db")) {
-                                let _ = store.add_memory_candidate(
-                                    "agent-main",
-                                    &candidate,
-                                    "agent-auto",
+                    self.agent_stream_status = Some("已停止生成".to_string());
+                }
+            }
+            Message::AgentStreamUpdate(update) => {
+                if update.conversation_id != self.agent_conversation_id
+                    || self.agent_active_turn.as_ref()
+                        != Some(&(update.turn_id.clone(), update.generation))
+                {
+                    return Task::none();
+                }
+                match update.event {
+                    AgentStreamEvent::TextDelta(delta) => self.agent_answer.push_str(&delta),
+                    AgentStreamEvent::ReasoningDelta(delta) => {
+                        self.agent_reasoning.push_str(&delta)
+                    }
+                    AgentStreamEvent::Progress(progress) => {
+                        self.agent_stream_status = Some(progress)
+                    }
+                    AgentStreamEvent::Completed(result) => {
+                        self.agent_cancel = None;
+                        self.agent_active_turn = None;
+                        self.agent_loading = false;
+                        match *result {
+                            Ok(record) => {
+                                self.agent_error = None;
+                                self.agent_stream_status =
+                                    Some(if record.status == mosu_agent::RunStatus::Cancelled {
+                                        "已停止生成".to_string()
+                                    } else {
+                                        "Agent 运行结束".to_string()
+                                    });
+                                let candidate = format!(
+                                    "问题: {}\n结论: {}",
+                                    record.question,
+                                    record.answer.chars().take(800).collect::<String>()
                                 );
+                                if let Ok(store) = AiStore::open(backend::mosu_home().join("ai.db"))
+                                {
+                                    let _ = store.add_memory_candidate(
+                                        &update.conversation_id,
+                                        &candidate,
+                                        "agent-auto",
+                                    );
+                                }
+                                self.apply_run_record(record);
+                                self.run_summaries =
+                                    RunStore::new(&self.runs_dir).list(20).unwrap_or_default();
+                                let _ = self.update(Message::RefreshMemories);
                             }
-                            self.apply_run_record(record);
-                            self.run_summaries =
-                                RunStore::new(&self.runs_dir).list(20).unwrap_or_default();
-                            if let Ok(store) = AiStore::open(backend::mosu_home().join("ai.db"))
-                                && let Ok(candidates) = store.list_memory_candidates(true)
-                            {
-                                self.memory_candidates = candidates;
+                            Err(error) => {
+                                self.agent_error = Some(error);
+                                self.agent_stream_status = Some("Agent 运行失败".to_string());
                             }
-                        }
-                        Err(error) => {
-                            self.agent_error = Some(error);
                         }
                     }
                 }
-            },
+            }
             Message::AgentCompleted(res) => {
                 self.agent_loading = false;
                 match res {
@@ -1915,9 +1972,9 @@ impl MosuApp {
                     self.memory_status = Some("记忆候选不能为空".to_string());
                     return Task::none();
                 }
-                match AiStore::open(backend::mosu_home().join("ai.db"))
-                    .and_then(|store| store.add_memory_candidate("agent-main", content, "manual"))
-                {
+                match AiStore::open(backend::mosu_home().join("ai.db")).and_then(|store| {
+                    store.add_memory_candidate(&self.agent_conversation_id, content, "manual")
+                }) {
                     Ok(_) => {
                         self.memory_input.clear();
                         self.memory_status =

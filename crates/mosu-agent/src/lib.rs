@@ -7,6 +7,7 @@
 //! - Async pluggable `AgentLlm` & ReAct `AgentEngine` (`engine`)
 
 pub mod audit;
+pub mod context;
 pub mod engine;
 pub mod models;
 pub mod runs;
@@ -21,6 +22,7 @@ pub use audit::{
     audit_numbers, classify_tool_stage, evaluate_contract, extract_inference_sentences,
     extract_numbers, has_number_source, is_structural_number,
 };
+pub use context::{AssembledContext, ContextBudget, ContextInput, assemble_context};
 pub use engine::{
     AgentEngine, AgentLlm, AskOptions, CancellationHandle, DEFAULT_SYSTEM_PROMPT,
     LlmCompletionRequest, LlmCompletionResponse, LlmMessage, LlmRole, LlmToolCall, OpenAiAgentLlm,

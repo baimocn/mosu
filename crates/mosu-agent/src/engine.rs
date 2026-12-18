@@ -9,6 +9,7 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use chrono::Utc;
+use mosu_ai::Scope;
 use mosu_model::{MosuError, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -302,6 +303,8 @@ pub struct AskOptions {
     pub max_steps: usize,
     pub max_branch_steps: usize,
     pub history: Vec<LlmMessage>,
+    /// `Some` enables the structured, fixed-scope conversation tool surface.
+    pub scope: Option<Scope>,
     pub model_routing: Option<StageModelRouting>,
     pub cancellation: Option<CancellationHandle>,
     pub persist: bool,
@@ -315,6 +318,7 @@ impl Default for AskOptions {
             max_steps: 10,
             max_branch_steps: 4,
             history: Vec::new(),
+            scope: None,
             model_routing: None,
             cancellation: None,
             persist: true,
@@ -374,7 +378,8 @@ impl AgentEngine {
         request: LlmCompletionRequest,
         run_id: &str,
         stage: &str,
-    ) -> Result<LlmCompletionResponse> {
+        cancellation: Option<&CancellationHandle>,
+    ) -> Result<Option<LlmCompletionResponse>> {
         let (delta_tx, mut delta_rx) = mpsc::unbounded_channel();
         let events_tx = self.events_tx.clone();
         let run_id = run_id.to_string();
@@ -388,9 +393,22 @@ impl AgentEngine {
                 });
             }
         });
-        let result = llm.complete_stream(request, Some(delta_tx)).await;
+        let result = if let Some(cancellation) = cancellation {
+            let wait_for_cancellation = async {
+                while !cancellation.is_cancelled() {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = wait_for_cancellation => None,
+                result = llm.complete_stream(request, Some(delta_tx)) => Some(result?),
+            }
+        } else {
+            Some(llm.complete_stream(request, Some(delta_tx)).await?)
+        };
         let _ = forward.await;
-        result
+        Ok(result)
     }
 
     /// Returns a reference to the underlying read-only [`AgentToolBox`].
@@ -433,7 +451,10 @@ impl AgentEngine {
         messages.extend(opts.history.iter().cloned());
         messages.push(LlmMessage::user(question));
 
-        let tools = AgentToolBox::tool_definitions();
+        let tools = opts.scope.as_ref().map_or_else(
+            AgentToolBox::tool_definitions,
+            AgentToolBox::conversation_tool_definitions,
+        );
         let mut steps: Vec<AgentStep> = Vec::new();
         let mut tools_called: Vec<String> = Vec::new();
         let mut evidence: Vec<EvidenceItem> = Vec::new();
@@ -472,10 +493,20 @@ impl AgentEngine {
                     },
                     &run_id,
                     "collect",
+                    Some(&cancel),
                 )
                 .await
             {
-                Ok(r) => r,
+                Ok(Some(r)) => r,
+                Ok(None) => {
+                    status = RunStatus::Cancelled;
+                    error_msg = Some("任务已由用户取消".to_string());
+                    self.emit(AgentEvent::RunCancelled {
+                        run_id: run_id.clone(),
+                        reason: "cancelled during collection model request".to_string(),
+                    });
+                    break;
+                }
                 Err(err) => {
                     status = RunStatus::Failed;
                     error_msg = Some(err.to_string());
@@ -509,7 +540,7 @@ impl AgentEngine {
                 }
 
                 let t0 = Instant::now();
-                if tc.name == "delegate_tasks" {
+                if tc.name == "delegate_tasks" && opts.scope.is_none() {
                     let goals: Vec<String> = tc
                         .arguments
                         .get("goals")
@@ -563,7 +594,13 @@ impl AgentEngine {
                 }
 
                 tools_called.push(tc.name.clone());
-                match self.toolbox.execute_tool(&tc.name, &tc.arguments) {
+                match opts.scope.as_ref().map_or_else(
+                    || self.toolbox.execute_tool(&tc.name, &tc.arguments),
+                    |scope| {
+                        self.toolbox
+                            .execute_conversation_tool(&tc.name, &tc.arguments, scope)
+                    },
+                ) {
                     Ok(ev) => {
                         primary_numbers.extend(ev.numbers.iter().cloned());
                         let summary = ev.summary.clone();
@@ -640,31 +677,42 @@ impl AgentEngine {
             && !evidence.is_empty()
         {
             let write_prompt = build_compose_prompt(question, &evidence, &branches);
+            let mut write_messages = vec![LlmMessage::system(
+                "你是独立成文审校模型，仅根据下方工具证据写最终结论，严禁编造证据之外的数字或原话。",
+            )];
+            // Preserve the authoritative Scope's system role instead of flattening
+            // trusted instructions and untrusted history into one user message.
+            write_messages.extend(opts.history.iter().cloned());
+            write_messages.push(LlmMessage::user(write_prompt));
             match self
                 .complete_with_deltas(
                     writer.clone(),
                     LlmCompletionRequest {
                         model: write_spec.model.clone(),
-                        messages: vec![
-                            LlmMessage::system(
-                                "你是独立成文审校模型，仅根据下方工具证据写最终结论，严禁编造证据之外的数字或原话。",
-                            ),
-                            LlmMessage::user(write_prompt),
-                        ],
+                        messages: write_messages,
                         tools: Vec::new(),
                         temperature: opts.temperature,
                     },
                     &run_id,
                     "write",
+                    Some(&cancel),
                 )
                 .await
             {
-                Ok(composed) if !composed.content.trim().is_empty() => {
+                Ok(Some(composed)) if !composed.content.trim().is_empty() => {
                     raw_answer = composed.content;
                     routing.applied = true;
                 }
-                Ok(_) => {
+                Ok(Some(_)) => {
                     routing.compose_error = Some("成文模型返回空内容，已回退取证模型草稿".into());
+                }
+                Ok(None) => {
+                    status = RunStatus::Cancelled;
+                    error_msg = Some("任务已由用户取消".to_string());
+                    self.emit(AgentEvent::RunCancelled {
+                        run_id: run_id.clone(),
+                        reason: "cancelled during composition model request".to_string(),
+                    });
                 }
                 Err(err) => {
                     routing.compose_error = Some(err.to_string());
@@ -800,16 +848,21 @@ impl AgentEngine {
                     break;
                 }
                 match self
-                    .collect_llm
-                    .complete(LlmCompletionRequest {
-                        model: model.to_string(),
-                        messages: sub_msgs.clone(),
-                        tools: sub_tools.clone(),
-                        temperature,
-                    })
+                    .complete_with_deltas(
+                        self.collect_llm.clone(),
+                        LlmCompletionRequest {
+                            model: model.to_string(),
+                            messages: sub_msgs.clone(),
+                            tools: sub_tools.clone(),
+                            temperature,
+                        },
+                        run_id,
+                        "branch",
+                        Some(cancel),
+                    )
                     .await
                 {
-                    Ok(resp) => {
+                    Ok(Some(resp)) => {
                         if resp.tool_calls.is_empty() {
                             branch_report = resp.content;
                             break;
@@ -837,6 +890,11 @@ impl AgentEngine {
                                 }
                             }
                         }
+                    }
+                    Ok(None) => {
+                        branch_state = BranchState::Cancelled;
+                        branch_error = Some("cancelled".to_string());
+                        break;
                     }
                     Err(err) => {
                         branch_state = BranchState::Failed;
@@ -894,7 +952,7 @@ fn build_compose_prompt(
     branches: &BranchTree,
 ) -> String {
     let mut lines = Vec::new();
-    lines.push(format!("用户问题：{question}"));
+    lines.push(format!("当前用户问题：{question}"));
     lines.push("已采集工具证据：".to_string());
     for ev in evidence {
         lines.push(format!(

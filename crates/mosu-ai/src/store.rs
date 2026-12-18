@@ -140,6 +140,8 @@ pub struct ExecutionUpdate {
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum ExecutionEvent {
     AssistantText(String),
+    /// Replace streamed deltas with the authoritative final UI text.
+    AssistantTextSnapshot(String),
     Complete,
     Stop,
     Fail(String),
@@ -555,12 +557,30 @@ impl AiStore {
                     ],
                 )?;
             }
+            ExecutionEvent::AssistantTextSnapshot(text) => {
+                tx.execute(
+                    "UPDATE turns SET assistant_text = ?3, \
+                     run_id = COALESCE(?4, run_id), updated_at_ms = ?5 \
+                     WHERE id = ?1 AND conversation_id = ?2 AND generation = ?6 \
+                     AND status = 'in_progress'",
+                    params![
+                        update.turn_id,
+                        update.conversation_id,
+                        text,
+                        update.run_id,
+                        now,
+                        update.generation
+                    ],
+                )?;
+            }
             ExecutionEvent::Complete | ExecutionEvent::Stop | ExecutionEvent::Fail(_) => {
                 let (status, error) = match &update.event {
                     ExecutionEvent::Complete => (TurnStatus::Completed, None),
                     ExecutionEvent::Stop => (TurnStatus::Stopped, None),
                     ExecutionEvent::Fail(error) => (TurnStatus::Failed, Some(error.as_str())),
-                    ExecutionEvent::AssistantText(_) => unreachable!(),
+                    ExecutionEvent::AssistantText(_) | ExecutionEvent::AssistantTextSnapshot(_) => {
+                        unreachable!()
+                    }
                 };
                 tx.execute(
                     "UPDATE turns SET status = ?3, error = ?4, \

@@ -8,9 +8,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use mosu_agent::{
-    AgentEngine, AgentEvent, AgentToolBox, ApiProtocol, AskOptions, DetectedModel, OpenAiAgentLlm,
-    RunRecord, RunStore, StageModelRouting, StageModelSpec, detect_models_from_endpoint,
+    AgentEngine, AgentEvent, AgentToolBox, ApiProtocol, AskOptions, CancellationHandle,
+    ContextBudget, ContextInput, DetectedModel, OpenAiAgentLlm, RunRecord, RunStatus, RunStore,
+    StageModelRouting, StageModelSpec, assemble_context, detect_models_from_endpoint,
 };
+use mosu_ai::{AiStore, ExecutionEvent, ExecutionUpdate, Scope};
 use mosu_analytics::{
     ExportFormat, ExportReport, ExportState, KeywordCount, OverviewStats, SentimentSummary,
     SessionRank, TimeDistribution, UserProfile, build_user_profile, export_messages,
@@ -928,16 +930,68 @@ pub async fn ask_agent_live_async(
         .map_err(|e| format!("IM 管家分析失败: {e}"))
 }
 
-/// Incremental Agent UI event, including real model text deltas and tool progress.
+/// One request/turn identity. Scope is captured before the background task starts.
 #[derive(Debug, Clone)]
-pub enum AgentStreamUpdate {
+pub struct AgentConversationRequest {
+    pub conversation_id: String,
+    pub turn_id: String,
+    pub generation: u64,
+    pub question: String,
+    pub scope: Scope,
+}
+
+/// Incremental Agent UI payload, separated from its durable execution identity.
+#[derive(Debug, Clone)]
+pub enum AgentStreamEvent {
     TextDelta(String),
     ReasoningDelta(String),
     Progress(String),
     Completed(Box<Result<RunRecord, String>>),
 }
 
-/// Runs the Agent with a live event pump for `iced::Task::stream`.
+/// Every event is scoped to one conversation, turn and retry generation.
+#[derive(Debug, Clone)]
+pub struct AgentStreamUpdate {
+    pub conversation_id: String,
+    pub turn_id: String,
+    pub generation: u64,
+    pub event: AgentStreamEvent,
+}
+
+impl AgentStreamUpdate {
+    fn new(request: &AgentConversationRequest, event: AgentStreamEvent) -> Self {
+        Self {
+            conversation_id: request.conversation_id.clone(),
+            turn_id: request.turn_id.clone(),
+            generation: request.generation,
+            event,
+        }
+    }
+}
+
+fn persist_execution(
+    store: &AiStore,
+    request: &AgentConversationRequest,
+    sequence: &mut u64,
+    run_id: Option<String>,
+    event: ExecutionEvent,
+) -> Result<(), String> {
+    *sequence += 1;
+    store
+        .apply_execution_update(&ExecutionUpdate {
+            event_id: format!("{}:{}:{sequence}", request.turn_id, request.generation),
+            conversation_id: request.conversation_id.clone(),
+            turn_id: request.turn_id.clone(),
+            generation: request.generation,
+            run_id,
+            event,
+        })
+        .map(|_| ())
+        .map_err(|error| format!("保存会话执行状态失败: {error}"))
+}
+
+/// Runs one durable conversation turn. The engine future remains in this task so
+/// cancellation drops the actual model request instead of leaving a detached task.
 #[allow(clippy::too_many_arguments)]
 pub async fn stream_agent_ask(
     db_path: PathBuf,
@@ -947,7 +1001,8 @@ pub async fn stream_agent_ask(
     collect_model: String,
     write_model: String,
     protocol: ApiProtocol,
-    question: String,
+    request: AgentConversationRequest,
+    cancellation: CancellationHandle,
     update_tx: mpsc::UnboundedSender<AgentStreamUpdate>,
 ) {
     let result = run_agent_streaming(
@@ -958,11 +1013,15 @@ pub async fn stream_agent_ask(
         collect_model,
         write_model,
         protocol,
-        question,
-        update_tx.clone(),
+        &request,
+        cancellation,
+        &update_tx,
     )
     .await;
-    let _ = update_tx.send(AgentStreamUpdate::Completed(Box::new(result)));
+    let _ = update_tx.send(AgentStreamUpdate::new(
+        &request,
+        AgentStreamEvent::Completed(Box::new(result)),
+    ));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -974,20 +1033,84 @@ async fn run_agent_streaming(
     collect_model: String,
     write_model: String,
     protocol: ApiProtocol,
-    question: String,
-    update_tx: mpsc::UnboundedSender<AgentStreamUpdate>,
+    request: &AgentConversationRequest,
+    cancellation: CancellationHandle,
+    update_tx: &mpsc::UnboundedSender<AgentStreamUpdate>,
 ) -> Result<RunRecord, String> {
-    if question.trim().is_empty() {
+    let question = request.question.trim().to_string();
+    if question.is_empty() {
         return Err("请输入要分析的问题。".to_string());
     }
-    if base_url.trim().is_empty() || api_key.trim().is_empty() || collect_model.trim().is_empty() {
-        return Err("请先配置模型端点、Key 与取证模型。".to_string());
+    let store = AiStore::open(mosu_home().join("ai.db"))
+        .map_err(|error| format!("打开会话存储失败: {error}"))?;
+    store
+        .create_conversation(&request.conversation_id, "IM 管家连续会话")
+        .map_err(|error| format!("创建会话失败: {error}"))?;
+    store
+        .set_scope(&request.conversation_id, &request.scope)
+        .map_err(|error| format!("保存当前范围失败: {error}"))?;
+    let previous_turns = store
+        .list_turns(&request.conversation_id)
+        .map_err(|error| format!("读取历史轮次失败: {error}"))?;
+    store
+        .create_turn(&request.conversation_id, &request.turn_id, &question)
+        .map_err(|error| format!("创建当前轮次失败: {error}"))?;
+    let mut persistence_sequence = 0_u64;
+
+    let setup_error = if base_url.trim().is_empty()
+        || api_key.trim().is_empty()
+        || collect_model.trim().is_empty()
+    {
+        Some("请先配置模型端点、Key 与取证模型。".to_string())
+    } else if !db_path.exists() {
+        Some(format!("本地统一索引库不存在: {}", db_path.display()))
+    } else {
+        None
+    };
+    if let Some(error) = setup_error {
+        persist_execution(
+            &store,
+            request,
+            &mut persistence_sequence,
+            None,
+            ExecutionEvent::Fail(error.clone()),
+        )?;
+        return Err(error);
     }
-    if !db_path.exists() {
-        return Err(format!("本地统一索引库不存在: {}", db_path.display()));
-    }
-    let toolbox =
-        Arc::new(AgentToolBox::open(&db_path).map_err(|e| format!("打开只读取证沙箱失败: {e}"))?);
+    let context = match assemble_context(ContextInput {
+        current_question: &question,
+        turns: &previous_turns,
+        scope: &request.scope,
+        budget: ContextBudget::default(),
+    }) {
+        Ok(context) => context,
+        Err(error) => {
+            let error = format!("装配会话上下文失败: {error}");
+            persist_execution(
+                &store,
+                request,
+                &mut persistence_sequence,
+                None,
+                ExecutionEvent::Fail(error.clone()),
+            )?;
+            return Err(error);
+        }
+    };
+
+    let toolbox = match AgentToolBox::open(&db_path) {
+        Ok(toolbox) => Arc::new(toolbox),
+        Err(error) => {
+            let error = format!("打开只读取证沙箱失败: {error}");
+            persist_execution(
+                &store,
+                request,
+                &mut persistence_sequence,
+                None,
+                ExecutionEvent::Fail(error.clone()),
+            )?;
+            return Err(error);
+        }
+    };
     let collect = collect_model.trim().to_string();
     let collect_llm = Arc::new(
         OpenAiAgentLlm::new(&base_url, &api_key, &collect).with_protocol(protocol.ai_protocol()),
@@ -1005,66 +1128,199 @@ async fn run_agent_streaming(
     };
     let mut events = engine.subscribe_events();
     let options = AskOptions {
+        history: context.history,
+        scope: Some(request.scope.clone()),
         model_routing: Some(routing),
+        cancellation: Some(cancellation),
         persist: true,
-        source: "gui".to_string(),
+        source: "gui-conversation".to_string(),
         ..AskOptions::default()
     };
-    let question_for_task = question.trim().to_string();
-    let ask = tokio::spawn(async move { engine.ask(&question_for_task, options).await });
-    let forward = tokio::spawn(async move {
-        while let Ok(event) = events.recv().await {
-            let update = match event {
-                AgentEvent::TextDelta { delta, .. } => AgentStreamUpdate::TextDelta(delta),
-                AgentEvent::StepStarted {
-                    step_index, model, ..
-                } => AgentStreamUpdate::Progress(format!("步骤 {} · 模型 {model}", step_index + 1)),
-                AgentEvent::ToolExecuted {
-                    tool, ok, summary, ..
-                } => AgentStreamUpdate::Progress(format!(
-                    "工具 {tool} {}: {summary}",
-                    if ok { "完成" } else { "失败" }
-                )),
-                AgentEvent::BranchSpawned { goal, .. } => {
-                    AgentStreamUpdate::Progress(format!("子代理启动: {goal}"))
+    let ask = engine.ask(&question, options);
+    tokio::pin!(ask);
+    let result = loop {
+        tokio::select! {
+            result = &mut ask => break result.map_err(|error| format!("IM 管家分析失败: {error}")),
+            event = events.recv() => {
+                let Ok(event) = event else { continue };
+                let update = match event {
+                    AgentEvent::TextDelta { delta, .. } => {
+                        persist_execution(&store, request, &mut persistence_sequence, None, ExecutionEvent::AssistantText(delta.clone()))?;
+                        AgentStreamEvent::TextDelta(delta)
+                    }
+                    AgentEvent::StepStarted { step_index, model, .. } =>
+                        AgentStreamEvent::Progress(format!("步骤 {} · 模型 {model}", step_index + 1)),
+                    AgentEvent::ToolExecuted { tool, ok, summary, .. } =>
+                        AgentStreamEvent::Progress(format!("工具 {tool} {}: {summary}", if ok { "完成" } else { "失败" })),
+                    AgentEvent::AuditCompleted { ok_to_proceed, unverified_numbers, relayed_numbers, .. } =>
+                        AgentStreamEvent::Progress(format!("数字审计 {} · 未验证 {} · 子代理回传 {}", if ok_to_proceed { "通过" } else { "拦截" }, unverified_numbers, relayed_numbers)),
+                    AgentEvent::ReasoningDelta { delta, .. } => AgentStreamEvent::ReasoningDelta(delta),
+                    AgentEvent::RunFailed { error, .. } => AgentStreamEvent::Progress(format!("运行失败: {error}")),
+                    AgentEvent::RunCancelled { reason, .. } => AgentStreamEvent::Progress(format!("已停止: {reason}")),
+                    _ => continue,
+                };
+                if update_tx.send(AgentStreamUpdate::new(request, update)).is_err() {
+                    break Err("会话界面已关闭".to_string());
                 }
-                AgentEvent::BranchDelivered {
-                    branch_id,
-                    delivered_to,
-                    ..
-                } => {
-                    AgentStreamUpdate::Progress(format!("子代理 {branch_id} 已回传 {delivered_to}"))
-                }
-                AgentEvent::AuditCompleted {
-                    ok_to_proceed,
-                    unverified_numbers,
-                    relayed_numbers,
-                    ..
-                } => AgentStreamUpdate::Progress(format!(
-                    "数字审计 {} · 未验证 {} · 子代理回传 {}",
-                    if ok_to_proceed { "通过" } else { "拦截" },
-                    unverified_numbers,
-                    relayed_numbers
-                )),
-                AgentEvent::ReasoningDelta { delta, .. } => {
-                    AgentStreamUpdate::ReasoningDelta(delta)
-                }
-                AgentEvent::RunFailed { error, .. } => {
-                    AgentStreamUpdate::Progress(format!("运行失败: {error}"))
-                }
-                _ => continue,
-            };
-            if update_tx.send(update).is_err() {
-                break;
             }
         }
-    });
-    let result = ask
-        .await
-        .map_err(|e| format!("Agent 后台任务异常: {e}"))?
-        .map_err(|e| format!("IM 管家分析失败: {e}"));
-    let _ = forward.await;
+    };
+    match &result {
+        Ok(record) => {
+            // Non-streaming responses have no deltas, and the final UI answer may
+            // include an audit footnote. Snapshot every terminal state so stopped
+            // and failed turns reopen with exactly the text shown by the UI.
+            persist_execution(
+                &store,
+                request,
+                &mut persistence_sequence,
+                Some(record.id.clone()),
+                ExecutionEvent::AssistantTextSnapshot(record.answer.clone()),
+            )?;
+            let terminal = match record.status {
+                RunStatus::Completed => ExecutionEvent::Complete,
+                RunStatus::Cancelled => ExecutionEvent::Stop,
+                RunStatus::Failed => ExecutionEvent::Fail(
+                    record
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| "运行失败".to_string()),
+                ),
+            };
+            persist_execution(
+                &store,
+                request,
+                &mut persistence_sequence,
+                Some(record.id.clone()),
+                terminal,
+            )?;
+        }
+        Err(error) => persist_execution(
+            &store,
+            request,
+            &mut persistence_sequence,
+            None,
+            ExecutionEvent::Fail(error.clone()),
+        )?,
+    }
     result
+}
+
+#[cfg(test)]
+mod conversation_persistence_tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use mosu_ai::{AiStore, ExecutionEvent, Scope, TurnStatus};
+
+    use super::{AgentConversationRequest, persist_execution};
+
+    static NEXT_DB: AtomicU64 = AtomicU64::new(0);
+
+    struct TestAiDb(PathBuf);
+
+    impl TestAiDb {
+        fn new() -> Self {
+            Self(std::env::temp_dir().join(format!(
+                "mosu_gui_conversation_1b_{}_{}.db",
+                std::process::id(),
+                NEXT_DB.fetch_add(1, Ordering::Relaxed)
+            )))
+        }
+    }
+
+    impl Drop for TestAiDb {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+            let _ = std::fs::remove_file(format!("{}-wal", self.0.display()));
+            let _ = std::fs::remove_file(format!("{}-shm", self.0.display()));
+        }
+    }
+
+    #[test]
+    fn snapshots_terminal_text_and_retry_event_ids_remain_consistent_after_reopen() {
+        let path = TestAiDb::new();
+        let store = AiStore::open(&path.0).unwrap();
+        let request = AgentConversationRequest {
+            conversation_id: "synthetic-conversation".to_string(),
+            turn_id: "synthetic-turn".to_string(),
+            generation: 0,
+            question: "合成问题".to_string(),
+            scope: Scope::default(),
+        };
+        store
+            .create_conversation(&request.conversation_id, "合成会话")
+            .unwrap();
+        store
+            .create_turn(
+                &request.conversation_id,
+                &request.turn_id,
+                &request.question,
+            )
+            .unwrap();
+        let mut sequence = 0;
+        persist_execution(
+            &store,
+            &request,
+            &mut sequence,
+            None,
+            ExecutionEvent::AssistantText("流式旧文本".to_string()),
+        )
+        .unwrap();
+        persist_execution(
+            &store,
+            &request,
+            &mut sequence,
+            Some("synthetic-run-0".to_string()),
+            ExecutionEvent::AssistantTextSnapshot("界面停止时文本".to_string()),
+        )
+        .unwrap();
+        persist_execution(
+            &store,
+            &request,
+            &mut sequence,
+            Some("synthetic-run-0".to_string()),
+            ExecutionEvent::Stop,
+        )
+        .unwrap();
+
+        let stopped = store.get_turn(&request.turn_id).unwrap().unwrap();
+        assert_eq!(stopped.status, TurnStatus::Stopped);
+        assert_eq!(stopped.assistant_text, "界面停止时文本");
+
+        let retry = store
+            .retry_turn(&request.conversation_id, &request.turn_id, 0)
+            .unwrap();
+        let retry_request = AgentConversationRequest {
+            generation: retry.generation,
+            ..request
+        };
+        sequence = 0;
+        persist_execution(
+            &store,
+            &retry_request,
+            &mut sequence,
+            None,
+            ExecutionEvent::AssistantText("重试新文本".to_string()),
+        )
+        .unwrap();
+        persist_execution(
+            &store,
+            &retry_request,
+            &mut sequence,
+            Some("synthetic-run-1".to_string()),
+            ExecutionEvent::Complete,
+        )
+        .unwrap();
+        drop(store);
+
+        let reopened = AiStore::open(&path.0).unwrap();
+        let turn = reopened.get_turn(&retry_request.turn_id).unwrap().unwrap();
+        assert_eq!(turn.status, TurnStatus::Completed);
+        assert_eq!(turn.generation, 1);
+        assert_eq!(turn.assistant_text, "重试新文本");
+        assert_eq!(turn.run_id.as_deref(), Some("synthetic-run-1"));
+    }
 }
 
 /// Async live Digital Twin Bot test with hard `StyleChecker` verification.

@@ -304,10 +304,10 @@ fn second_connection_for_memory_refresh_does_not_interrupt_active_turn() {
     refresh_store
         .add_memory_candidate("c", "合成记忆", "test")
         .unwrap();
-    assert_eq!(
-        refresh_store.list_memory_candidates(false).unwrap().len(),
-        1
-    );
+    let pending = refresh_store.list_memory_candidates(false).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].thread_id, "c");
+    assert!(!pending[0].approved);
     assert_eq!(
         refresh_store.get_turn("active").unwrap().unwrap().status,
         TurnStatus::InProgress
