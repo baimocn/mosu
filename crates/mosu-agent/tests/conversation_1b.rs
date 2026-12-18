@@ -117,6 +117,7 @@ fn previous_turn(sequence: i64, question: &str, answer: &str) -> Turn {
         run_id: None,
         created_at_ms: sequence,
         updated_at_ms: sequence,
+        context_notices: Vec::new(),
     }
 }
 
@@ -149,6 +150,8 @@ async fn records_multi_turn_scope_in_collection_and_composition_requests() {
         turns: &turns,
         scope: &scope(),
         budget: ContextBudget::default(),
+        summary: None,
+        stale_prior_conclusions: false,
     })
     .unwrap();
     let record = engine

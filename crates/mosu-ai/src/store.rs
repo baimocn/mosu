@@ -123,6 +123,54 @@ pub struct Turn {
     pub error: Option<String>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+    /// User-facing notices produced while this turn ran (e.g. context degradation).
+    /// Persisted per turn so the notice survives completion, conversation switches
+    /// and a full restart rather than being overwritten by a transient status line.
+    #[serde(default)]
+    pub context_notices: Vec<String>,
+}
+
+/// One classified facet of a persisted conversation-summary entry. This keeps
+/// user-supplied constraints, model-generated inferences and original/statistical
+/// evidence distinct so a compressed history cannot silently promote a guess to a
+/// verified fact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SummaryFacet {
+    /// A constraint or request the user stated explicitly.
+    UserConstraint,
+    /// A prior model conclusion that has NOT been re-verified against evidence.
+    ModelInference,
+    /// A reference to original or statistically computed evidence (e.g. `ev_*`).
+    OriginalEvidence,
+}
+
+/// One durable summary line anchored to the original turn it was compressed from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SummaryEntry {
+    pub turn_id: String,
+    pub sequence: i64,
+    pub facet: SummaryFacet,
+    pub text: String,
+    #[serde(default)]
+    pub evidence_ids: Vec<String>,
+}
+
+/// Persisted compressed representation of a conversation prefix. Every entry keeps
+/// its originating `turn_id` so the full original turn can be retrieved on demand.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConversationSummary {
+    pub conversation_id: String,
+    /// Highest turn sequence covered by this summary, or `0` when empty.
+    pub through_sequence: i64,
+    pub updated_at_ms: i64,
+    /// Revision of the underlying chat index at the moment this summary's conclusions
+    /// were formed. A later turn compares it with the current revision; if they differ
+    /// the prior statistical conclusions are stale and must be re-derived.
+    #[serde(default)]
+    pub data_revision: String,
+    #[serde(default)]
+    pub entries: Vec<SummaryEntry>,
 }
 
 /// One durable stream update. `event_id` makes transport retries idempotent.
@@ -155,10 +203,10 @@ pub enum ExecutionOutcome {
     TurnTerminal,
 }
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 3;
 const CONVERSATION_COLUMNS: &str = "id, title, created_at_ms, updated_at_ms, scope_json, draft";
 const TURN_COLUMNS: &str = "id, conversation_id, sequence, user_text, assistant_text, status, \
-     run_id, generation, error, created_at_ms, updated_at_ms";
+     run_id, generation, error, created_at_ms, updated_at_ms, context_notices";
 
 /// `~/.mosu/ai.db` with memory candidates and irreversible-action audit records.
 pub struct AiStore {
@@ -224,6 +272,7 @@ impl AiStore {
                 error TEXT,
                 created_at_ms INTEGER NOT NULL,
                 updated_at_ms INTEGER NOT NULL,
+                context_notices TEXT NOT NULL DEFAULT '[]',
                 UNIQUE(conversation_id, sequence)
             );
             CREATE INDEX IF NOT EXISTS turns_conversation_order
@@ -236,7 +285,27 @@ impl AiStore {
                 update_json TEXT NOT NULL,
                 created_at_ms INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS conversation_summaries (
+                conversation_id TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
+                through_sequence INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL,
+                data_revision TEXT NOT NULL DEFAULT '',
+                summary_json TEXT NOT NULL
+            );
             "#,
+        )?;
+        // Additive migrations for databases created before these columns existed.
+        ensure_column(
+            &tx,
+            "turns",
+            "context_notices",
+            "TEXT NOT NULL DEFAULT '[]'",
+        )?;
+        ensure_column(
+            &tx,
+            "conversation_summaries",
+            "data_revision",
+            "TEXT NOT NULL DEFAULT ''",
         )?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
@@ -492,6 +561,77 @@ impl AiStore {
             .map_err(StoreError::from)
     }
 
+    /// Persists the compressed summary for a conversation. Replaces any previous
+    /// summary for the same conversation atomically.
+    pub fn save_summary(&self, summary: &ConversationSummary) -> Result<()> {
+        let summary_json = serde_json::to_string(summary)?;
+        self.conn.execute(
+            "INSERT INTO conversation_summaries(conversation_id, through_sequence, updated_at_ms, data_revision, summary_json) \
+             VALUES (?1, ?2, ?3, ?4, ?5) \
+             ON CONFLICT(conversation_id) DO UPDATE SET through_sequence = ?2, updated_at_ms = ?3, data_revision = ?4, summary_json = ?5",
+            params![
+                summary.conversation_id,
+                summary.through_sequence,
+                summary.updated_at_ms,
+                summary.data_revision,
+                summary_json
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Marks every stored summary revision as invalid so the next turn re-derives its
+    /// statistical conclusions after a sync or index rebuild. Existing entries remain
+    /// readable for compression; only their freshness marker is dropped.
+    pub fn invalidate_summary_revisions(&self) -> Result<()> {
+        self.conn.execute(
+            "UPDATE conversation_summaries SET data_revision = '__invalidated__'",
+            [],
+        )?;
+        Ok(())
+    }
+
+    /// Persists the per-turn context notices (e.g. budget degradation). Guarded by the
+    /// turn's conversation and generation so a stale run cannot overwrite a retry.
+    /// Returns the number of turns updated so callers can detect a mismatch instead of
+    /// silently dropping the notice.
+    pub fn set_turn_context_notices(
+        &self,
+        conversation_id: &str,
+        turn_id: &str,
+        generation: u64,
+        notices: &[String],
+    ) -> Result<usize> {
+        let generation = i64::try_from(generation)
+            .map_err(|_| StoreError::InvalidInput("generation out of range".to_string()))?;
+        let notices_json = serde_json::to_string(notices)?;
+        let changed = self.conn.execute(
+            "UPDATE turns SET context_notices = ?4, updated_at_ms = ?5 \
+             WHERE id = ?1 AND conversation_id = ?2 AND generation = ?3",
+            params![turn_id, conversation_id, generation, notices_json, now_ms()],
+        )?;
+        Ok(changed)
+    }
+
+    /// Loads the persisted summary, or `None` when the conversation has never been compacted.
+    pub fn get_summary(&self, conversation_id: &str) -> Result<Option<ConversationSummary>> {
+        self.conn
+            .query_row(
+                "SELECT summary_json, data_revision FROM conversation_summaries WHERE conversation_id = ?1",
+                [conversation_id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()
+            .map_err(StoreError::from)?
+            .map(|(json, revision)| {
+                let mut summary: ConversationSummary =
+                    serde_json::from_str(&json).map_err(StoreError::from)?;
+                summary.data_revision = revision;
+                Ok(summary)
+            })
+            .transpose()
+    }
+
     /// Applies one stream event and records its ID in the same transaction.
     /// Old generations and post-terminal events are acknowledged as no-ops.
     pub fn apply_execution_update(&self, update: &ExecutionUpdate) -> Result<ExecutionOutcome> {
@@ -716,6 +856,36 @@ fn ensure_conversation_changed(changed: usize, conversation_id: &str) -> Result<
     }
 }
 
+/// Adds `column` to `table` when it is missing, so databases created by an older
+/// schema gain additive columns without losing data.
+fn ensure_column(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    declaration: &str,
+) -> rusqlite::Result<()> {
+    let exists = {
+        let mut stmt = conn.prepare(&format!("PRAGMA table_info(\"{table}\")"))?;
+        let mut rows = stmt.query([])?;
+        let mut found = false;
+        while let Some(row) = rows.next()? {
+            let name: String = row.get(1)?;
+            if name == column {
+                found = true;
+                break;
+            }
+        }
+        found
+    };
+    if !exists {
+        conn.execute(
+            &format!("ALTER TABLE \"{table}\" ADD COLUMN {column} {declaration}"),
+            [],
+        )?;
+    }
+    Ok(())
+}
+
 fn validate_scope(scope: &Scope) -> Result<()> {
     if scope.source.is_some() != scope.session_id.is_some() {
         return Err(StoreError::InvalidInput(
@@ -758,6 +928,8 @@ fn turn_from_row(row: &Row<'_>) -> rusqlite::Result<Turn> {
     let generation = u64::try_from(generation).map_err(|error| {
         rusqlite::Error::FromSqlConversionFailure(7, Type::Integer, Box::new(error))
     })?;
+    let notices_json = row.get::<_, String>(11)?;
+    let context_notices: Vec<String> = serde_json::from_str(&notices_json).unwrap_or_default();
     Ok(Turn {
         id: row.get(0)?,
         conversation_id: row.get(1)?,
@@ -770,6 +942,7 @@ fn turn_from_row(row: &Row<'_>) -> rusqlite::Result<Turn> {
         error: row.get(8)?,
         created_at_ms: row.get(9)?,
         updated_at_ms: row.get(10)?,
+        context_notices,
     })
 }
 
@@ -802,6 +975,64 @@ mod tests {
             .record_action("send_text", "onebot", "private:1", "hello", "ok")
             .unwrap();
         assert_eq!(store.list_actions(10).unwrap().len(), 1);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn summary_round_trips_with_turn_references_and_facets() {
+        let path = std::env::temp_dir().join(format!(
+            "mosu_ai_summary_{}_{}.db",
+            std::process::id(),
+            now_ms()
+        ));
+        let store = AiStore::open(&path).unwrap();
+        let conversation = store
+            .create_conversation("conv-summary", "合成会话")
+            .unwrap();
+        let summary = ConversationSummary {
+            conversation_id: conversation.id.clone(),
+            through_sequence: 3,
+            updated_at_ms: 1234,
+            data_revision: "12:34:56".to_string(),
+            entries: vec![
+                SummaryEntry {
+                    turn_id: "turn-1".to_string(),
+                    sequence: 1,
+                    facet: SummaryFacet::UserConstraint,
+                    text: "只看项目 A 群".to_string(),
+                    evidence_ids: Vec::new(),
+                },
+                SummaryEntry {
+                    turn_id: "turn-1".to_string(),
+                    sequence: 1,
+                    facet: SummaryFacet::ModelInference,
+                    text: "模型推断可能有 8 条未完成".to_string(),
+                    evidence_ids: Vec::new(),
+                },
+                SummaryEntry {
+                    turn_id: "turn-1".to_string(),
+                    sequence: 1,
+                    facet: SummaryFacet::OriginalEvidence,
+                    text: "统计证据".to_string(),
+                    evidence_ids: vec!["ev_deadbeef".to_string()],
+                },
+            ],
+        };
+        store.save_summary(&summary).unwrap();
+        assert_eq!(
+            store.get_summary(&conversation.id).unwrap(),
+            Some(summary.clone())
+        );
+
+        // Reopen proves the summary is durable, not just cached in memory.
+        drop(store);
+        let reopened = AiStore::open(&path).unwrap();
+        let loaded = reopened.get_summary(&conversation.id).unwrap().unwrap();
+        assert_eq!(loaded, summary);
+        assert_eq!(loaded.entries[0].facet, SummaryFacet::UserConstraint);
+        assert_eq!(loaded.entries[1].facet, SummaryFacet::ModelInference);
+        assert_eq!(loaded.entries[2].facet, SummaryFacet::OriginalEvidence);
+        assert!(reopened.get_summary("missing").unwrap().is_none());
         let _ = std::fs::remove_file(path);
     }
 }

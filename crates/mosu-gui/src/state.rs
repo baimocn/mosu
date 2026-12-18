@@ -578,6 +578,9 @@ pub struct MosuApp {
     pub agent_scope_end_input: String,
     pub agent_scope_editor_open: bool,
     pub agent_scope_error: Option<String>,
+    /// Set when the user changes the scope form; consumed by the next turn so prior
+    /// statistical conclusions are invalidated after a boundary change.
+    pub agent_scope_changed_since_turn: bool,
     pub agent_legacy_runs_open: bool,
     pub agent_legacy_record: Option<Box<RunRecord>>,
     pub agent_active_turn: Option<(String, u64)>,
@@ -970,6 +973,7 @@ impl MosuApp {
             agent_scope_end_input,
             agent_scope_editor_open: false,
             agent_scope_error: None,
+            agent_scope_changed_since_turn: false,
             agent_legacy_runs_open: false,
             agent_legacy_record: None,
             agent_active_turn: None,
@@ -2604,6 +2608,7 @@ impl MosuApp {
         self.agent_legacy_record = None;
         self.agent_scope_editor_open = false;
         self.agent_scope_error = None;
+        self.agent_scope_changed_since_turn = false;
         self.agent_error = None;
         self.agent_stream_status = None;
         self.agent_reasoning.clear();
@@ -2680,12 +2685,14 @@ impl MosuApp {
         if let Ok(conversations) = store.list_conversations() {
             self.agent_conversations = conversations;
         }
+        let scope_changed = std::mem::take(&mut self.agent_scope_changed_since_turn);
         Ok(AgentConversationRequest {
             conversation_id: self.agent_conversation_id.clone(),
             turn_id: turn.id,
             generation: 0,
             question,
             scope: self.current_agent_scope(),
+            scope_changed,
         })
     }
 
@@ -2706,12 +2713,14 @@ impl MosuApp {
         let retried = store
             .retry_turn(&self.agent_conversation_id, turn_id, turn.generation)
             .map_err(|error| format!("重试保存失败：{error}"))?;
+        let scope_changed = std::mem::take(&mut self.agent_scope_changed_since_turn);
         Ok(AgentConversationRequest {
             conversation_id: self.agent_conversation_id.clone(),
             turn_id: turn.id,
             generation: retried.generation,
             question: retried.user_text,
             scope: self.current_agent_scope(),
+            scope_changed,
         })
     }
 
@@ -2844,6 +2853,7 @@ impl MosuApp {
                 self.agent_scope = scope;
                 self.agent_scope_error = None;
                 self.agent_scope_editor_open = false;
+                self.agent_scope_changed_since_turn = true;
                 self.agent_stream_status = Some("范围已保存，下一轮起生效".to_string());
                 self.refresh_agent_turns();
             }

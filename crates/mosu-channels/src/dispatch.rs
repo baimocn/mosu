@@ -332,6 +332,7 @@ fn forward_agent_event(journal: &DispatchJournal, run_id: &str, event: AgentEven
         | AgentEvent::BranchUpdated { .. }
         | AgentEvent::BranchDelivered { .. }
         | AgentEvent::TextDelta { .. }
+        | AgentEvent::ContextCompacted { .. }
         | AgentEvent::ReasoningDelta { .. } => {}
     }
 }

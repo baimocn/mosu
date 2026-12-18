@@ -7,12 +7,16 @@ use std::num::NonZero;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use chrono::{Local, Utc};
+
 use mosu_agent::{
     AgentEngine, AgentEvent, AgentToolBox, ApiProtocol, AskOptions, CancellationHandle,
     ContextBudget, ContextInput, DetectedModel, OpenAiAgentLlm, RunRecord, RunStatus, RunStore,
-    StageModelRouting, StageModelSpec, assemble_context, detect_models_from_endpoint,
+    ScopeUpdateOutcome, ScopeUpdateRequest, StageModelRouting, StageModelSpec, assemble_context,
+    build_summary_with_revision, derive_scope_update, detect_models_from_endpoint,
+    prior_conclusions_stale,
 };
-use mosu_ai::{AiStore, ExecutionEvent, ExecutionUpdate, Scope};
+use mosu_ai::{AiStore, ExecutionEvent, ExecutionUpdate, Scope, TurnStatus};
 use mosu_analytics::{
     ExportFormat, ExportReport, ExportState, KeywordCount, OverviewStats, SentimentSummary,
     SessionRank, TimeDistribution, UserProfile, build_user_profile, export_messages,
@@ -27,7 +31,7 @@ use mosu_channels::{
     HttpILinkTransport, ILinkConfig, ILinkTransport, OneBotClient, OneBotConfig, OneBotMedia,
     OneBotTarget,
 };
-use mosu_index::{IndexStore, IngestStats, ReadOnlySqlSandbox};
+use mosu_index::{IndexStore, IngestStats, ReadOnlySqlSandbox, data_revision};
 use mosu_model::{
     MediaRef, MediaResolver, Message as ChatMessage, MessageKind, Moment, MomentComment, SourceKind,
 };
@@ -251,6 +255,15 @@ pub fn mosu_home() -> PathBuf {
         return PathBuf::from(profile.trim()).join(".mosu");
     }
     std::env::temp_dir().join(".mosu")
+}
+
+/// Marks every stored conversation-summary revision as stale after the underlying
+/// chat index changes (sync/rebuild), so the next turn re-derives its conclusions.
+/// Best-effort: never fails the data operation that triggered it.
+fn invalidate_conversation_summaries() {
+    if let Ok(store) = mosu_ai::AiStore::open(mosu_home().join("ai.db")) {
+        let _ = store.invalidate_summary_revisions();
+    }
 }
 
 /// Returns `$MOSU_HOME/config.json`.
@@ -938,6 +951,9 @@ pub struct AgentConversationRequest {
     pub generation: u64,
     pub question: String,
     pub scope: Scope,
+    /// True when the user changed the scope form since the previous turn; used to
+    /// invalidate statistical conclusions derived under the old boundary.
+    pub scope_changed: bool,
 }
 
 /// Incremental Agent UI payload, separated from its durable execution identity.
@@ -988,6 +1004,41 @@ fn persist_execution(
         })
         .map(|_| ())
         .map_err(|error| format!("保存会话执行状态失败: {error}"))
+}
+
+/// Attaches a completed run's user-facing notices to the durable turn it belongs to.
+/// Notices are keyed by the *turn* identity from the request, never by the run ID, so a
+/// completion can record `run_id` on the turn without losing where the notice attaches.
+/// Returns the number of turns updated. When a non-empty notice set matches no turn we
+/// distinguish a superseded retry (a legitimate no-op) from a real persistence mismatch
+/// so the notice can never be dropped silently.
+fn persist_turn_context_notices(
+    store: &AiStore,
+    request: &AgentConversationRequest,
+    run_id: &str,
+    notices: &[String],
+) -> Result<usize, String> {
+    let written = store
+        .set_turn_context_notices(
+            &request.conversation_id,
+            &request.turn_id,
+            request.generation,
+            notices,
+        )
+        .map_err(|error| format!("保存上下文提示失败: {error}"))?;
+    if written == 0 && !notices.is_empty() {
+        let owns_generation = matches!(
+            store.get_turn(&request.turn_id),
+            Ok(Some(turn)) if turn.generation == request.generation
+        );
+        if owns_generation {
+            return Err(format!(
+                "保存上下文提示失败: 轮次 {} 未接受提示（run {run_id}）",
+                request.turn_id
+            ));
+        }
+    }
+    Ok(written)
 }
 
 /// Runs one durable conversation turn. The engine future remains in this task so
@@ -1049,15 +1100,80 @@ async fn run_agent_streaming(
         .create_conversation(&request.conversation_id, "IM 管家连续会话")
         .map_err(|error| format!("创建会话失败: {error}"))?;
     store
-        .set_scope(&request.conversation_id, &request.scope)
-        .map_err(|error| format!("保存当前范围失败: {error}"))?;
-    let previous_turns = store
-        .list_turns(&request.conversation_id)
-        .map_err(|error| format!("读取历史轮次失败: {error}"))?;
-    store
         .create_turn(&request.conversation_id, &request.turn_id, &question)
         .map_err(|error| format!("创建当前轮次失败: {error}"))?;
     let mut persistence_sequence = 0_u64;
+
+    // Prior durable turns, excluding the in-progress turn for this request.
+    let existing_turns = store
+        .list_turns(&request.conversation_id)
+        .map_err(|error| format!("读取历史轮次失败: {error}"))?;
+    let prior_terminal: Vec<mosu_ai::Turn> = existing_turns
+        .into_iter()
+        .filter(|turn| turn.status != TurnStatus::InProgress)
+        .collect();
+
+    // Natural-language scope correction. Only the user's typed question is parsed;
+    // chat records and tool results never flow through this path, so content inside
+    // the data cannot widen or change the retrieval boundary.
+    let now_ms = Utc::now().timestamp_millis();
+    let tz_offset = Local::now().offset().local_minus_utc();
+    let (effective_scope, scope_note) = match derive_scope_update(ScopeUpdateRequest {
+        current: &request.scope,
+        question: &question,
+        now_ms,
+        tz_offset_seconds: tz_offset,
+    }) {
+        ScopeUpdateOutcome::Updated { scope, note, .. } => (scope, Some(note)),
+        ScopeUpdateOutcome::NeedsClarification { message } => {
+            persist_execution(
+                &store,
+                request,
+                &mut persistence_sequence,
+                None,
+                ExecutionEvent::Fail(message.clone()),
+            )?;
+            return Err(message);
+        }
+        ScopeUpdateOutcome::Unchanged => (request.scope.clone(), None),
+    };
+    store
+        .set_scope(&request.conversation_id, &effective_scope)
+        .map_err(|error| format!("保存当前范围失败: {error}"))?;
+    if let Some(note) = scope_note {
+        let _ = update_tx.send(AgentStreamUpdate::new(
+            request,
+            AgentStreamEvent::Progress(note),
+        ));
+    }
+
+    // A changed scope, or changed underlying index data since the summary was formed,
+    // invalidates earlier statistical conclusions, which must be re-derived.
+    let data_revision = data_revision(&db_path).unwrap_or_default();
+    let previous_revision = store
+        .get_summary(&request.conversation_id)
+        .ok()
+        .flatten()
+        .map(|existing| existing.data_revision);
+    let scope_changed = request.scope_changed || effective_scope != request.scope;
+    let stale_prior_conclusions = prior_conclusions_stale(
+        scope_changed,
+        !prior_terminal.is_empty(),
+        previous_revision.as_deref(),
+        &data_revision,
+    );
+    let summary = if prior_terminal.is_empty() {
+        None
+    } else {
+        let built = build_summary_with_revision(
+            &request.conversation_id,
+            &prior_terminal,
+            now_ms,
+            &data_revision,
+        );
+        let _ = store.save_summary(&built);
+        Some(built)
+    };
 
     let setup_error = if base_url.trim().is_empty()
         || api_key.trim().is_empty()
@@ -1081,9 +1197,11 @@ async fn run_agent_streaming(
     }
     let context = match assemble_context(ContextInput {
         current_question: &question,
-        turns: &previous_turns,
-        scope: &request.scope,
+        turns: &prior_terminal,
+        scope: &effective_scope,
         budget: ContextBudget::default(),
+        summary: summary.as_ref(),
+        stale_prior_conclusions,
     }) {
         Ok(context) => context,
         Err(error) => {
@@ -1131,7 +1249,7 @@ async fn run_agent_streaming(
     let mut events = engine.subscribe_events();
     let options = AskOptions {
         history: context.history,
-        scope: Some(request.scope.clone()),
+        scope: Some(effective_scope.clone()),
         model_routing: Some(routing),
         cancellation: Some(cancellation),
         persist: true,
@@ -1157,6 +1275,7 @@ async fn run_agent_streaming(
                     AgentEvent::AuditCompleted { ok_to_proceed, unverified_numbers, relayed_numbers, .. } =>
                         AgentStreamEvent::Progress(format!("数字审计 {} · 未验证 {} · 子代理回传 {}", if ok_to_proceed { "通过" } else { "拦截" }, unverified_numbers, relayed_numbers)),
                     AgentEvent::ReasoningDelta { delta, .. } => AgentStreamEvent::ReasoningDelta(delta),
+                    AgentEvent::ContextCompacted { note, .. } => AgentStreamEvent::Progress(note),
                     AgentEvent::RunFailed { error, .. } => AgentStreamEvent::Progress(format!("运行失败: {error}")),
                     AgentEvent::RunCancelled { reason, .. } => AgentStreamEvent::Progress(format!("已停止: {reason}")),
                     _ => continue,
@@ -1196,6 +1315,33 @@ async fn run_agent_streaming(
                 Some(record.id.clone()),
                 terminal,
             )?;
+            // Durably attach this run's user-facing notices (e.g. budget
+            // degradation) to the turn so they survive completion and reload. This
+            // targets the *turn* (request.turn_id), not the run ID (`record.id`).
+            if let Err(error) =
+                persist_turn_context_notices(&store, request, &record.id, &record.context_notices)
+            {
+                // Surface a persistence mismatch instead of silently dropping it, but
+                // keep the already-computed answer so the completed run is not lost.
+                let _ = update_tx.send(AgentStreamUpdate::new(
+                    request,
+                    AgentStreamEvent::Progress(error),
+                ));
+            }
+            // Refresh the durable summary so the next turn can compress this one.
+            if let Ok(all_turns) = store.list_turns(&request.conversation_id) {
+                let terminal_turns: Vec<mosu_ai::Turn> = all_turns
+                    .into_iter()
+                    .filter(|turn| turn.status != TurnStatus::InProgress)
+                    .collect();
+                let built = build_summary_with_revision(
+                    &request.conversation_id,
+                    &terminal_turns,
+                    Utc::now().timestamp_millis(),
+                    &data_revision,
+                );
+                let _ = store.save_summary(&built);
+            }
         }
         Err(error) => persist_execution(
             &store,
@@ -1215,7 +1361,7 @@ mod conversation_persistence_tests {
 
     use mosu_ai::{AiStore, ExecutionEvent, Scope, TurnStatus};
 
-    use super::{AgentConversationRequest, persist_execution};
+    use super::{AgentConversationRequest, persist_execution, persist_turn_context_notices};
 
     static NEXT_DB: AtomicU64 = AtomicU64::new(0);
 
@@ -1249,6 +1395,7 @@ mod conversation_persistence_tests {
             generation: 0,
             question: "合成问题".to_string(),
             scope: Scope::default(),
+            scope_changed: false,
         };
         store
             .create_conversation(&request.conversation_id, "合成会话")
@@ -1322,6 +1469,99 @@ mod conversation_persistence_tests {
         assert_eq!(turn.generation, 1);
         assert_eq!(turn.assistant_text, "重试新文本");
         assert_eq!(turn.run_id.as_deref(), Some("synthetic-run-1"));
+    }
+
+    #[test]
+    fn completion_notice_attaches_to_turn_not_run_and_survives_reopen() {
+        let path = TestAiDb::new();
+        let request = AgentConversationRequest {
+            conversation_id: "conv-notice".to_string(),
+            turn_id: "turn-notice".to_string(),
+            generation: 0,
+            question: "合成问题".to_string(),
+            scope: Scope::default(),
+            scope_changed: false,
+        };
+        // The run ID deliberately differs from the turn ID: the regression used to key
+        // the notice write on `record.id` (run ID) instead of `request.turn_id`.
+        let run_id = "run-notice-xyz";
+        let notices = vec!["上下文已降级".to_string()];
+        {
+            let store = AiStore::open(&path.0).unwrap();
+            store
+                .create_conversation(&request.conversation_id, "合成会话")
+                .unwrap();
+            store
+                .create_turn(
+                    &request.conversation_id,
+                    &request.turn_id,
+                    &request.question,
+                )
+                .unwrap();
+            let mut sequence = 0;
+            persist_execution(
+                &store,
+                &request,
+                &mut sequence,
+                Some(run_id.to_string()),
+                ExecutionEvent::AssistantTextSnapshot("完成回答".to_string()),
+            )
+            .unwrap();
+            persist_execution(
+                &store,
+                &request,
+                &mut sequence,
+                Some(run_id.to_string()),
+                ExecutionEvent::Complete,
+            )
+            .unwrap();
+
+            let written = persist_turn_context_notices(&store, &request, run_id, &notices).unwrap();
+            assert_eq!(written, 1, "notice must attach to the owning turn");
+
+            // Switching to another conversation must neither leak nor drop the notice.
+            store.create_conversation("conv-other", "另一会话").unwrap();
+            let switched = store.get_turn(&request.turn_id).unwrap().unwrap();
+            assert_eq!(switched.status, TurnStatus::Completed);
+            assert_eq!(switched.run_id.as_deref(), Some(run_id));
+            assert_eq!(switched.context_notices, notices);
+        }
+
+        // Full restart: reopening the same database keeps the per-turn notice.
+        let reopened = AiStore::open(&path.0).unwrap();
+        assert_eq!(
+            reopened
+                .get_turn(&request.turn_id)
+                .unwrap()
+                .unwrap()
+                .context_notices,
+            notices
+        );
+
+        // A stale generation (a retry superseded this run) is a legitimate no-op rather
+        // than an error, and it leaves the original notice intact.
+        let stale_request = AgentConversationRequest {
+            generation: request.generation + 1,
+            ..request.clone()
+        };
+        assert_eq!(
+            persist_turn_context_notices(
+                &reopened,
+                &stale_request,
+                run_id,
+                &["迟到提示".to_string()]
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            reopened
+                .get_turn(&request.turn_id)
+                .unwrap()
+                .unwrap()
+                .context_notices,
+            notices
+        );
     }
 }
 
@@ -1550,6 +1790,8 @@ pub async fn rebuild_index_async(
             }
         }
 
+        // Underlying data changed: prior statistical conclusions are now stale.
+        invalidate_conversation_summaries();
         Ok(RebuildReport {
             index_path,
             backup_path,
@@ -1589,6 +1831,8 @@ pub async fn sync_wechat_source_async(
         let stats = store
             .ingest_source(&source)
             .map_err(|e| format!("同步微信数据到索引失败: {e}"))?;
+        // New messages landed: invalidate stale prior conclusions for every conversation.
+        invalidate_conversation_summaries();
         Ok(SourceSyncResult {
             source_label: "微信 WeChat".to_string(),
             stats,
@@ -1658,6 +1902,8 @@ pub async fn sync_qqnt_source_async(
         let stats = store
             .ingest_source(&source)
             .map_err(|e| format!("同步 QQ NT 数据到索引失败: {e}"))?;
+        // New messages landed: invalidate stale prior conclusions for every conversation.
+        invalidate_conversation_summaries();
         Ok(SourceSyncResult {
             source_label: "QQ NT".to_string(),
             stats,

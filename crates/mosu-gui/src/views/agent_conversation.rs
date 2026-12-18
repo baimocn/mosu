@@ -88,24 +88,26 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
         body = body.push(legacy_runs(app, t));
     }
     if let Some(record) = &app.agent_legacy_record {
+        let mut legacy = column![
+            row![
+                text("旧运行记录").size(t.font_md).color(t.text_primary),
+                Space::with_width(Length::Fill),
+                button(text("关闭").size(t.font_xs))
+                    .padding([4, 8])
+                    .style(theme::button_secondary(t))
+                    .on_press(Message::CloseAgentLegacyRun),
+            ],
+            text(format!("问题：{}", record.question)).size(t.font_sm),
+            text(&record.answer).size(t.font_sm).color(t.text_secondary),
+        ]
+        .spacing(8);
+        for notice in &record.context_notices {
+            legacy = legacy.push(text(notice).size(t.font_xs).color(t.status_warn));
+        }
         body = body.push(
-            container(
-                column![
-                    row![
-                        text("旧运行记录").size(t.font_md).color(t.text_primary),
-                        Space::with_width(Length::Fill),
-                        button(text("关闭").size(t.font_xs))
-                            .padding([4, 8])
-                            .style(theme::button_secondary(t))
-                            .on_press(Message::CloseAgentLegacyRun),
-                    ],
-                    text(format!("问题：{}", record.question)).size(t.font_sm),
-                    text(&record.answer).size(t.font_sm).color(t.text_secondary),
-                ]
-                .spacing(8),
-            )
-            .padding(t.space_md)
-            .style(theme::container_elevated(t)),
+            container(legacy)
+                .padding(t.space_md)
+                .style(theme::container_elevated(t)),
         );
     }
     if app.agent_turns.is_empty() {
@@ -288,6 +290,17 @@ fn turn_view<'a>(turn: &'a Turn, t: DesignTokens) -> Element<'a, Message> {
     .spacing(7);
     if let Some(error) = &turn.error {
         assistant_card = assistant_card.push(text(error).size(t.font_xs).color(t.status_err));
+    }
+    if !turn.context_notices.is_empty() {
+        let mut notices = column![].spacing(3);
+        for notice in &turn.context_notices {
+            notices = notices.push(text(notice).size(t.font_xs).color(t.status_warn));
+        }
+        assistant_card = assistant_card.push(
+            container(notices)
+                .padding([6, 8])
+                .style(theme::container_bubble_other(t)),
+        );
     }
     if matches!(
         turn.status,

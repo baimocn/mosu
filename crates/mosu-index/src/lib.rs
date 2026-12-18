@@ -2,12 +2,14 @@
 //! hardware-enforced read-only SQL sandbox for `mosu`.
 
 pub mod ingest;
+pub mod revision;
 pub mod sandbox;
 pub mod schema;
 
 pub const CRATE_NAME: &str = "mosu-index";
 
 pub use ingest::{IndexStore, IngestStats};
+pub use revision::{data_revision, revision_of};
 pub use sandbox::{
     ColumnSchema, ReadOnlySqlSandbox, SchemaDescription, SqlQueryResult, TableSchema,
 };

@@ -50,6 +50,14 @@ pub enum AgentEvent {
         ok: bool,
         summary: String,
     },
+    /// Emitted when oversized tool results (or composition evidence) are compacted to
+    /// keep the request inside its input budget. `items` counts compacted units.
+    ContextCompacted {
+        run_id: String,
+        stage: String,
+        items: usize,
+        note: String,
+    },
     BranchSpawned {
         run_id: String,
         branch_id: String,
@@ -133,6 +141,9 @@ pub struct RunRecord {
     pub settlement: SettlementReport,
     pub number_audit: NumberAuditReport,
     pub contract: ContractReport,
+    /// User-facing notices produced during the run (e.g. context compaction).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context_notices: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }

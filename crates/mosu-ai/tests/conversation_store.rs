@@ -410,3 +410,74 @@ fn legacy_memory_and_action_data_survive_versioned_migration() {
         "范围失败后草稿仍独立"
     );
 }
+
+#[test]
+fn v2_schema_gains_context_notices_and_data_revision_columns() {
+    let path = TestDb::new("migrate_v2");
+    {
+        let conn = Connection::open(&path.0).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE conversations (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL,
+                scope_json TEXT NOT NULL,
+                draft TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE turns (
+                id TEXT PRIMARY KEY,
+                conversation_id TEXT NOT NULL,
+                sequence INTEGER NOT NULL,
+                user_text TEXT NOT NULL,
+                assistant_text TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL,
+                run_id TEXT,
+                generation INTEGER NOT NULL DEFAULT 0,
+                error TEXT,
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL,
+                UNIQUE(conversation_id, sequence)
+            );
+            CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                through_sequence INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL,
+                summary_json TEXT NOT NULL
+            );
+            INSERT INTO conversations(id, title, created_at_ms, updated_at_ms, scope_json, draft)
+                VALUES ('c', '旧会话', 1, 1, '{}', '');
+            INSERT INTO turns(id, conversation_id, sequence, user_text, status, created_at_ms, updated_at_ms)
+                VALUES ('t1', 'c', 1, '旧问题', 'completed', 1, 1);
+            INSERT INTO conversation_summaries(conversation_id, through_sequence, updated_at_ms, summary_json)
+                VALUES ('c', 1, 1, '{"conversation_id":"c","through_sequence":1,"updated_at_ms":1,"entries":[]}');
+            PRAGMA user_version = 2;
+            "#,
+        )
+        .unwrap();
+    }
+
+    let store = AiStore::open(&path.0).unwrap();
+    // Additive migration keeps old rows and backfills sensible defaults.
+    let turns = store.list_turns("c").unwrap();
+    assert_eq!(turns.len(), 1);
+    assert!(turns[0].context_notices.is_empty());
+    let summary = store.get_summary("c").unwrap().unwrap();
+    assert_eq!(summary.through_sequence, 1);
+    assert_eq!(summary.data_revision, "");
+
+    // The new columns are writable after migration.
+    store
+        .set_turn_context_notices("c", "t1", 0, &["降级提示".to_string()])
+        .unwrap();
+    assert_eq!(
+        store.list_turns("c").unwrap()[0].context_notices,
+        vec!["降级提示".to_string()]
+    );
+    store.invalidate_summary_revisions().unwrap();
+    assert_eq!(
+        store.get_summary("c").unwrap().unwrap().data_revision,
+        "__invalidated__"
+    );
+}
