@@ -391,6 +391,14 @@ pub enum Message {
     ClearAgentScopeDates,
     ClearAgentScope,
     RetryAgentTurn(String),
+    /// Expand/collapse this turn's evidence, source quotes and run details.
+    ToggleAgentTurnDetail(String),
+    /// Jump from a verbatim evidence quote to its original message in Browse.
+    OpenAgentEvidence {
+        session_id: String,
+        source: SourceKind,
+        message_id: String,
+    },
     AskAgent,
     StopAgent,
     AgentStreamUpdate(backend::AgentStreamUpdate),
@@ -587,6 +595,12 @@ pub struct MosuApp {
     /// Latest durable multi-step task for the active turn (done / doing / to-do).
     pub agent_active_task: Option<mosu_ai::TaskRecord>,
     pub agent_executions: HashMap<String, (String, u64, CancellationHandle)>,
+    /// Lazily loaded run records keyed by their owning turn, for on-demand evidence.
+    pub agent_turn_runs: HashMap<String, RunRecord>,
+    /// Load failures for on-demand run records, keyed by turn id.
+    pub agent_turn_run_errors: HashMap<String, String>,
+    /// Turns whose evidence / run-details drawer is currently expanded.
+    pub agent_turn_detail_open: HashSet<String>,
     pub sql_input: String,
     pub sql_result: Option<SqlQueryResult>,
     pub sql_error: Option<String>,
@@ -991,6 +1005,9 @@ impl MosuApp {
             agent_active_turn: None,
             agent_active_task: initial_active_task,
             agent_executions: HashMap::new(),
+            agent_turn_runs: HashMap::new(),
+            agent_turn_run_errors: HashMap::new(),
+            agent_turn_detail_open: HashSet::new(),
             sql_input: "SELECT source, COUNT(*) AS msg_count FROM unified_messages GROUP BY source ORDER BY msg_count DESC".to_string(),
             sql_result: None,
             sql_error: None,
@@ -1856,6 +1873,44 @@ impl MosuApp {
                 Ok(request) => return self.launch_agent_request(request),
                 Err(error) => self.agent_error = Some(error),
             },
+            Message::ToggleAgentTurnDetail(turn_id) => {
+                // Second click collapses; first click expands and lazily loads evidence.
+                if !self.agent_turn_detail_open.remove(&turn_id) {
+                    self.agent_turn_detail_open.insert(turn_id.clone());
+                    if !self.agent_turn_runs.contains_key(&turn_id) {
+                        match self.load_turn_evidence(&turn_id) {
+                            Ok(record) => {
+                                self.agent_turn_runs.insert(turn_id.clone(), record);
+                                self.agent_turn_run_errors.remove(&turn_id);
+                            }
+                            Err(error) => {
+                                self.agent_turn_run_errors.insert(turn_id.clone(), error);
+                            }
+                        }
+                    }
+                }
+            }
+            Message::OpenAgentEvidence {
+                session_id,
+                source,
+                message_id,
+            } => {
+                self.active_tab = NavTab::Browse;
+                self.reset_session_stream();
+                self.selected_session_source = Some(source);
+                self.selected_session_id = Some(session_id.clone());
+                self.highlighted_message_id = Some(message_id.clone());
+                self.session_messages_loading = true;
+                self.message_page_limit = DEFAULT_BROWSE_PAGE_SIZE;
+                return load_message_context_task(
+                    &self.db_path,
+                    session_id,
+                    source,
+                    message_id,
+                    15,
+                    15,
+                );
+            }
             Message::StopAgent => {
                 if let Some(cancellation) = &self.agent_cancel {
                     cancellation.cancel();
@@ -2752,8 +2807,130 @@ impl MosuApp {
         })
     }
 
+    /// Loads the on-demand evidence record for a turn. Multi-step task turns store a
+    /// synthetic `task-<turn_id>` in `turns.run_id` while the real `RunRecord`s live under
+    /// the task's per-step `run_id`s; those are loaded and merged instead of reading the
+    /// nonexistent synthetic id from `RunStore`.
+    fn load_turn_evidence(&self, turn_id: &str) -> Result<RunRecord, String> {
+        let turn = self
+            .agent_turns
+            .iter()
+            .find(|turn| turn.id == turn_id)
+            .ok_or_else(|| format!("未找到轮次 {turn_id}"))?;
+        let run_id = turn
+            .run_id
+            .clone()
+            .ok_or_else(|| "该轮次没有关联运行记录".to_string())?;
+        if run_id.starts_with("task-") {
+            return self.load_task_evidence(&turn.conversation_id, turn_id, &run_id);
+        }
+        match RunStore::new(&self.runs_dir).load(&run_id) {
+            Ok(Some(record)) => Ok(record),
+            Ok(None) => Err(format!("未找到运行记录 {run_id}")),
+            Err(error) => Err(format!("读取运行记录失败：{error}")),
+        }
+    }
+
+    fn load_task_evidence(
+        &self,
+        conversation_id: &str,
+        turn_id: &str,
+        synthetic_run_id: &str,
+    ) -> Result<RunRecord, String> {
+        let store = AiStore::open(self.ai_db_path())
+            .map_err(|error| format!("打开任务存储失败：{error}"))?;
+        let task = store
+            .get_task_by_turn(conversation_id, turn_id)
+            .map_err(|error| format!("读取任务记录失败：{error}"))?
+            .ok_or_else(|| format!("未找到任务记录（{synthetic_run_id}）"))?;
+        let run_store = RunStore::new(&self.runs_dir);
+        let mut records = Vec::new();
+        for step in &task.steps {
+            let Some(step_run_id) = step.run_id.as_deref() else {
+                continue;
+            };
+            match run_store.load(step_run_id) {
+                Ok(Some(record)) => records.push(record),
+                Ok(None) => {}
+                Err(error) => {
+                    return Err(format!("读取步骤运行记录 {step_run_id} 失败：{error}"));
+                }
+            }
+        }
+        if records.is_empty() {
+            return Err(format!("未找到任务 {synthetic_run_id} 的可回放运行记录"));
+        }
+        Ok(Self::merge_task_runs(&task, records, synthetic_run_id))
+    }
+
+    /// Combines the per-step run records of a multi-step task into one display record,
+    /// keeping every step's evidence (including earlier steps) in task order.
+    fn merge_task_runs(
+        task: &mosu_ai::TaskRecord,
+        records: Vec<RunRecord>,
+        synthetic_run_id: &str,
+    ) -> RunRecord {
+        let base = records
+            .last()
+            .cloned()
+            .expect("merge_task_runs requires at least one record");
+        let mut steps = Vec::new();
+        let mut evidence = Vec::new();
+        let mut notices = Vec::new();
+        let mut primary = BTreeSet::new();
+        let mut relay = BTreeSet::new();
+        let mut unverified: Vec<String> = Vec::new();
+        let mut index = 0usize;
+        for record in &records {
+            for step in &record.steps {
+                let mut step = step.clone();
+                step.index = index;
+                index += 1;
+                steps.push(step);
+            }
+            evidence.extend(record.evidence.iter().cloned());
+            notices.extend(record.context_notices.iter().cloned());
+            primary.extend(record.primary_numbers.iter().cloned());
+            relay.extend(record.relay_numbers.iter().cloned());
+            for value in &record.number_audit.unverified {
+                if !unverified.contains(value) {
+                    unverified.push(value.clone());
+                }
+            }
+        }
+        let status = match task.status {
+            mosu_ai::TaskStatus::Completed => mosu_agent::RunStatus::Completed,
+            mosu_ai::TaskStatus::Stopped | mosu_ai::TaskStatus::Interrupted => {
+                mosu_agent::RunStatus::Cancelled
+            }
+            _ => mosu_agent::RunStatus::Failed,
+        };
+        let mut merged = base;
+        merged.id = synthetic_run_id.to_string();
+        merged.question = task.goal.clone();
+        merged.status = status;
+        merged.error = task.error.clone();
+        merged.answer = task
+            .delivery
+            .clone()
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or(merged.answer);
+        merged.raw_answer = merged.answer.clone();
+        merged.steps = steps;
+        merged.evidence = evidence;
+        merged.context_notices = notices;
+        merged.primary_numbers = primary;
+        merged.relay_numbers = relay;
+        merged.number_audit.unverified = unverified;
+        merged
+    }
+
     fn launch_agent_request(&mut self, request: AgentConversationRequest) -> Task<Message> {
         self.agent_active_turn = Some((request.turn_id.clone(), request.generation));
+        // Drop any cached evidence from a previous generation so a retried turn
+        // reloads the fresh run instead of showing stale sources.
+        self.agent_turn_runs.remove(&request.turn_id);
+        self.agent_turn_run_errors.remove(&request.turn_id);
         self.agent_loading = true;
         self.agent_error = None;
         self.agent_stream_status = Some("正在启动本轮 Agent…".to_string());
@@ -4639,6 +4816,216 @@ mod conversation_state_tests {
         let request = app.prepare_agent_retry("turn").expect("retry request");
         assert!(request.resume, "GUI must resume the recovered task");
         assert_eq!(request.generation, 1);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    fn sample_run_with_evidence(id: &str, _conversation_id: &str) -> RunRecord {
+        let now = 1_700_000_000_000i64;
+        RunRecord {
+            id: id.to_string(),
+            question: "统计 project-a 的消息数".to_string(),
+            raw_answer: String::new(),
+            answer: "project-a 共 20 条消息。".to_string(),
+            status: mosu_agent::RunStatus::Completed,
+            source: "gui-conversation-task".to_string(),
+            created_at_ms: now,
+            saved_at_ms: now,
+            elapsed_ms: 12,
+            model_routing: StageModelRouting::single_model("sn-kimi-k3-1-pro"),
+            steps: Vec::new(),
+            evidence: vec![EvidenceItem {
+                id: "ev-1".to_string(),
+                tool: "sql".to_string(),
+                summary: "project-a 20 条消息".to_string(),
+                source: EvidenceSource::DbComputed,
+                scope: None,
+                data: serde_json::json!({"count": 20}),
+                numbers: vec!["20".to_string()],
+                verbatim_quotes: vec![mosu_agent::VerbatimQuote {
+                    message_id: "msg-1".to_string(),
+                    session_id: "sess-a".to_string(),
+                    source: SourceKind::WeChat,
+                    sender_name: "合成联系人".to_string(),
+                    is_self: false,
+                    timestamp_ms: now,
+                    content: "这是合成原文".to_string(),
+                }],
+            }],
+            primary_numbers: std::collections::BTreeSet::new(),
+            relay_numbers: std::collections::BTreeSet::new(),
+            branches: BranchTree::default(),
+            settlement: mosu_agent::SettlementReport::default(),
+            number_audit: NumberAuditReport::default(),
+            contract: ContractReport::default(),
+            context_notices: Vec::new(),
+            error: None,
+        }
+    }
+
+    #[test]
+    fn turn_evidence_loads_on_demand_and_jumps_to_original_message() {
+        let home = temporary_home("evidence");
+        let mut app = MosuApp::with_paths(home.join("index.db"), home.join("runs"));
+        let conversation = app.agent_conversation_id.clone();
+        let store = AiStore::open(home.join("ai.db")).unwrap();
+        store
+            .create_turn(&conversation, "turn-evi", "看看原文")
+            .unwrap();
+        let mut record = sample_run_with_evidence("run-evi-1", &conversation);
+        RunStore::new(home.join("runs")).save(&mut record).unwrap();
+        store
+            .apply_execution_update(&mosu_ai::ExecutionUpdate {
+                event_id: "event-evi-1".to_string(),
+                conversation_id: conversation.clone(),
+                turn_id: "turn-evi".to_string(),
+                generation: 0,
+                run_id: Some("run-evi-1".to_string()),
+                event: mosu_ai::ExecutionEvent::Complete,
+            })
+            .unwrap();
+        app.refresh_agent_turns();
+        let turn = app
+            .agent_turns
+            .iter()
+            .find(|turn| turn.id == "turn-evi")
+            .expect("turn should be visible");
+        assert_eq!(turn.run_id.as_deref(), Some("run-evi-1"));
+
+        // Collapsed by default: no run loaded until the user asks for it.
+        assert!(app.agent_turn_runs.is_empty());
+        let _ = app.update(Message::ToggleAgentTurnDetail("turn-evi".to_string()));
+        assert!(app.agent_turn_detail_open.contains("turn-evi"));
+        let loaded = app.agent_turn_runs.get("turn-evi").expect("run loaded");
+        assert_eq!(loaded.evidence.len(), 1);
+        assert_eq!(loaded.evidence[0].verbatim_quotes[0].message_id, "msg-1");
+
+        // Jumping to the quote's original message switches to Browse with the context.
+        let _ = app.update(Message::OpenAgentEvidence {
+            session_id: "sess-a".to_string(),
+            source: SourceKind::WeChat,
+            message_id: "msg-1".to_string(),
+        });
+        assert_eq!(app.active_tab, NavTab::Browse);
+        assert_eq!(app.selected_session_id.as_deref(), Some("sess-a"));
+        assert_eq!(app.selected_session_source, Some(SourceKind::WeChat));
+        assert_eq!(app.highlighted_message_id.as_deref(), Some("msg-1"));
+
+        // Rendering with the drawer open must not panic.
+        std::mem::drop(crate::views::agent::view(&app, app.theme_mode.tokens()));
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn task_turn_evidence_merges_all_step_runs_and_jumps_to_original() {
+        let home = temporary_home("task-evidence");
+        let mut app = MosuApp::with_paths(home.join("index.db"), home.join("runs"));
+        let conversation = app.agent_conversation_id.clone();
+        let store = AiStore::open(home.join("ai.db")).unwrap();
+        store
+            .create_turn(&conversation, "turn-task", "统计并给出结论")
+            .unwrap();
+
+        let mut task = mosu_agent::build_task(&mosu_agent::TaskSpec {
+            id: "turn-task".to_string(),
+            conversation_id: conversation.clone(),
+            turn_id: "turn-task".to_string(),
+            generation: 0,
+            goal: "统计 project-a 消息量；分析高频词并给出结论".to_string(),
+            scope: Scope::default(),
+            data_revision: "rev-1".to_string(),
+            now_ms: 1,
+        });
+        assert!(
+            task.steps.len() >= 2,
+            "need a multi-step plan for this test"
+        );
+        // Each step gets its own real persisted run with distinct evidence + quote.
+        let quotes = [
+            ("msg-a", "sess-a", "project-a 共 12 条消息"),
+            ("msg-b", "sess-b", "高频词前三是 项目、进度、会议"),
+        ];
+        for (i, step) in task.steps.iter_mut().enumerate() {
+            let (message_id, session_id, summary) = quotes[i % quotes.len()];
+            let mut record =
+                sample_run_with_evidence(&format!("task-step-run-{}", i + 1), &conversation);
+            record.evidence[0].summary = summary.to_string();
+            record.evidence[0].verbatim_quotes[0].message_id = message_id.to_string();
+            record.evidence[0].verbatim_quotes[0].session_id = session_id.to_string();
+            let saved_id = RunStore::new(home.join("runs")).save(&mut record).unwrap();
+            step.status = mosu_ai::TaskStepStatus::Done;
+            step.run_id = Some(saved_id);
+            step.result = summary.to_string();
+        }
+        task.status = mosu_ai::TaskStatus::Completed;
+        task.delivery = Some("最终结论：project-a 消息集中在项目进度讨论。".to_string());
+        store.save_task(&task).unwrap();
+        // The synthetic `task-<turn>` run must NOT exist: evidence loads from step runs.
+        assert!(
+            !home.join("runs").join("task-turn.json").exists(),
+            "synthetic task-<turn> run must not be written to disk"
+        );
+        store
+            .apply_execution_update(&mosu_ai::ExecutionUpdate {
+                event_id: "task-evidence-complete".to_string(),
+                conversation_id: conversation.clone(),
+                turn_id: "turn-task".to_string(),
+                generation: 0,
+                run_id: Some("task-turn".to_string()),
+                event: mosu_ai::ExecutionEvent::Complete,
+            })
+            .unwrap();
+        drop(store);
+        app.refresh_agent_turns();
+        let turn = app
+            .agent_turns
+            .iter()
+            .find(|turn| turn.id == "turn-task")
+            .expect("turn should be visible");
+        assert_eq!(turn.run_id.as_deref(), Some("task-turn"));
+
+        let _ = app.update(Message::ToggleAgentTurnDetail("turn-task".to_string()));
+        let loaded = app
+            .agent_turn_runs
+            .get("turn-task")
+            .expect("task evidence should load from step runs");
+        assert_eq!(
+            loaded.evidence.len(),
+            task.steps.len(),
+            "evidence from every step must be merged"
+        );
+        let message_ids: Vec<&str> = loaded
+            .evidence
+            .iter()
+            .flat_map(|evidence| {
+                evidence
+                    .verbatim_quotes
+                    .iter()
+                    .map(|q| q.message_id.as_str())
+            })
+            .collect();
+        assert!(
+            message_ids.contains(&"msg-a"),
+            "earlier step quote retained"
+        );
+        assert!(message_ids.contains(&"msg-b"), "later step quote retained");
+        assert_eq!(
+            loaded.answer,
+            "最终结论：project-a 消息集中在项目进度讨论。"
+        );
+        assert_eq!(loaded.status, mosu_agent::RunStatus::Completed);
+
+        // Jumping from an earlier step's quote opens Browse on the right session.
+        let _ = app.update(Message::OpenAgentEvidence {
+            session_id: "sess-a".to_string(),
+            source: SourceKind::WeChat,
+            message_id: "msg-a".to_string(),
+        });
+        assert_eq!(app.active_tab, NavTab::Browse);
+        assert_eq!(app.selected_session_id.as_deref(), Some("sess-a"));
+        assert_eq!(app.highlighted_message_id.as_deref(), Some("msg-a"));
+
+        // Rendering with the merged drawer open must not panic.
+        std::mem::drop(crate::views::agent::view(&app, app.theme_mode.tokens()));
         std::fs::remove_dir_all(home).unwrap();
     }
 }

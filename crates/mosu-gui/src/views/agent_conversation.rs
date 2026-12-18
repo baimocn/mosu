@@ -8,12 +8,15 @@ use iced::widget::{
     Column, Row, Space, button, column, container, row, scrollable, text, text_editor, text_input,
 };
 use iced::{Alignment, Element, Length};
+use mosu_agent::{EvidenceSource, VerbatimQuote};
 use mosu_ai::{TaskRecord, TaskStepStatus, Turn, TurnStatus};
 
 use crate::SourceFilter;
 use crate::backend::{AgentActionChannel, AgentActionMediaKind};
+use crate::demo;
 use crate::state::{
-    AgentPermissionMode, Message, MosuApp, scope_date, scope_end_date, source_filter_for_scope,
+    AgentPermissionMode, Message, MosuApp, format_timestamp_ms, scope_date, scope_end_date,
+    source_filter_for_scope,
 };
 use crate::theme::{self, DesignTokens};
 
@@ -119,10 +122,10 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
         );
     }
     for turn in &app.agent_turns {
-        body = body.push(turn_view(turn, t));
+        body = body.push(turn_view(app, turn, t));
     }
     if let Some(task) = &app.agent_active_task {
-        body = body.push(task_progress(task, t));
+        body = body.push(task_progress(app, task, t));
     }
     if let Some(error) = &app.agent_error {
         body = body.push(text(error).size(t.font_sm).color(t.status_err));
@@ -265,7 +268,11 @@ fn scope_bar<'a>(app: &'a MosuApp, t: DesignTokens) -> Element<'a, Message> {
         .into()
 }
 
-fn task_progress<'a>(task: &'a TaskRecord, t: DesignTokens) -> Element<'a, Message> {
+fn task_progress<'a>(
+    app: &'a MosuApp,
+    task: &'a TaskRecord,
+    t: DesignTokens,
+) -> Element<'a, Message> {
     let total = task.steps.len();
     let done = task
         .steps
@@ -282,7 +289,7 @@ fn task_progress<'a>(task: &'a TaskRecord, t: DesignTokens) -> Element<'a, Messa
     };
     let mut card = column![
         row![
-            text("任务进度").size(t.font_sm).color(t.text_primary),
+            text("当前任务").size(t.font_sm).color(t.text_primary),
             Space::with_width(Length::Fill),
             text(format!("{done}/{total} 步"))
                 .size(t.font_xs)
@@ -311,6 +318,30 @@ fn task_progress<'a>(task: &'a TaskRecord, t: DesignTokens) -> Element<'a, Messa
             .spacing(6),
         );
     }
+    // Surface the delivered result (or failure reason) right in the task card so the
+    // current outcome is visible without expanding any drawer.
+    if let Some(delivery) = task
+        .delivery
+        .as_ref()
+        .filter(|text| !text.trim().is_empty())
+    {
+        card = card.push(
+            container(
+                column![
+                    text("最终结果").size(t.font_xs).color(t.status_ok),
+                    text(demo::mask_content(delivery, app.demo_mode))
+                        .size(t.font_sm)
+                        .color(t.text_primary),
+                ]
+                .spacing(3),
+            )
+            .padding([7, 9])
+            .style(theme::container_quote(t)),
+        );
+    }
+    if let Some(error) = &task.error {
+        card = card.push(text(error).size(t.font_xs).color(t.status_err));
+    }
     container(card)
         .padding(t.space_md)
         .width(Length::Fill)
@@ -318,7 +349,7 @@ fn task_progress<'a>(task: &'a TaskRecord, t: DesignTokens) -> Element<'a, Messa
         .into()
 }
 
-fn turn_view<'a>(turn: &'a Turn, t: DesignTokens) -> Element<'a, Message> {
+fn turn_view<'a>(app: &'a MosuApp, turn: &'a Turn, t: DesignTokens) -> Element<'a, Message> {
     let (status, color) = match turn.status {
         TurnStatus::InProgress => ("生成中", t.status_warn),
         TurnStatus::Completed => ("已完成", t.status_ok),
@@ -358,6 +389,51 @@ fn turn_view<'a>(turn: &'a Turn, t: DesignTokens) -> Element<'a, Message> {
                 .style(theme::container_bubble_other(t)),
         );
     }
+    // On-demand evidence / source drawer. Only turns backed by a persisted run
+    // can offer it; the drawer is collapsed by default to keep the transcript primary.
+    if turn.run_id.is_some() {
+        let open = app.agent_turn_detail_open.contains(&turn.id);
+        let hint = app.agent_turn_runs.get(&turn.id).map_or_else(
+            || "展开查看证据与原文".to_string(),
+            |record| {
+                let quotes = record
+                    .evidence
+                    .iter()
+                    .map(|evidence| evidence.verbatim_quotes.len())
+                    .sum::<usize>();
+                if quotes > 0 {
+                    format!("{} 项证据 · {} 条原文", record.evidence.len(), quotes)
+                } else {
+                    format!("{} 项证据", record.evidence.len())
+                }
+            },
+        );
+        assistant_card = assistant_card.push(
+            button(
+                row![
+                    theme::icon("panel", t.text_secondary),
+                    text(if open {
+                        "收起证据与来源"
+                    } else {
+                        "证据与来源"
+                    })
+                    .size(t.font_xs)
+                    .color(t.text_primary),
+                    Space::with_width(Length::Fill),
+                    text(hint).size(t.font_xs).color(t.text_muted),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding([6, 9])
+            .style(theme::button_tool(t, open))
+            .on_press(Message::ToggleAgentTurnDetail(turn.id.clone())),
+        );
+        if open {
+            assistant_card = assistant_card.push(turn_evidence(app, turn, t));
+        }
+    }
     if matches!(
         turn.status,
         TurnStatus::Failed | TurnStatus::Interrupted | TurnStatus::Stopped
@@ -383,6 +459,174 @@ fn turn_view<'a>(turn: &'a Turn, t: DesignTokens) -> Element<'a, Message> {
     ]
     .spacing(8)
     .into()
+}
+
+fn truncate_chars(value: &str, max: usize) -> String {
+    if value.chars().count() <= max {
+        value.to_string()
+    } else {
+        format!("{}…", value.chars().take(max).collect::<String>())
+    }
+}
+
+const fn evidence_source_label(source: EvidenceSource) -> &'static str {
+    match source {
+        EvidenceSource::DbComputed => "统计",
+        EvidenceSource::Verbatim => "原文",
+        EvidenceSource::SubagentRelay => "子代理转述",
+        EvidenceSource::ModelClaim => "模型推断",
+    }
+}
+
+fn evidence_source_color(source: EvidenceSource, t: DesignTokens) -> iced::Color {
+    match source {
+        EvidenceSource::DbComputed | EvidenceSource::Verbatim => t.status_ok,
+        EvidenceSource::SubagentRelay => t.status_warn,
+        EvidenceSource::ModelClaim => t.status_err,
+    }
+}
+
+fn quote_row<'a>(
+    quote: &'a VerbatimQuote,
+    demo_mode: bool,
+    t: DesignTokens,
+) -> Element<'a, Message> {
+    row![
+        column![
+            text(format!(
+                "{} · {}",
+                quote.sender_name,
+                format_timestamp_ms(quote.timestamp_ms)
+            ))
+            .size(t.font_xs)
+            .color(t.text_muted),
+            text(demo::mask_content(&quote.content, demo_mode))
+                .size(t.font_xs)
+                .color(t.text_secondary),
+        ]
+        .spacing(2)
+        .width(Length::Fill),
+        button(text("跳到原文").size(t.font_xs))
+            .padding([4, 8])
+            .style(theme::button_secondary(t))
+            .on_press(Message::OpenAgentEvidence {
+                session_id: quote.session_id.clone(),
+                source: quote.source,
+                message_id: quote.message_id.clone(),
+            }),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center)
+    .padding([4, 6])
+    .into()
+}
+
+fn turn_evidence<'a>(app: &'a MosuApp, turn: &'a Turn, t: DesignTokens) -> Element<'a, Message> {
+    let mut card = column![].spacing(6);
+    if let Some(error) = app.agent_turn_run_errors.get(&turn.id) {
+        card = card.push(text(error).size(t.font_xs).color(t.status_err));
+        return container(card)
+            .padding([6, 8])
+            .width(Length::Fill)
+            .style(theme::container_bubble_other(t))
+            .into();
+    }
+    let Some(record) = app.agent_turn_runs.get(&turn.id) else {
+        return container(
+            text("正在读取运行记录…")
+                .size(t.font_xs)
+                .color(t.text_muted),
+        )
+        .padding([6, 8])
+        .width(Length::Fill)
+        .style(theme::container_bubble_other(t))
+        .into();
+    };
+    if !record.steps.is_empty() {
+        card = card.push(text("工具与阶段").size(t.font_xs).color(t.text_muted));
+        let mut steps = column![].spacing(2);
+        for step in record.steps.iter().take(16) {
+            let (mark, mark_color) = if step.ok {
+                ("✔", t.status_ok)
+            } else {
+                ("✖", t.status_err)
+            };
+            steps = steps.push(
+                row![
+                    text(mark).size(t.font_xs).color(mark_color),
+                    text(format!(
+                        "#{} {} · {}",
+                        step.index + 1,
+                        step.tool,
+                        truncate_chars(&step.summary, 90)
+                    ))
+                    .size(t.font_xs)
+                    .color(t.text_secondary),
+                    Space::with_width(Length::Fill),
+                    text(format!("{}ms", step.elapsed_ms))
+                        .size(t.font_xs)
+                        .color(t.text_muted),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            );
+        }
+        card = card.push(steps);
+    }
+    if record.evidence.is_empty() {
+        card = card.push(
+            text("本轮没有可回放的证据")
+                .size(t.font_xs)
+                .color(t.text_muted),
+        );
+    } else {
+        card = card.push(
+            text(format!("证据与原文（{} 项）", record.evidence.len()))
+                .size(t.font_xs)
+                .color(t.text_muted),
+        );
+        for evidence in record.evidence.iter().take(12) {
+            let source_color = evidence_source_color(evidence.source, t);
+            let mut block = column![
+                row![
+                    text(evidence_source_label(evidence.source))
+                        .size(t.font_xs)
+                        .color(source_color),
+                    text(evidence.id.clone())
+                        .size(t.font_xs)
+                        .color(t.text_muted),
+                ]
+                .spacing(6),
+                text(demo::mask_content(&evidence.summary, app.demo_mode))
+                    .size(t.font_xs)
+                    .color(t.text_primary),
+            ]
+            .spacing(3);
+            for quote in evidence.verbatim_quotes.iter().take(4) {
+                block = block.push(quote_row(quote, app.demo_mode, t));
+            }
+            card = card.push(
+                container(block)
+                    .padding([6, 8])
+                    .style(theme::container_elevated(t)),
+            );
+        }
+        if !record.number_audit.unverified.is_empty() {
+            card = card.push(
+                text(format!(
+                    "未验证数字：{}",
+                    record.number_audit.unverified.join("、")
+                ))
+                .size(t.font_xs)
+                .color(t.status_warn),
+            );
+        }
+    }
+    container(card)
+        .padding([6, 8])
+        .width(Length::Fill)
+        .style(theme::container_bubble_other(t))
+        .into()
 }
 
 fn composer<'a>(app: &'a MosuApp, t: DesignTokens) -> Element<'a, Message> {
