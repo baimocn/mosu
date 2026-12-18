@@ -11,12 +11,15 @@ use chrono::{Local, Utc};
 
 use mosu_agent::{
     AgentEngine, AgentEvent, AgentToolBox, ApiProtocol, AskOptions, CancellationHandle,
-    ContextBudget, ContextInput, DetectedModel, OpenAiAgentLlm, RunRecord, RunStatus, RunStore,
-    ScopeUpdateOutcome, ScopeUpdateRequest, StageModelRouting, StageModelSpec, assemble_context,
-    build_summary_with_revision, derive_scope_update, detect_models_from_endpoint,
-    prior_conclusions_stale,
+    ContextBudget, ContextInput, DetectedModel, LlmMessage, OpenAiAgentLlm, RunRecord, RunStatus,
+    RunStore, ScopeUpdateOutcome, ScopeUpdateRequest, StageModelRouting, StageModelSpec,
+    StepContext, StepFailure, StepOutcome, TaskExecutor, TaskSpec, assemble_context,
+    build_summary_with_revision, build_task, derive_scope_update, detect_models_from_endpoint,
+    execute_task, plan_task, prepare_resume, prior_conclusions_stale,
 };
-use mosu_ai::{AiStore, ExecutionEvent, ExecutionUpdate, Scope, TurnStatus};
+use mosu_ai::{
+    AiStore, ExecutionEvent, ExecutionUpdate, Scope, TaskRecord, TaskStatus, TurnStatus,
+};
 use mosu_analytics::{
     ExportFormat, ExportReport, ExportState, KeywordCount, OverviewStats, SentimentSummary,
     SessionRank, TimeDistribution, UserProfile, build_user_profile, export_messages,
@@ -954,6 +957,9 @@ pub struct AgentConversationRequest {
     /// True when the user changed the scope form since the previous turn; used to
     /// invalidate statistical conclusions derived under the old boundary.
     pub scope_changed: bool,
+    /// True when retrying a turn that owns a resumable task; resumes from the last
+    /// confirmable checkpoint instead of re-planning from scratch.
+    pub resume: bool,
 }
 
 /// Incremental Agent UI payload, separated from its durable execution identity.
@@ -962,6 +968,8 @@ pub enum AgentStreamEvent {
     TextDelta(String),
     ReasoningDelta(String),
     Progress(String),
+    /// A live snapshot of the durable task state (done / doing / to-do steps).
+    TaskProgress(Box<TaskRecord>),
     Completed(Box<Result<RunRecord, String>>),
 }
 
@@ -1095,7 +1103,8 @@ async fn run_agent_streaming(
     if question.is_empty() {
         return Err("请输入要分析的问题。".to_string());
     }
-    let store = AiStore::open(ai_db_path).map_err(|error| format!("打开会话存储失败: {error}"))?;
+    let mut store =
+        AiStore::open(ai_db_path).map_err(|error| format!("打开会话存储失败: {error}"))?;
     store
         .create_conversation(&request.conversation_id, "IM 管家连续会话")
         .map_err(|error| format!("创建会话失败: {error}"))?;
@@ -1246,55 +1255,92 @@ async fn run_agent_streaming(
     } else {
         StageModelRouting::single_model(&collect)
     };
-    let mut events = engine.subscribe_events();
-    let options = AskOptions {
-        history: context.history,
-        scope: Some(effective_scope.clone()),
-        model_routing: Some(routing),
-        cancellation: Some(cancellation),
-        persist: true,
-        source: "gui-conversation".to_string(),
-        ..AskOptions::default()
-    };
-    let ask = engine.ask(&question, options);
-    tokio::pin!(ask);
-    let result = loop {
-        tokio::select! {
-            result = &mut ask => break result.map_err(|error| format!("IM 管家分析失败: {error}")),
-            event = events.recv() => {
-                let Ok(event) = event else { continue };
-                let update = match event {
-                    AgentEvent::TextDelta { delta, .. } => {
-                        persist_execution(&store, request, &mut persistence_sequence, None, ExecutionEvent::AssistantText(delta.clone()))?;
-                        AgentStreamEvent::TextDelta(delta)
+    // Simple goals run directly (unchanged single ReAct turn). Goals that clearly
+    // decompose into several ordered parts get a durable multi-step task instead.
+    let task_plan = plan_task(&question);
+    let result: Result<RunRecord, String> = if task_plan.is_complex() {
+        run_task_turn(
+            engine,
+            &mut store,
+            request,
+            &effective_scope,
+            &data_revision,
+            context.history,
+            routing,
+            cancellation,
+            update_tx,
+        )
+        .await
+    } else {
+        let mut events = engine.subscribe_events();
+        let options = AskOptions {
+            history: context.history,
+            scope: Some(effective_scope.clone()),
+            model_routing: Some(routing),
+            cancellation: Some(cancellation),
+            persist: true,
+            source: "gui-conversation".to_string(),
+            ..AskOptions::default()
+        };
+        let ask = engine.ask(&question, options);
+        tokio::pin!(ask);
+        loop {
+            tokio::select! {
+                result = &mut ask => break result.map_err(|error| format!("IM 管家分析失败: {error}")),
+                event = events.recv() => {
+                    let Ok(event) = event else { continue };
+                    let update = match event {
+                        AgentEvent::TextDelta { delta, .. } => {
+                            persist_execution(&store, request, &mut persistence_sequence, None, ExecutionEvent::AssistantText(delta.clone()))?;
+                            AgentStreamEvent::TextDelta(delta)
+                        }
+                        AgentEvent::StepStarted { step_index, model, .. } =>
+                            AgentStreamEvent::Progress(format!("步骤 {} · 模型 {model}", step_index + 1)),
+                        AgentEvent::ToolExecuted { tool, ok, summary, .. } =>
+                            AgentStreamEvent::Progress(format!("工具 {tool} {}: {summary}", if ok { "完成" } else { "失败" })),
+                        AgentEvent::AuditCompleted { ok_to_proceed, unverified_numbers, relayed_numbers, .. } =>
+                            AgentStreamEvent::Progress(format!("数字审计 {} · 未验证 {} · 子代理回传 {}", if ok_to_proceed { "通过" } else { "拦截" }, unverified_numbers, relayed_numbers)),
+                        AgentEvent::ReasoningDelta { delta, .. } => AgentStreamEvent::ReasoningDelta(delta),
+                        AgentEvent::ContextCompacted { note, .. } => AgentStreamEvent::Progress(note),
+                        AgentEvent::RunFailed { error, .. } => AgentStreamEvent::Progress(format!("运行失败: {error}")),
+                        AgentEvent::RunCancelled { reason, .. } => AgentStreamEvent::Progress(format!("已停止: {reason}")),
+                        _ => continue,
+                    };
+                    if update_tx.send(AgentStreamUpdate::new(request, update)).is_err() {
+                        break Err("会话界面已关闭".to_string());
                     }
-                    AgentEvent::StepStarted { step_index, model, .. } =>
-                        AgentStreamEvent::Progress(format!("步骤 {} · 模型 {model}", step_index + 1)),
-                    AgentEvent::ToolExecuted { tool, ok, summary, .. } =>
-                        AgentStreamEvent::Progress(format!("工具 {tool} {}: {summary}", if ok { "完成" } else { "失败" })),
-                    AgentEvent::AuditCompleted { ok_to_proceed, unverified_numbers, relayed_numbers, .. } =>
-                        AgentStreamEvent::Progress(format!("数字审计 {} · 未验证 {} · 子代理回传 {}", if ok_to_proceed { "通过" } else { "拦截" }, unverified_numbers, relayed_numbers)),
-                    AgentEvent::ReasoningDelta { delta, .. } => AgentStreamEvent::ReasoningDelta(delta),
-                    AgentEvent::ContextCompacted { note, .. } => AgentStreamEvent::Progress(note),
-                    AgentEvent::RunFailed { error, .. } => AgentStreamEvent::Progress(format!("运行失败: {error}")),
-                    AgentEvent::RunCancelled { reason, .. } => AgentStreamEvent::Progress(format!("已停止: {reason}")),
-                    _ => continue,
-                };
-                if update_tx.send(AgentStreamUpdate::new(request, update)).is_err() {
-                    break Err("会话界面已关闭".to_string());
                 }
             }
         }
     };
-    match &result {
+    finalize_agent_turn(
+        &store,
+        request,
+        &mut persistence_sequence,
+        &result,
+        &data_revision,
+        update_tx,
+    )?;
+    result
+}
+
+/// Persists a turn's terminal snapshot, terminal event, context notices and refreshed
+/// summary. Shared by the single-turn and multi-step task paths so both reopen with
+/// exactly the text the UI showed.
+fn finalize_agent_turn(
+    store: &AiStore,
+    request: &AgentConversationRequest,
+    persistence_sequence: &mut u64,
+    result: &Result<RunRecord, String>,
+    data_revision: &str,
+    update_tx: &mpsc::UnboundedSender<AgentStreamUpdate>,
+) -> Result<(), String> {
+    match result {
         Ok(record) => {
-            // Non-streaming responses have no deltas, and the final UI answer may
-            // include an audit footnote. Snapshot every terminal state so stopped
-            // and failed turns reopen with exactly the text shown by the UI.
             persist_execution(
-                &store,
+                store,
                 request,
-                &mut persistence_sequence,
+                persistence_sequence,
                 Some(record.id.clone()),
                 ExecutionEvent::AssistantTextSnapshot(record.answer.clone()),
             )?;
@@ -1309,26 +1355,20 @@ async fn run_agent_streaming(
                 ),
             };
             persist_execution(
-                &store,
+                store,
                 request,
-                &mut persistence_sequence,
+                persistence_sequence,
                 Some(record.id.clone()),
                 terminal,
             )?;
-            // Durably attach this run's user-facing notices (e.g. budget
-            // degradation) to the turn so they survive completion and reload. This
-            // targets the *turn* (request.turn_id), not the run ID (`record.id`).
             if let Err(error) =
-                persist_turn_context_notices(&store, request, &record.id, &record.context_notices)
+                persist_turn_context_notices(store, request, &record.id, &record.context_notices)
             {
-                // Surface a persistence mismatch instead of silently dropping it, but
-                // keep the already-computed answer so the completed run is not lost.
                 let _ = update_tx.send(AgentStreamUpdate::new(
                     request,
                     AgentStreamEvent::Progress(error),
                 ));
             }
-            // Refresh the durable summary so the next turn can compress this one.
             if let Ok(all_turns) = store.list_turns(&request.conversation_id) {
                 let terminal_turns: Vec<mosu_ai::Turn> = all_turns
                     .into_iter()
@@ -1338,20 +1378,334 @@ async fn run_agent_streaming(
                     &request.conversation_id,
                     &terminal_turns,
                     Utc::now().timestamp_millis(),
-                    &data_revision,
+                    data_revision,
                 );
                 let _ = store.save_summary(&built);
             }
         }
         Err(error) => persist_execution(
-            &store,
+            store,
             request,
-            &mut persistence_sequence,
+            persistence_sequence,
             None,
             ExecutionEvent::Fail(error.clone()),
         )?,
     }
-    result
+    Ok(())
+}
+
+/// Runs one multi-step task turn (plan or resume), persisting task state after every
+/// step/checkpoint to `store`, then returns a RunRecord summarizing the terminal state.
+#[allow(clippy::too_many_arguments)]
+async fn run_task_turn(
+    engine: AgentEngine,
+    store: &mut AiStore,
+    request: &AgentConversationRequest,
+    effective_scope: &Scope,
+    data_revision: &str,
+    history: Vec<LlmMessage>,
+    routing: StageModelRouting,
+    cancellation: CancellationHandle,
+    update_tx: &mpsc::UnboundedSender<AgentStreamUpdate>,
+) -> Result<RunRecord, String> {
+    let now = Utc::now().timestamp_millis();
+
+    let mut task = if request.resume {
+        match store.get_task_by_turn(&request.conversation_id, &request.turn_id) {
+            Ok(Some(mut existing)) if existing.plan_source == mosu_ai::TaskPlanSource::Planned => {
+                let report = prepare_resume(
+                    &mut existing,
+                    effective_scope,
+                    data_revision,
+                    request.generation,
+                    now,
+                );
+                let _ = update_tx.send(AgentStreamUpdate::new(
+                    request,
+                    AgentStreamEvent::Progress(report.note.clone()),
+                ));
+                existing
+            }
+            _ => build_task(&TaskSpec {
+                id: request.turn_id.clone(),
+                conversation_id: request.conversation_id.clone(),
+                turn_id: request.turn_id.clone(),
+                generation: request.generation,
+                goal: request.question.clone(),
+                scope: effective_scope.clone(),
+                data_revision: data_revision.to_string(),
+                now_ms: now,
+            }),
+        }
+    } else {
+        build_task(&TaskSpec {
+            id: request.turn_id.clone(),
+            conversation_id: request.conversation_id.clone(),
+            turn_id: request.turn_id.clone(),
+            generation: request.generation,
+            goal: request.question.clone(),
+            scope: effective_scope.clone(),
+            data_revision: data_revision.to_string(),
+            now_ms: now,
+        })
+    };
+
+    let total_steps = task.steps.len();
+    let executor = GuiTaskExecutor {
+        engine: Arc::new(engine),
+        history,
+        routing: routing.clone(),
+        cancellation,
+        update_tx: update_tx.clone(),
+        request: request.clone(),
+        scope: effective_scope.clone(),
+        last_record: Arc::new(Mutex::new(None)),
+    };
+
+    let mut persist = {
+        let update_tx = update_tx.clone();
+        let request = request.clone();
+        move |task_snapshot: &TaskRecord| -> Result<(), String> {
+            store
+                .save_task(task_snapshot)
+                .map_err(|error| format!("保存任务状态失败: {error}"))?;
+            let line = task_progress_line(task_snapshot);
+            let _ = update_tx.send(AgentStreamUpdate::new(
+                &request,
+                AgentStreamEvent::TaskProgress(Box::new(task_snapshot.clone())),
+            ));
+            let _ = update_tx.send(AgentStreamUpdate::new(
+                &request,
+                AgentStreamEvent::Progress(line),
+            ));
+            Ok(())
+        }
+    };
+    let summary = execute_task(&mut task, &executor, &mut persist).await;
+    drop(persist);
+
+    let done = task
+        .steps
+        .iter()
+        .filter(|step| step.status == mosu_ai::TaskStepStatus::Done)
+        .count();
+    let last_record = executor
+        .last_record
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take());
+    let mut record =
+        last_record.unwrap_or_else(|| fallback_task_record(&request.question, routing.clone()));
+
+    let (status, mut text) = match summary.status {
+        TaskStatus::Completed => (
+            RunStatus::Completed,
+            summary
+                .delivery
+                .clone()
+                .unwrap_or_else(|| assemble_text(&task)),
+        ),
+        TaskStatus::Stopped => (
+            RunStatus::Cancelled,
+            format!(
+                "已停止：共 {total_steps} 步，已完成 {done} 步。可重试继续，已完成步骤不会重复执行。\n\n{}",
+                assemble_text(&task)
+            ),
+        ),
+        _ => (
+            RunStatus::Failed,
+            format!(
+                "本轮失败：共 {total_steps} 步，已完成 {done} 步。可重试从已完成边界继续。\n\n{}",
+                assemble_text(&task)
+            ),
+        ),
+    };
+    if text.trim().is_empty() {
+        text = summary
+            .error
+            .clone()
+            .unwrap_or_else(|| "任务未产生可交付结果".to_string());
+    }
+
+    record.id = format!("task-{}", request.turn_id);
+    record.question = request.question.clone();
+    record.raw_answer = text.clone();
+    record.answer = text;
+    record.status = status;
+    record.error = summary.error.clone();
+    record.context_notices = {
+        let mut notices = vec![format!(
+            "多步骤持续任务：共 {total_steps} 步，已完成 {done} 步{}",
+            if status == RunStatus::Completed {
+                "。"
+            } else {
+                "，可从已完成边界继续。"
+            }
+        )];
+        notices.extend(record.context_notices.clone());
+        notices
+    };
+    Ok(record)
+}
+
+fn task_progress_line(task: &TaskRecord) -> String {
+    let done = task
+        .steps
+        .iter()
+        .filter(|step| step.status == mosu_ai::TaskStepStatus::Done)
+        .count();
+    let doing = task
+        .steps
+        .iter()
+        .find(|step| step.status == mosu_ai::TaskStepStatus::Doing)
+        .map(|step| format!("第{}步「{}」", step.index + 1, step.title));
+    match doing {
+        Some(doing) => format!(
+            "任务进度：{done}/{} 步已完成，正在做 {doing}",
+            task.steps.len()
+        ),
+        None => format!("任务进度：{done}/{} 步已完成", task.steps.len()),
+    }
+}
+
+fn assemble_text(task: &TaskRecord) -> String {
+    let mut sections = Vec::new();
+    for step in &task.steps {
+        if step.status == mosu_ai::TaskStepStatus::Done && !step.result.trim().is_empty() {
+            sections.push(format!("### {}\n{}", step.title, step.result.trim()));
+        }
+    }
+    sections.join("\n\n")
+}
+
+fn fallback_task_record(question: &str, routing: StageModelRouting) -> RunRecord {
+    let now = Utc::now().timestamp_millis();
+    RunRecord {
+        id: format!("task-{now}"),
+        question: question.to_string(),
+        raw_answer: String::new(),
+        answer: String::new(),
+        status: RunStatus::Completed,
+        source: "gui-conversation-task".to_string(),
+        created_at_ms: now,
+        saved_at_ms: now,
+        elapsed_ms: 0,
+        model_routing: routing,
+        steps: Vec::new(),
+        evidence: Vec::new(),
+        primary_numbers: std::collections::BTreeSet::new(),
+        relay_numbers: std::collections::BTreeSet::new(),
+        branches: mosu_agent::BranchTree::default(),
+        settlement: mosu_agent::SettlementReport::default(),
+        number_audit: mosu_agent::NumberAuditReport::default(),
+        contract: mosu_agent::ContractReport::default(),
+        context_notices: Vec::new(),
+        error: None,
+    }
+}
+
+/// Executor that maps one task step onto a read-only [`AgentEngine::ask`] run. It
+/// forwards lightweight progress to the UI and stashes the latest RunRecord so the
+/// task can return an accurate terminal snapshot.
+struct GuiTaskExecutor {
+    engine: Arc<AgentEngine>,
+    history: Vec<LlmMessage>,
+    routing: StageModelRouting,
+    cancellation: CancellationHandle,
+    update_tx: mpsc::UnboundedSender<AgentStreamUpdate>,
+    request: AgentConversationRequest,
+    scope: Scope,
+    last_record: Arc<Mutex<Option<RunRecord>>>,
+}
+
+#[async_trait::async_trait]
+impl TaskExecutor for GuiTaskExecutor {
+    async fn execute_step(&self, ctx: StepContext) -> Result<StepOutcome, StepFailure> {
+        let engine = self.engine.clone();
+        let mut events = engine.subscribe_events();
+        let update_tx = self.update_tx.clone();
+        let request = self.request.clone();
+        let forwarder = tokio::spawn(async move {
+            while let Ok(event) = events.recv().await {
+                let line = match event {
+                    AgentEvent::StepStarted {
+                        step_index, model, ..
+                    } => {
+                        format!("步骤 {} · 模型 {model}", step_index + 1)
+                    }
+                    AgentEvent::ToolExecuted {
+                        tool, ok, summary, ..
+                    } => {
+                        format!(
+                            "工具 {tool} {}: {summary}",
+                            if ok { "完成" } else { "失败" }
+                        )
+                    }
+                    AgentEvent::ContextCompacted { note, .. } => note,
+                    AgentEvent::RunFailed { error, .. } => format!("运行失败: {error}"),
+                    AgentEvent::RunCancelled { reason, .. } => format!("已停止: {reason}"),
+                    _ => continue,
+                };
+                let _ = update_tx.send(AgentStreamUpdate::new(
+                    &request,
+                    AgentStreamEvent::Progress(line),
+                ));
+            }
+        });
+
+        let question = build_step_question(&ctx);
+        let options = AskOptions {
+            history: self.history.clone(),
+            scope: Some(self.scope.clone()),
+            model_routing: Some(self.routing.clone()),
+            cancellation: Some(self.cancellation.clone()),
+            persist: true,
+            source: "gui-conversation".to_string(),
+            ..AskOptions::default()
+        };
+        let result = engine.ask(&question, options).await;
+        forwarder.abort();
+
+        match result {
+            Ok(record) => {
+                if let Ok(mut slot) = self.last_record.lock() {
+                    *slot = Some(record.clone());
+                }
+                match record.status {
+                    RunStatus::Completed => Ok(StepOutcome {
+                        answer: record.answer.clone(),
+                        evidence_ids: record.evidence.iter().map(|item| item.id.clone()).collect(),
+                        run_id: Some(record.id.clone()),
+                        notices: record.context_notices.clone(),
+                    }),
+                    RunStatus::Cancelled => Err(StepFailure::cancelled(
+                        record
+                            .error
+                            .clone()
+                            .unwrap_or_else(|| "用户停止".to_string()),
+                    )),
+                    RunStatus::Failed => Err(StepFailure::failed(
+                        record
+                            .error
+                            .clone()
+                            .unwrap_or_else(|| "步骤执行失败".to_string()),
+                    )),
+                }
+            }
+            Err(error) => Err(StepFailure::failed(format!("步骤执行失败: {error}"))),
+        }
+    }
+}
+
+fn build_step_question(ctx: &StepContext) -> String {
+    let mut question = String::new();
+    question.push_str(&format!("（任务目标：{}）\n", ctx.goal.trim()));
+    question.push_str(ctx.step.question.trim());
+    if !ctx.prior_summary.trim().is_empty() {
+        question.push_str("\n\n前序步骤已核实的结果（仅作线索，结论仍需基于证据核对，不得直接复述为已验证事实）：\n");
+        question.push_str(ctx.prior_summary.trim());
+    }
+    question
 }
 
 #[cfg(test)]
@@ -1396,6 +1750,7 @@ mod conversation_persistence_tests {
             question: "合成问题".to_string(),
             scope: Scope::default(),
             scope_changed: false,
+            resume: false,
         };
         store
             .create_conversation(&request.conversation_id, "合成会话")
@@ -1481,6 +1836,7 @@ mod conversation_persistence_tests {
             question: "合成问题".to_string(),
             scope: Scope::default(),
             scope_changed: false,
+            resume: false,
         };
         // The run ID deliberately differs from the turn ID: the regression used to key
         // the notice write on `record.id` (run ID) instead of `request.turn_id`.

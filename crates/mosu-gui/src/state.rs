@@ -584,6 +584,8 @@ pub struct MosuApp {
     pub agent_legacy_runs_open: bool,
     pub agent_legacy_record: Option<Box<RunRecord>>,
     pub agent_active_turn: Option<(String, u64)>,
+    /// Latest durable multi-step task for the active turn (done / doing / to-do).
+    pub agent_active_task: Option<mosu_ai::TaskRecord>,
     pub agent_executions: HashMap<String, (String, u64, CancellationHandle)>,
     pub sql_input: String,
     pub sql_result: Option<SqlQueryResult>,
@@ -882,6 +884,16 @@ impl MosuApp {
         let agent_scope_end_input = scope_end_date(agent_scope.end_at_ms);
         let agent_recovery_status = (recovered_turns > 0)
             .then(|| format!("已恢复 {recovered_turns} 个中断轮次，可在消息流中手动重试"));
+        // Populate the durable task backing the most recent turn so the done / doing /
+        // to-do card is visible immediately after a restart, not only after an action.
+        let initial_active_task = agent_turns.last().and_then(|turn| {
+            AiStore::open(&ai_db_path).ok().and_then(|store| {
+                store
+                    .get_task_by_turn(&agent_conversation_id, &turn.id)
+                    .ok()
+                    .flatten()
+            })
+        });
 
         let mut app = Self {
             windows: HashMap::new(),
@@ -977,6 +989,7 @@ impl MosuApp {
             agent_legacy_runs_open: false,
             agent_legacy_record: None,
             agent_active_turn: None,
+            agent_active_task: initial_active_task,
             agent_executions: HashMap::new(),
             sql_input: "SELECT source, COUNT(*) AS msg_count FROM unified_messages GROUP BY source ORDER BY msg_count DESC".to_string(),
             sql_result: None,
@@ -1880,6 +1893,11 @@ impl MosuApp {
                     AgentStreamEvent::Progress(progress) if is_current => {
                         self.agent_stream_status = Some(progress)
                     }
+                    AgentStreamEvent::TaskProgress(task) => {
+                        if is_current {
+                            self.agent_active_task = Some(*task);
+                        }
+                    }
                     AgentStreamEvent::Completed(result) => {
                         self.agent_executions.remove(&update.conversation_id);
                         if is_current {
@@ -2656,6 +2674,7 @@ impl MosuApp {
             .find(|turn| !turn.assistant_text.is_empty())
             .map(|turn| turn.assistant_text.clone())
             .unwrap_or_default();
+        self.refresh_agent_task();
     }
 
     fn prepare_new_agent_turn(&mut self) -> Result<AgentConversationRequest, String> {
@@ -2682,6 +2701,7 @@ impl MosuApp {
         self.agent_question.clear();
         self.agent_draft_content = iced::widget::text_editor::Content::new();
         self.agent_turns.push(turn.clone());
+        self.agent_active_task = None;
         if let Ok(conversations) = store.list_conversations() {
             self.agent_conversations = conversations;
         }
@@ -2693,6 +2713,7 @@ impl MosuApp {
             question,
             scope: self.current_agent_scope(),
             scope_changed,
+            resume: false,
         })
     }
 
@@ -2714,6 +2735,12 @@ impl MosuApp {
             .retry_turn(&self.agent_conversation_id, turn_id, turn.generation)
             .map_err(|error| format!("重试保存失败：{error}"))?;
         let scope_changed = std::mem::take(&mut self.agent_scope_changed_since_turn);
+        let resume = store
+            .get_task_by_turn(&self.agent_conversation_id, &turn.id)
+            .ok()
+            .flatten()
+            .map(|task| task.status.is_resumable())
+            .unwrap_or(false);
         Ok(AgentConversationRequest {
             conversation_id: self.agent_conversation_id.clone(),
             turn_id: turn.id,
@@ -2721,6 +2748,7 @@ impl MosuApp {
             question: retried.user_text,
             scope: self.current_agent_scope(),
             scope_changed,
+            resume,
         })
     }
 
@@ -2793,6 +2821,27 @@ impl MosuApp {
                 .unwrap_or_default();
             self.agent_conversations = store.list_conversations().unwrap_or_default();
         }
+        self.refresh_agent_task();
+    }
+
+    /// Loads the durable task (if any) backing the active or most recent turn so the
+    /// done / doing / to-do state survives reopening and session switches.
+    fn refresh_agent_task(&mut self) {
+        let turn_id = self
+            .agent_active_turn
+            .as_ref()
+            .map(|(turn_id, _)| turn_id.clone())
+            .or_else(|| self.agent_turns.last().map(|turn| turn.id.clone()));
+        let Some(turn_id) = turn_id else {
+            self.agent_active_task = None;
+            return;
+        };
+        self.agent_active_task = AiStore::open(self.ai_db_path()).ok().and_then(|store| {
+            store
+                .get_task_by_turn(&self.agent_conversation_id, &turn_id)
+                .ok()
+                .flatten()
+        });
     }
 
     fn reset_agent_scope_inputs(&mut self) {
@@ -4535,6 +4584,61 @@ mod conversation_state_tests {
         );
         assert_eq!(reopened.agent_scope_start_input, "2026-12-18");
         assert_eq!(reopened.agent_scope_end_input, "2026-12-18");
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn reopened_app_recovers_running_task_to_resumable_interrupted() {
+        let home = temporary_home("crash-task");
+        let db = home.join("index.db");
+        let runs = home.join("runs");
+        // Seed a state left by a process killed mid-execution: an in-progress turn
+        // and a task still marked Running with one done step and one in flight.
+        {
+            let store = AiStore::open(home.join("ai.db")).unwrap();
+            store.create_conversation("conv", "崩溃会话").unwrap();
+            store.create_turn("conv", "turn", "统计并总结").unwrap();
+            let mut task = mosu_agent::build_task(&mosu_agent::TaskSpec {
+                id: "turn".to_string(),
+                conversation_id: "conv".to_string(),
+                turn_id: "turn".to_string(),
+                generation: 0,
+                goal: "统计消息量；分析高频词并给出结论".to_string(),
+                scope: Scope::default(),
+                data_revision: "r".to_string(),
+                now_ms: 1,
+            });
+            task.status = mosu_ai::TaskStatus::Running;
+            task.steps[0].status = mosu_ai::TaskStepStatus::Done;
+            task.steps[1].status = mosu_ai::TaskStepStatus::Doing;
+            store.save_task(&task).unwrap();
+        }
+
+        // Startup recovery (inside with_paths) must flip both turn and task so the
+        // GUI shows the task as resumable rather than rebuilding it from scratch.
+        let mut app = MosuApp::with_paths(db, runs);
+        assert!(
+            app.agent_turns
+                .iter()
+                .all(|turn| turn.status == TurnStatus::Interrupted)
+        );
+        assert_eq!(
+            app.agent_active_task
+                .as_ref()
+                .expect("task should load")
+                .status,
+            mosu_ai::TaskStatus::Interrupted
+        );
+        {
+            let task = app.agent_active_task.as_ref().unwrap();
+            assert!(task.status.is_resumable());
+            assert_eq!(task.steps[0].status, mosu_ai::TaskStepStatus::Done);
+        }
+        // The exact GUI retry gate must select the resume path (not a rebuild), which
+        // was the blocking defect when the task stayed `Running` after a crash.
+        let request = app.prepare_agent_retry("turn").expect("retry request");
+        assert!(request.resume, "GUI must resume the recovered task");
+        assert_eq!(request.generation, 1);
         std::fs::remove_dir_all(home).unwrap();
     }
 }

@@ -14,7 +14,8 @@ pub mod store;
 pub use store::{
     ActionAuditRecord, AiStore, Conversation, ConversationSummary, ExecutionEvent,
     ExecutionOutcome, ExecutionUpdate, MemoryCandidate, Scope, StoreError, SummaryEntry,
-    SummaryFacet, Turn, TurnStatus,
+    SummaryFacet, TaskCheckpoint, TaskPlanSource, TaskRecord, TaskStatus, TaskStep, TaskStepKind,
+    TaskStepStatus, Turn, TurnStatus,
 };
 
 /// Supported wire protocols.

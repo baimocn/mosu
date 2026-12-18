@@ -2,7 +2,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use mosu_ai::{
-    AiStore, ExecutionEvent, ExecutionOutcome, ExecutionUpdate, Scope, StoreError, TurnStatus,
+    AiStore, ExecutionEvent, ExecutionOutcome, ExecutionUpdate, Scope, StoreError, TaskPlanSource,
+    TaskRecord, TaskStatus, TaskStep, TaskStepKind, TaskStepStatus, TurnStatus,
 };
 use rusqlite::Connection;
 
@@ -479,5 +480,249 @@ fn v2_schema_gains_context_notices_and_data_revision_columns() {
     assert_eq!(
         store.get_summary("c").unwrap().unwrap().data_revision,
         "__invalidated__"
+    );
+}
+
+fn sample_task(id: &str, conversation_id: &str) -> TaskRecord {
+    let now = 1_000_i64;
+    TaskRecord {
+        id: id.to_string(),
+        conversation_id: conversation_id.to_string(),
+        turn_id: id.to_string(),
+        generation: 0,
+        goal: "先统计再总结".to_string(),
+        status: TaskStatus::Running,
+        plan_source: TaskPlanSource::Planned,
+        steps: vec![
+            TaskStep {
+                id: format!("{id}-0"),
+                index: 0,
+                kind: TaskStepKind::Work,
+                title: "统计".to_string(),
+                question: "统计消息量".to_string(),
+                status: TaskStepStatus::Done,
+                evidence_ids: vec!["ev-1".to_string()],
+                result: "共 10 条".to_string(),
+                run_id: Some("run-1".to_string()),
+                error: None,
+                started_at_ms: Some(now),
+                finished_at_ms: Some(now + 1),
+            },
+            TaskStep {
+                id: format!("{id}-1"),
+                index: 1,
+                kind: TaskStepKind::Synthesis,
+                title: "总结".to_string(),
+                question: "总结".to_string(),
+                status: TaskStepStatus::Todo,
+                evidence_ids: Vec::new(),
+                result: String::new(),
+                run_id: None,
+                error: None,
+                started_at_ms: None,
+                finished_at_ms: None,
+            },
+        ],
+        checkpoints: Vec::new(),
+        delivery: None,
+        error: None,
+        base_scope: Scope::default(),
+        base_data_revision: "10:1:10:100".to_string(),
+        created_at_ms: now,
+        updated_at_ms: now,
+    }
+}
+
+#[test]
+fn tasks_persist_across_reopen_and_are_scoped_per_conversation() {
+    let path = TestDb::new("tasks_roundtrip");
+    {
+        let store = AiStore::open(&path.0).unwrap();
+        store.create_conversation("c1", "会话一").unwrap();
+        store.create_conversation("c2", "会话二").unwrap();
+        store.save_task(&sample_task("turn-a", "c1")).unwrap();
+        store.save_task(&sample_task("turn-b", "c2")).unwrap();
+    }
+
+    // Reopen: task rows survive and are isolated by conversation.
+    let store = AiStore::open(&path.0).unwrap();
+    let c1 = store.list_tasks("c1").unwrap();
+    assert_eq!(c1.len(), 1);
+    assert_eq!(c1[0].id, "turn-a");
+    assert_eq!(c1[0].steps.len(), 2);
+    assert_eq!(c1[0].steps[0].status, TaskStepStatus::Done);
+    assert_eq!(c1[0].steps[0].result, "共 10 条");
+    assert_eq!(store.list_tasks("c2").unwrap().len(), 1);
+    assert!(store.get_task_by_turn("c1", "turn-b").unwrap().is_none());
+
+    // Upsert by id updates in place rather than duplicating.
+    let mut updated = c1[0].clone();
+    updated.status = TaskStatus::Completed;
+    updated.delivery = Some("已完成".to_string());
+    store.save_task(&updated).unwrap();
+    let reloaded = store.get_task("turn-a").unwrap().unwrap();
+    assert_eq!(reloaded.status, TaskStatus::Completed);
+    assert_eq!(reloaded.delivery.as_deref(), Some("已完成"));
+    assert_eq!(store.list_tasks("c1").unwrap().len(), 1);
+}
+
+#[test]
+fn v2_schema_migrates_to_tasks_table_and_accepts_task_writes() {
+    let path = TestDb::new("migrate_tasks");
+    {
+        let conn = Connection::open(&path.0).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE conversations (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL,
+                scope_json TEXT NOT NULL,
+                draft TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE turns (
+                id TEXT PRIMARY KEY,
+                conversation_id TEXT NOT NULL,
+                sequence INTEGER NOT NULL,
+                user_text TEXT NOT NULL,
+                assistant_text TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL,
+                run_id TEXT,
+                generation INTEGER NOT NULL DEFAULT 0,
+                error TEXT,
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL,
+                UNIQUE(conversation_id, sequence)
+            );
+            CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                through_sequence INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL,
+                summary_json TEXT NOT NULL
+            );
+            INSERT INTO conversations(id, title, created_at_ms, updated_at_ms, scope_json, draft)
+                VALUES ('c', '旧会话', 1, 1, '{}', '');
+            PRAGMA user_version = 2;
+            "#,
+        )
+        .unwrap();
+    }
+
+    let store = AiStore::open(&path.0).unwrap();
+    // The additive migration must create the tasks table without touching old rows.
+    assert!(store.list_tasks("c").unwrap().is_empty());
+    store.save_task(&sample_task("turn-x", "c")).unwrap();
+    assert_eq!(store.list_tasks("c").unwrap().len(), 1);
+    assert_eq!(
+        store.get_task("turn-x").unwrap().unwrap().goal,
+        "先统计再总结"
+    );
+}
+
+/// A task left `Running` by a killed process: step 0 done (with a durable
+/// checkpoint), step 1 in flight (`Doing`), step 2 untouched.
+fn crashed_running_task(id: &str, conversation_id: &str) -> TaskRecord {
+    let now = 5_000_i64;
+    let mut task = sample_task(id, conversation_id);
+    task.status = TaskStatus::Running;
+    task.steps[1].status = TaskStepStatus::Doing;
+    task.steps[1].started_at_ms = Some(now);
+    task.steps.push(TaskStep {
+        id: format!("{id}-2"),
+        index: 2,
+        kind: TaskStepKind::Work,
+        title: "待做".to_string(),
+        question: "待做步骤".to_string(),
+        status: TaskStepStatus::Todo,
+        evidence_ids: Vec::new(),
+        result: String::new(),
+        run_id: None,
+        error: None,
+        started_at_ms: None,
+        finished_at_ms: None,
+    });
+    task.checkpoints = vec![mosu_ai::TaskCheckpoint {
+        id: format!("{id}-cp0"),
+        after_step_index: 0,
+        completed_step_ids: vec![format!("{id}-0")],
+        evidence_ids: vec!["ev-1".to_string()],
+        scope: Scope::default(),
+        data_revision: "10:1:10:100".to_string(),
+        note: "第 1 步已完成".to_string(),
+        created_at_ms: now,
+    }];
+    task
+}
+
+#[test]
+fn explicit_startup_recovery_converts_running_task_to_interrupted_and_preserves_boundary() {
+    let path = TestDb::new("recover_running_task");
+    {
+        let store = AiStore::open(&path.0).unwrap();
+        store.create_conversation("c", "崩溃恢复").unwrap();
+        store.create_turn("c", "turn", "多步目标").unwrap();
+        store.save_task(&crashed_running_task("turn", "c")).unwrap();
+    }
+
+    // A plain reopen (no explicit startup recovery) must NOT touch the running task,
+    // so read-only maintenance cannot interrupt a genuinely active execution.
+    {
+        let store = AiStore::open(&path.0).unwrap();
+        assert_eq!(
+            store.get_task("turn").unwrap().unwrap().status,
+            TaskStatus::Running
+        );
+    }
+
+    let store = AiStore::open(&path.0).unwrap();
+    assert_eq!(store.recover_interrupted().unwrap(), 1);
+
+    let recovered = store.get_task("turn").unwrap().unwrap();
+    assert_eq!(recovered.status, TaskStatus::Interrupted);
+    assert!(recovered.status.is_resumable());
+    // Steps and the last checkpoint are preserved for prepare_resume; the in-flight
+    // Doing step is not reset here.
+    assert_eq!(recovered.steps[0].status, TaskStepStatus::Done);
+    assert_eq!(recovered.steps[0].result, "共 10 条");
+    assert_eq!(recovered.steps[1].status, TaskStepStatus::Doing);
+    assert_eq!(recovered.steps[2].status, TaskStepStatus::Todo);
+    assert_eq!(recovered.checkpoints.len(), 1);
+    assert_eq!(recovered.checkpoints[0].after_step_index, 0);
+
+    // The owning turn is interrupted too, so the GUI retry gate accepts it.
+    assert_eq!(
+        store.get_turn("turn").unwrap().unwrap().status,
+        TurnStatus::Interrupted
+    );
+
+    // Second recovery is idempotent and reports no further turns.
+    assert_eq!(store.recover_interrupted().unwrap(), 0);
+}
+
+#[test]
+fn second_connection_does_not_interrupt_active_task_without_explicit_recovery() {
+    let path = TestDb::new("two_connections_task");
+    let active = AiStore::open(&path.0).unwrap();
+    active.create_conversation("c", "双连接任务").unwrap();
+    active.create_turn("c", "turn", "仍在执行").unwrap();
+    active
+        .save_task(&crashed_running_task("turn", "c"))
+        .unwrap();
+
+    // Ordinary GUI maintenance opens another connection but never calls recovery.
+    let refresh = AiStore::open(&path.0).unwrap();
+    refresh
+        .add_memory_candidate("c", "合成记忆", "test")
+        .unwrap();
+    assert_eq!(refresh.list_memory_candidates(false).unwrap().len(), 1);
+
+    assert_eq!(
+        active.get_task("turn").unwrap().unwrap().status,
+        TaskStatus::Running
+    );
+    assert_eq!(
+        refresh.get_turn("turn").unwrap().unwrap().status,
+        TurnStatus::InProgress
     );
 }

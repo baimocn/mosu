@@ -13,6 +13,7 @@ pub mod models;
 pub mod runs;
 pub mod scope_update;
 pub mod summary;
+pub mod task;
 pub mod tools;
 pub mod tree;
 
@@ -50,6 +51,11 @@ pub use scope_update::{
 };
 pub use summary::{
     build_summary, build_summary_with_revision, find_turn_reference, recall_turn, render_summary,
+};
+pub use task::{
+    PlannedStep, ResumeReport, StepContext, StepFailure, StepFailureKind, StepOutcome,
+    TaskExecutor, TaskPlan, TaskRunSummary, TaskSpec, build_task, execute_task, plan_task,
+    prepare_resume,
 };
 pub use tools::{
     AgentToolBox, ChatStatsPayload, DbHealthReport, EvidenceItem, EvidenceScope, EvidenceSource,

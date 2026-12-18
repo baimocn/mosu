@@ -8,7 +8,7 @@ use iced::widget::{
     Column, Row, Space, button, column, container, row, scrollable, text, text_editor, text_input,
 };
 use iced::{Alignment, Element, Length};
-use mosu_ai::{Turn, TurnStatus};
+use mosu_ai::{TaskRecord, TaskStepStatus, Turn, TurnStatus};
 
 use crate::SourceFilter;
 use crate::backend::{AgentActionChannel, AgentActionMediaKind};
@@ -120,6 +120,9 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
     }
     for turn in &app.agent_turns {
         body = body.push(turn_view(turn, t));
+    }
+    if let Some(task) = &app.agent_active_task {
+        body = body.push(task_progress(task, t));
     }
     if let Some(error) = &app.agent_error {
         body = body.push(text(error).size(t.font_sm).color(t.status_err));
@@ -258,6 +261,59 @@ fn scope_bar<'a>(app: &'a MosuApp, t: DesignTokens) -> Element<'a, Message> {
     }
     container(card)
         .padding(10)
+        .style(theme::container_elevated(t))
+        .into()
+}
+
+fn task_progress<'a>(task: &'a TaskRecord, t: DesignTokens) -> Element<'a, Message> {
+    let total = task.steps.len();
+    let done = task
+        .steps
+        .iter()
+        .filter(|step| step.status == TaskStepStatus::Done)
+        .count();
+    let (label, color) = match task.status {
+        mosu_ai::TaskStatus::Completed => ("已完成", t.status_ok),
+        mosu_ai::TaskStatus::Running => ("进行中", t.status_warn),
+        mosu_ai::TaskStatus::Stopped => ("已停止，可重试继续", t.text_muted),
+        mosu_ai::TaskStatus::Interrupted => ("中断，可重试继续", t.status_warn),
+        mosu_ai::TaskStatus::Failed => ("失败，可重试继续", t.status_err),
+        mosu_ai::TaskStatus::Pending => ("待开始", t.text_muted),
+    };
+    let mut card = column![
+        row![
+            text("任务进度").size(t.font_sm).color(t.text_primary),
+            Space::with_width(Length::Fill),
+            text(format!("{done}/{total} 步"))
+                .size(t.font_xs)
+                .color(t.text_muted),
+            text(label).size(t.font_xs).color(color),
+        ]
+        .align_y(Alignment::Center)
+        .spacing(8),
+    ]
+    .spacing(5);
+    for step in &task.steps {
+        let (icon, scolor) = match step.status {
+            TaskStepStatus::Done => ("✔", t.status_ok),
+            TaskStepStatus::Doing => ("▶", t.status_warn),
+            TaskStepStatus::Failed => ("✖", t.status_err),
+            TaskStepStatus::Skipped => ("—", t.text_muted),
+            TaskStepStatus::Todo => ("○", t.text_muted),
+        };
+        card = card.push(
+            row![
+                text(icon).size(t.font_xs).color(scolor),
+                text(format!("{}. {}", step.index + 1, step.title))
+                    .size(t.font_xs)
+                    .color(t.text_secondary),
+            ]
+            .spacing(6),
+        );
+    }
+    container(card)
+        .padding(t.space_md)
+        .width(Length::Fill)
         .style(theme::container_elevated(t))
         .into()
 }

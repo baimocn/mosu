@@ -173,6 +173,156 @@ pub struct ConversationSummary {
     pub entries: Vec<SummaryEntry>,
 }
 
+/// Lifecycle of a persistent, multi-step analysis task. Distinct from a single
+/// ReAct run: one task can span several ordered steps and survive stop/failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatus {
+    Pending,
+    Running,
+    Stopped,
+    Failed,
+    Completed,
+    Interrupted,
+}
+
+impl TaskStatus {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Running => "running",
+            Self::Stopped => "stopped",
+            Self::Failed => "failed",
+            Self::Completed => "completed",
+            Self::Interrupted => "interrupted",
+        }
+    }
+
+    /// Terminal states can be resumed; `Pending`/`Running` are still owned by an executor.
+    #[must_use]
+    pub fn is_resumable(self) -> bool {
+        matches!(self, Self::Stopped | Self::Failed | Self::Interrupted)
+    }
+}
+
+impl std::str::FromStr for TaskStatus {
+    type Err = StoreError;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        match value {
+            "pending" => Ok(Self::Pending),
+            "running" => Ok(Self::Running),
+            "stopped" => Ok(Self::Stopped),
+            "failed" => Ok(Self::Failed),
+            "completed" => Ok(Self::Completed),
+            "interrupted" => Ok(Self::Interrupted),
+            other => Err(StoreError::InvalidInput(format!(
+                "unknown task status: {other}"
+            ))),
+        }
+    }
+}
+
+/// Per-step status surfaced as done / doing / to-do (and failure) to the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStepStatus {
+    Todo,
+    Doing,
+    Done,
+    Failed,
+    Skipped,
+}
+
+/// Whether a step does read-only work or composes the final deliverable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStepKind {
+    Work,
+    Synthesis,
+}
+
+/// How the plan was produced. `Simple` goals run directly without forced planning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskPlanSource {
+    Simple,
+    Planned,
+}
+
+/// One ordered unit of a task. `result`/`evidence_ids` are only populated after the
+/// step genuinely completed, so a done step is never fabricated.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskStep {
+    pub id: String,
+    pub index: i64,
+    pub kind: TaskStepKind,
+    pub title: String,
+    pub question: String,
+    pub status: TaskStepStatus,
+    #[serde(default)]
+    pub evidence_ids: Vec<String>,
+    #[serde(default)]
+    pub result: String,
+    #[serde(default)]
+    pub run_id: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub started_at_ms: Option<i64>,
+    #[serde(default)]
+    pub finished_at_ms: Option<i64>,
+}
+
+/// A confirmable resume boundary: the durable record that a specific set of steps
+/// completed under a specific scope and data revision. Resume only trusts done steps
+/// whose checkpoint still matches the current boundary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskCheckpoint {
+    pub id: String,
+    /// Index of the just-finished step, or `-1` for the plan baseline.
+    pub after_step_index: i64,
+    #[serde(default)]
+    pub completed_step_ids: Vec<String>,
+    #[serde(default)]
+    pub evidence_ids: Vec<String>,
+    pub scope: Scope,
+    #[serde(default)]
+    pub data_revision: String,
+    #[serde(default)]
+    pub note: String,
+    pub created_at_ms: i64,
+}
+
+/// Durable task state around one goal. Keyed by `id` (the owning turn ID) so a retry
+/// generation can resume the same task instead of starting over.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskRecord {
+    pub id: String,
+    pub conversation_id: String,
+    pub turn_id: String,
+    pub generation: u64,
+    pub goal: String,
+    pub status: TaskStatus,
+    pub plan_source: TaskPlanSource,
+    #[serde(default)]
+    pub steps: Vec<TaskStep>,
+    #[serde(default)]
+    pub checkpoints: Vec<TaskCheckpoint>,
+    #[serde(default)]
+    pub delivery: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+    /// Scope/revision the task was created under, used when no step checkpoint exists yet.
+    #[serde(default)]
+    pub base_scope: Scope,
+    #[serde(default)]
+    pub base_data_revision: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
 /// One durable stream update. `event_id` makes transport retries idempotent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionUpdate {
@@ -203,7 +353,7 @@ pub enum ExecutionOutcome {
     TurnTerminal,
 }
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 const CONVERSATION_COLUMNS: &str = "id, title, created_at_ms, updated_at_ms, scope_json, draft";
 const TURN_COLUMNS: &str = "id, conversation_id, sequence, user_text, assistant_text, status, \
      run_id, generation, error, created_at_ms, updated_at_ms, context_notices";
@@ -292,6 +442,18 @@ impl AiStore {
                 data_revision TEXT NOT NULL DEFAULT '',
                 summary_json TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS tasks (
+                id TEXT PRIMARY KEY,
+                conversation_id TEXT NOT NULL,
+                turn_id TEXT NOT NULL,
+                generation INTEGER NOT NULL,
+                goal TEXT NOT NULL,
+                status TEXT NOT NULL,
+                updated_at_ms INTEGER NOT NULL,
+                task_json TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS tasks_conversation_order
+                ON tasks(conversation_id, updated_at_ms);
             "#,
         )?;
         // Additive migrations for databases created before these columns existed.
@@ -826,17 +988,115 @@ impl AiStore {
     }
 
     /// Explicit startup recovery: converts executions left active by a process
-    /// exit into durable interrupted turns. Opening another connection does not
-    /// call this, so read-only maintenance cannot interrupt an active execution.
-    /// Saved user/assistant text and retry generation remain available.
+    /// exit into durable interrupted turns *and* tasks. Opening another connection
+    /// does not call this, so read-only maintenance cannot interrupt an active
+    /// execution. Saved user/assistant text, steps, the last checkpoint and the retry
+    /// generation remain available; the in-flight (`Doing`) step is preserved here and
+    /// reset later by `prepare_resume`, so this only flips the owning lifecycle state.
+    ///
+    /// A task is only converted when it is still `Running`; terminal tasks are left
+    /// untouched. Both the status column and the embedded task JSON are updated in one
+    /// transaction so a resumed reload never sees a mismatched boundary.
     pub fn recover_interrupted(&self) -> Result<usize> {
-        self.conn
-            .execute(
-                "UPDATE turns SET status = 'interrupted', updated_at_ms = ?1 \
-                 WHERE status = 'in_progress'",
-                [now_ms()],
+        let now = now_ms();
+        let tx = self.conn.unchecked_transaction()?;
+        let recovered_turns = tx.execute(
+            "UPDATE turns SET status = 'interrupted', updated_at_ms = ?1 \
+             WHERE status = 'in_progress'",
+            [now],
+        )?;
+
+        // Snapshot the running rows first so the statement borrow is released before
+        // we mutate task JSON inside the same transaction.
+        let running: Vec<(String, String)> = {
+            let mut stmt =
+                tx.prepare("SELECT id, task_json FROM tasks WHERE status = 'running'")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        for (id, json) in running {
+            let mut task: TaskRecord = serde_json::from_str(&json)?;
+            if task.status != TaskStatus::Running {
+                continue;
+            }
+            task.status = TaskStatus::Interrupted;
+            task.updated_at_ms = now;
+            let updated_json = serde_json::to_string(&task)?;
+            tx.execute(
+                "UPDATE tasks SET status = 'interrupted', updated_at_ms = ?2, task_json = ?3 \
+                 WHERE id = ?1 AND status = 'running'",
+                params![id, now, updated_json],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(recovered_turns)
+    }
+
+    /// Persists (inserts or replaces) a task snapshot. Task progress is written after
+    /// every step/checkpoint so a crash loses at most the in-flight step.
+    pub fn save_task(&self, task: &TaskRecord) -> Result<()> {
+        let task_json = serde_json::to_string(task)?;
+        self.conn.execute(
+            "INSERT INTO tasks(id, conversation_id, turn_id, generation, goal, status, updated_at_ms, task_json) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+             ON CONFLICT(id) DO UPDATE SET conversation_id = ?2, turn_id = ?3, generation = ?4, \
+             goal = ?5, status = ?6, updated_at_ms = ?7, task_json = ?8",
+            params![
+                task.id,
+                task.conversation_id,
+                task.turn_id,
+                i64::try_from(task.generation).unwrap_or(i64::MAX),
+                task.goal,
+                task.status.as_str(),
+                task.updated_at_ms,
+                task_json
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_task(&self, id: &str) -> Result<Option<TaskRecord>> {
+        let json = self
+            .conn
+            .query_row("SELECT task_json FROM tasks WHERE id = ?1", [id], |row| {
+                row.get::<_, String>(0)
+            })
+            .optional()?;
+        json.map(|json| serde_json::from_str(&json).map_err(StoreError::from))
+            .transpose()
+    }
+
+    pub fn get_task_by_turn(
+        &self,
+        conversation_id: &str,
+        turn_id: &str,
+    ) -> Result<Option<TaskRecord>> {
+        let json = self
+            .conn
+            .query_row(
+                "SELECT task_json FROM tasks WHERE conversation_id = ?1 AND turn_id = ?2 \
+                 ORDER BY updated_at_ms DESC LIMIT 1",
+                params![conversation_id, turn_id],
+                |row| row.get::<_, String>(0),
             )
-            .map_err(StoreError::from)
+            .optional()?;
+        json.map(|json| serde_json::from_str(&json).map_err(StoreError::from))
+            .transpose()
+    }
+
+    pub fn list_tasks(&self, conversation_id: &str) -> Result<Vec<TaskRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT task_json FROM tasks WHERE conversation_id = ?1 ORDER BY updated_at_ms, id",
+        )?;
+        let rows = stmt.query_map([conversation_id], |row| row.get::<_, String>(0))?;
+        let mut tasks = Vec::new();
+        for row in rows {
+            tasks.push(serde_json::from_str(&row?).map_err(StoreError::from)?);
+        }
+        Ok(tasks)
     }
 }
 
