@@ -130,7 +130,6 @@ impl BotService {
     /// 4. If validation fails, append the bad reply and feedback and retry up to `max_retries`.
     /// 5. Record the final `(query, reply)` pair in the `(conv_id, persona_id)` history bucket.
     pub async fn chat(&self, query: &str, conv_id: &str) -> Result<BotReply> {
-        let retrieved = self.retriever.retrieve(query, self.top_k);
         let key = bucket_key(conv_id, &self.persona.id);
 
         let prior_history = {
@@ -138,7 +137,29 @@ impl BotService {
             guard.get(&key).cloned().unwrap_or_default()
         };
 
-        let mut messages = self.build_messages(query, &retrieved, &prior_history);
+        let result = self.draft(query, &prior_history).await?;
+        {
+            let mut guard = self.history.lock().await;
+            let bucket = guard.entry(key).or_default();
+            bucket.push(ChatMessage::user(query));
+            bucket.push(ChatMessage::assistant(result.reply.clone()));
+            let max_msgs = self.history_limit.saturating_mul(2);
+            if max_msgs == 0 {
+                bucket.clear();
+            } else if bucket.len() > max_msgs {
+                let drop_count = bucket.len() - max_msgs;
+                bucket.drain(0..drop_count);
+            }
+        }
+
+        Ok(result)
+    }
+
+    /// Generate and check a candidate without recording it as spoken. Channels that
+    /// require delivery confirmation supply only their previously accepted turns.
+    pub async fn draft(&self, query: &str, history: &[ChatMessage]) -> Result<BotReply> {
+        let retrieved = self.retriever.retrieve(query, self.top_k);
+        let mut messages = self.build_messages(query, &retrieved, history);
 
         let mut reply = String::new();
         let mut passed = false;
@@ -159,20 +180,6 @@ impl BotService {
             if attempt < self.max_retries {
                 messages.push(ChatMessage::assistant(reply.clone()));
                 messages.push(ChatMessage::user(check.feedback));
-            }
-        }
-
-        {
-            let mut guard = self.history.lock().await;
-            let bucket = guard.entry(key).or_default();
-            bucket.push(ChatMessage::user(query));
-            bucket.push(ChatMessage::assistant(reply.clone()));
-            let max_msgs = self.history_limit.saturating_mul(2);
-            if max_msgs == 0 {
-                bucket.clear();
-            } else if bucket.len() > max_msgs {
-                let drop_count = bucket.len() - max_msgs;
-                bucket.drain(0..drop_count);
             }
         }
 

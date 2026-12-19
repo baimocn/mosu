@@ -1,0 +1,17 @@
+[Unit]
+Description=Mosu personal WeChat replies (preview by default)
+ConditionPathExists=%h/.mosu/agent-wechat/config.json
+ConditionPathExists=%h/.mosu/agent-wechat/token
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/mosu-cli wechat agent run
+Restart=on-failure
+RestartSec=20s
+TimeoutStopSec=10s
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=default.target

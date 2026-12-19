@@ -13,6 +13,10 @@ use crate::theme::{self, DesignTokens};
 /// Renders the Digital Twin Bot & Channel management view.
 #[must_use]
 pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
+    iced::widget::responsive(move |size| channel_body(app, t, size.width < 820.0)).into()
+}
+
+fn channel_body(app: &MosuApp, t: DesignTokens, compact: bool) -> Element<'_, Message> {
     let isolation_banner = container(
         row![
             container(text("权限隔离").size(t.font_xs))
@@ -22,7 +26,7 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
                     t.brand_qq,
                     t.radius_pill,
                 )),
-            text("数字分身仅使用个人风格语料与外接通道，与 IM 管家全库分析严格隔离，绝不向外部泄露隐私聊天记录。")
+            text("个人微信仅将放行的消息和近期对话交给所选模型。分身不调用 IM 管家的全库检索或执行工具。")
                 .size(t.font_xs)
                 .color(t.text_secondary),
         ]
@@ -43,6 +47,32 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
             .style(theme::button_primary(t))
             .on_press(Message::BuildCloneProfile)
     };
+    let session = text_input("会话 ID", &app.clone_session_id)
+        .on_input(Message::CloneSessionChanged)
+        .padding(8)
+        .size(t.font_sm)
+        .style(theme::text_input_style(t))
+        .width(Length::Fill);
+    let start = text_input("开始 YYYY-MM-DD", &app.clone_start_date)
+        .on_input(Message::CloneStartChanged)
+        .padding(8)
+        .size(t.font_sm)
+        .style(theme::text_input_style(t));
+    let end = text_input("结束 YYYY-MM-DD", &app.clone_end_date)
+        .on_input(Message::CloneEndChanged)
+        .padding(8)
+        .size(t.font_sm)
+        .style(theme::text_input_style(t));
+    let fields: Element<'_, Message> = if compact {
+        column![session, row![start, end].spacing(t.space_sm), clone_button]
+            .spacing(t.space_sm)
+            .into()
+    } else {
+        row![session, start, end, clone_button]
+            .spacing(t.space_sm)
+            .align_y(Alignment::Center)
+            .into()
+    };
     let mut clone_col = column![
         text("克隆自己 · 全局基础人设 + 会话级自画像")
             .size(t.font_md)
@@ -50,27 +80,7 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
         text("对所选会话与日期范围内的双方文本做分批提炼；开始前请确认隐私范围。图片、文件、语音不会被发送。")
             .size(t.font_xs)
             .color(t.text_muted),
-        row![
-            text_input("会话 ID", &app.clone_session_id)
-                .on_input(Message::CloneSessionChanged)
-                .padding(8)
-                .size(t.font_sm)
-                .style(theme::text_input_style(t))
-                .width(Length::Fill),
-            text_input("开始 YYYY-MM-DD", &app.clone_start_date)
-                .on_input(Message::CloneStartChanged)
-                .padding(8)
-                .size(t.font_sm)
-                .style(theme::text_input_style(t)),
-            text_input("结束 YYYY-MM-DD", &app.clone_end_date)
-                .on_input(Message::CloneEndChanged)
-                .padding(8)
-                .size(t.font_sm)
-                .style(theme::text_input_style(t)),
-            clone_button,
-        ]
-        .spacing(t.space_sm)
-        .align_y(Alignment::Center),
+        fields,
     ]
     .spacing(t.space_sm);
     if let Some(error) = &app.clone_error {
@@ -345,19 +355,113 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
     .padding(t.space_md)
     .style(theme::container_card(t));
 
-    let body = column![
-        isolation_banner,
-        clone_card,
-        row![
+    let personal = personal_wechat_card(app, t);
+    let body = if compact {
+        column![
+            isolation_banner,
+            personal,
             bot_card,
-            column![ilink_card, dispatch_card]
-                .spacing(t.space_md)
-                .width(Length::Fixed(360.0)),
+            clone_card,
+            ilink_card,
+            dispatch_card
         ]
-        .spacing(t.space_md),
-    ]
+    } else {
+        let channels = column![personal, ilink_card, dispatch_card]
+            .spacing(t.space_md)
+            .width(Length::Fixed(360.0));
+        column![
+            isolation_banner,
+            clone_card,
+            row![bot_card, channels].spacing(t.space_md)
+        ]
+    }
     .spacing(t.space_md)
     .width(Length::Fill);
 
     scrollable(body).height(Length::Fill).into()
+}
+
+fn personal_wechat_card(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
+    let status = app.personal_wechat.as_ref();
+    let (label, color) = match status {
+        Err(_) => ("读取失败", t.status_err),
+        Ok(s) if s.paused => ("已暂停", t.status_warn),
+        Ok(s) if !s.running => ("未运行", t.text_muted),
+        Ok(s) if s.fault.is_some() => ("等待处理", t.status_warn),
+        Ok(s) if s.sending => ("自动发送中", t.status_warn),
+        Ok(_) => ("仅预演", t.status_ok),
+    };
+    let mut content = column![
+        row![
+            text("个人微信 · Agent WeChat")
+                .size(t.font_md)
+                .color(t.text_primary)
+                .width(Length::Fill),
+            text(label).size(t.font_xs).color(color),
+        ]
+        .align_y(Alignment::Center),
+        text("指定好友私聊 · 指定群聊仅在单独 @ 我时回复")
+            .size(t.font_xs)
+            .color(t.text_secondary),
+    ]
+    .spacing(t.space_sm);
+
+    let mut actions = row![
+        button(text("刷新").size(t.font_xs))
+            .padding([6, 12])
+            .style(theme::button_secondary(t))
+            .on_press(Message::RefreshPersonalWechat)
+    ]
+    .spacing(t.space_sm);
+    match status {
+        Ok(s) => {
+            if s.updated_at > 0 {
+                content = content
+                    .push(
+                        text(format!(
+                            "{} 位好友 · {} 个群 · 预演 {} · 微信接受 {}",
+                            s.direct_count, s.group_count, s.previews, s.accepted
+                        ))
+                        .size(t.font_xs)
+                        .color(t.text_secondary),
+                    )
+                    .push(
+                        text(format!("跳过 {} · 拦截或失败 {}", s.skipped, s.declined))
+                            .size(t.font_xs)
+                            .color(t.text_muted),
+                    );
+            } else {
+                content = content.push(
+                    text("首次配置请运行 mosu-cli wechat agent init")
+                        .size(t.font_xs)
+                        .color(t.text_muted),
+                );
+            }
+            if let Some(fault) = s.fault {
+                content = content.push(text(fault.label()).size(t.font_xs).color(t.status_warn));
+            }
+            if s.running || s.paused {
+                let action = match (s.paused, s.sending, s.running) {
+                    (false, _, _) => "暂停处理",
+                    (true, _, false) => "解除暂停",
+                    (true, true, true) => "恢复自动发送",
+                    (true, false, true) => "恢复预演",
+                };
+                actions = actions.push(
+                    button(text(action).size(t.font_xs))
+                        .padding([6, 12])
+                        .style(theme::button_secondary(t))
+                        .on_press(Message::PausePersonalWechat(!s.paused)),
+                );
+            }
+        }
+        Err(error) => {
+            content = content.push(text(error.label()).size(t.font_xs).color(t.status_err))
+        }
+    }
+    container(content.push(actions))
+        .width(Length::Fill)
+        .padding(t.space_md)
+        .style(theme::container_card(t))
+        .into()
 }

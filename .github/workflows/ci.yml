@@ -49,6 +49,8 @@ jobs:
         run: cargo test --workspace --locked
       - name: Build release binaries
         run: cargo build --release --locked -p mosu-gui -p mosu-cli
+      - name: Verify personal WeChat channel with local fixtures
+        run: python3 packaging/linux/verify-agent-wechat.py target/release/mosu-cli
       - name: Verify native X11 input methods
         run: bash packaging/linux/verify-ime-x11.sh target/release/mosu-gui "$RUNNER_TEMP/ime-evidence"
       - name: Package and verify installation

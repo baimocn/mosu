@@ -24,7 +24,7 @@ use mosu_analytics::{
 use mosu_bot::{
     BotReply, CheckResult, Persona, StyleChecker, StyleRetriever, load_corpus_from_str,
 };
-use mosu_channels::{is_alive, redact_secrets};
+use mosu_channels::{agent_wechat, is_alive, redact_secrets};
 use mosu_index::{IndexStore, ReadOnlySqlSandbox, SqlQueryResult};
 use mosu_model::{
     MediaKind, Message as ChatMessage, MessageKind, Moment, MomentComment, SearchQuery,
@@ -441,6 +441,8 @@ pub enum Message {
     BuildCloneProfile,
     CloneProfileReady(Result<backend::CloneProfileReport, String>),
     RefreshChannelStatus,
+    RefreshPersonalWechat,
+    PausePersonalWechat(bool),
 
     // Data Center view (WeChat & QQ NT onboarding)
     WeChatKeyChanged(String),
@@ -641,6 +643,7 @@ pub struct MosuApp {
     pub clone_profile: Option<backend::CloneProfileReport>,
     pub clone_loading: bool,
     pub clone_error: Option<String>,
+    pub personal_wechat: agent_wechat::Outcome<agent_wechat::Status>,
     pub ilink_alive: bool,
     pub ilink_heartbeat_path: String,
     pub dispatch_state: String,
@@ -1052,6 +1055,7 @@ impl MosuApp {
             clone_profile: None,
             clone_loading: false,
             clone_error: None,
+            personal_wechat: agent_wechat::status(&default_mosu_home().join("agent-wechat")),
             ilink_alive,
             ilink_heartbeat_path: ilink_hb.display().to_string(),
             dispatch_state: "Idle".to_string(),
@@ -1158,6 +1162,17 @@ impl MosuApp {
             window::close_events().map(Message::WindowClosed),
             window::resize_events().map(|(id, size)| Message::WindowResized { id, size }),
             iced::event::listen_with(MosuApp::on_event),
+            if self.active_tab == NavTab::BotChannel
+                || self
+                    .windows
+                    .values()
+                    .any(|kind| *kind == WindowKind::CloneTwin)
+            {
+                iced::time::every(std::time::Duration::from_secs(5))
+                    .map(|_| Message::RefreshPersonalWechat)
+            } else {
+                iced::Subscription::none()
+            },
         ])
     }
 
@@ -2346,6 +2361,15 @@ impl MosuApp {
                         self.clone_error = Some(error);
                     }
                 }
+            }
+            Message::RefreshPersonalWechat => {
+                self.personal_wechat =
+                    agent_wechat::status(&default_mosu_home().join("agent-wechat"));
+            }
+            Message::PausePersonalWechat(paused) => {
+                let dir = default_mosu_home().join("agent-wechat");
+                self.personal_wechat =
+                    agent_wechat::set_paused(&dir, paused).and_then(|_| agent_wechat::status(&dir));
             }
             Message::RefreshChannelStatus => {
                 let hb = PathBuf::from(&self.ilink_heartbeat_path);
