@@ -13,4 +13,4 @@ CI 分别在 Ubuntu 24.04、Windows 2022、macOS 15 Apple Silicon 和 macOS 15 I
 
 各包包含 CLI、BUILD-INFO 和 SHA-256 校验文件。run-preview 脚本默认在包旁建立样例目录，已有 MOSU_HOME 环境变量时尊重该变量。
 
-Windows 程序尚无 Authenticode 签名。macOS 包使用临时签名，尚未进行 Apple Developer ID 签名与公证。系统可能提示来源未验证。请从项目 Release 下载并核对校验值。发布说明记录每次 CI 结果及已知限制，不能仅凭同一套源代码宣称三端已完成人工验收。
+Windows x64 的 C 运行库静态链接，并在打包时检查可执行文件的依赖。Windows 程序尚无 Authenticode 签名。macOS 包使用临时签名，尚未进行 Apple Developer ID 签名与公证。系统可能提示来源未验证。请从项目 Release 下载并核对校验值。发布说明记录每次 CI 结果及已知限制，不能仅凭同一套源代码宣称三端已完成人工验收。

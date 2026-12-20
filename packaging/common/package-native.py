@@ -41,6 +41,13 @@ with tempfile.TemporaryDirectory(prefix='mosu-package-') as temp:
     shutil.copy2(repo/'crates/mosu-gui/assets/lucide/LICENSE',stage/'LICENSE.lucide')
     (stage/'BUILD-INFO.txt').write_text(f'version={version}\ncommit={commit}\ntarget={os_name}-{arch}\n',encoding='utf-8')
     if os_name == 'windows':
+        from windows_imports import imports
+        records=[]
+        for binary in ('mosu-gui.exe','mosu-cli.exe'):
+            dependencies=imports(stage/binary)
+            assert not any(d.lower().startswith(('vcruntime','msvcp140')) for d in dependencies), 'Visual C runtime was not linked statically'
+            records.append(binary+'\n'+'\n'.join(dependencies)+'\n')
+        (stage/'DEPENDENCIES.txt').write_text('\n'.join(records),encoding='utf-8')
         for item in ('Install.ps1','run-preview.cmd'):
             shutil.copy2(repo/'packaging/windows'/item,stage/item)
         images=[(n,(repo/f'crates/mosu-gui/assets/mosu-{n}.png').read_bytes()) for n in (16,32,48,64,128,256)]

@@ -2624,6 +2624,8 @@ mod conversation_state_tests {
             store.get_conversation(&first).unwrap().unwrap().draft,
             "中文草稿"
         );
+        drop(store);
+        drop(_reopened);
         std::fs::remove_dir_all(home).unwrap();
     }
 
@@ -2913,6 +2915,8 @@ mod conversation_state_tests {
 
         // Rendering with the drawer open must not panic.
         std::mem::drop(crate::views::agent::view(&app, app.theme_mode.tokens()));
+        drop(store);
+        drop(app);
         std::fs::remove_dir_all(home).unwrap();
     }
 

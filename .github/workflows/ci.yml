@@ -93,12 +93,15 @@ jobs:
         include:
           - os: windows-2022
             platform: windows-x86_64
+            cargo_jobs: 4
             executable: .exe
           - os: macos-15
             platform: macos-aarch64
+            cargo_jobs: 2
             executable: ''
           - os: macos-15-intel
             platform: macos-x86_64
+            cargo_jobs: 4
             executable: ''
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
@@ -106,7 +109,7 @@ jobs:
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
-      CARGO_BUILD_JOBS: '2'
+      CARGO_BUILD_JOBS: ${{ matrix.cargo_jobs }}
       MACOSX_DEPLOYMENT_TARGET: '13.0'
     defaults:
       run:
@@ -150,8 +153,13 @@ jobs:
                   gui = root/'Mosu.app/Contents/MacOS/mosu-gui'
                   gui.chmod(0o755)
                   (root/'mosu-cli').chmod(0o755)
+                  subprocess.run(['codesign','--verify','--deep','--strict',str(root/'Mosu.app')],check=True)
               else:
-                  gui = root/'mosu-gui.exe'
+                  destination=Path(folder)/'installed'
+                  subprocess.run(['powershell','-NoProfile','-ExecutionPolicy','Bypass','-File',str(root/'Install.ps1'),'-Destination',str(destination)],check=True)
+                  versions, = destination.iterdir()
+                  gui = versions/'mosu-gui.exe'
+                  assert gui.read_bytes() == (root/'mosu-gui.exe').read_bytes()
               cli = root/('mosu-cli.exe' if sys.platform=='win32' else 'mosu-cli')
               subprocess.run([str(cli),'--version'],check=True)
               subprocess.run([sys.executable,'packaging/common/verify-native.py',str(gui),'dist/package-startup'],check=True)
