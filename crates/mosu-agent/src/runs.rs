@@ -178,15 +178,21 @@ pub fn make_run_id() -> String {
 /// Resolves the default runs directory (`$MOSU_HOME/runs` or `~/.mosu/runs`).
 #[must_use]
 pub fn default_runs_dir() -> PathBuf {
-    if let Ok(home) = std::env::var("MOSU_HOME")
-        && !home.trim().is_empty()
-    {
-        return PathBuf::from(home).join("runs");
+    runs_dir_from(
+        std::env::var("MOSU_HOME").ok().as_deref(),
+        std::env::var("HOME").ok().as_deref(),
+        std::env::var("USERPROFILE").ok().as_deref(),
+    )
+}
+
+fn runs_dir_from(override_dir: Option<&str>, home: Option<&str>, profile: Option<&str>) -> PathBuf {
+    if let Some(root) = override_dir.filter(|s| !s.trim().is_empty()) {
+        return PathBuf::from(root.trim()).join("runs");
     }
-    if let Ok(home) = std::env::var("HOME")
-        && !home.trim().is_empty()
-    {
-        return PathBuf::from(home).join(".mosu").join("runs");
+    for candidate in [home, profile].into_iter().flatten() {
+        if !candidate.trim().is_empty() {
+            return PathBuf::from(candidate.trim()).join(".mosu").join("runs");
+        }
     }
     std::env::temp_dir().join(".mosu").join("runs")
 }
@@ -389,4 +395,20 @@ impl RunStore {
 
 fn clip_chars(text: &str, max_chars: usize) -> String {
     text.chars().take(max_chars).collect()
+}
+
+#[test]
+fn runs_persist_under_windows_profile_when_home_is_absent() {
+    assert_eq!(
+        runs_dir_from(None, None, Some("C:/Users/测试")),
+        PathBuf::from("C:/Users/测试").join(".mosu/runs")
+    );
+    assert_eq!(
+        runs_dir_from(Some("custom"), Some("home"), Some("profile")),
+        PathBuf::from("custom/runs")
+    );
+    assert_eq!(
+        runs_dir_from(Some(" "), Some(""), Some("profile")),
+        PathBuf::from("profile/.mosu/runs")
+    );
 }

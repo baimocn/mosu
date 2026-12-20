@@ -6,6 +6,8 @@
 
 ---
 
+[三端发行与验证范围](docs/cross-platform-release.md)记录 Windows、macOS 与 Linux 的安装方式和限制。
+
 ## 核心特性
 
 - **双源只读解密（微信 + QQ NT）**
