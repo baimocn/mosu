@@ -8,9 +8,11 @@
 use std::path::Path;
 use std::sync::Mutex;
 
+use mosu_ai::Scope;
 use mosu_analytics::{
     AnalyticsEngine, ContactProfile, OverviewStats, SessionRank, TimeDistribution, UserProfile,
-    build_contact_profile, build_user_profile,
+    build_contact_profile, build_user_profile, extract_keywords, overview_from_messages,
+    time_distribution_from_messages, top_sessions_from_messages,
 };
 use mosu_index::{ReadOnlySqlSandbox, SchemaDescription, SqlQueryResult};
 use mosu_model::{Message, MessageKind, MosuError, Result, SourceKind};
@@ -264,6 +266,230 @@ impl AgentToolBox {
                 }),
             },
         ]
+    }
+
+    /// Tool surface for a continuous conversation. Scope is supplied by the caller,
+    /// never by the model, so SQL, global diagnostics and delegation cannot widen it.
+    #[must_use]
+    pub fn conversation_tool_definitions(scope: &Scope) -> Vec<ToolDefinition> {
+        let mut tools = Self::tool_definitions()
+            .into_iter()
+            .filter(|tool| {
+                matches!(
+                    tool.name.as_str(),
+                    "search_messages"
+                        | "list_sessions"
+                        | "chat_stats"
+                        | "user_profile"
+                        | "contact_profile"
+                )
+            })
+            .collect::<Vec<_>>();
+        tools.retain(|tool| tool.name != "contact_profile" || scope.session_id.is_some());
+        for tool in &mut tools {
+            if let Some(properties) = tool
+                .parameters
+                .get_mut("properties")
+                .and_then(Value::as_object_mut)
+            {
+                properties.remove("session_id");
+                properties.remove("source");
+            }
+            if let Some(required) = tool
+                .parameters
+                .get_mut("required")
+                .and_then(Value::as_array_mut)
+            {
+                required.retain(|name| name != "session_id" && name != "source");
+            }
+            tool.description
+                .push_str(" 数据来源、会话和时间范围由当前 Scope 强制限定，工具参数不能更改。");
+        }
+        tools
+    }
+
+    /// Executes only the fixed-scope structured tool surface used by conversations.
+    pub fn execute_conversation_tool(
+        &self,
+        name: &str,
+        args: &Value,
+        scope: &Scope,
+    ) -> Result<EvidenceItem> {
+        if scope.session_id.is_some() != scope.source.is_some() {
+            return Err(MosuError::InvalidArgument(
+                "conversation Scope requires source and session_id together".to_string(),
+            ));
+        }
+        if matches!((scope.start_at_ms, scope.end_at_ms), (Some(start), Some(end)) if end < start) {
+            return Err(MosuError::InvalidArgument(
+                "invalid Scope time range".to_string(),
+            ));
+        }
+        for forbidden in [
+            "sql",
+            "goals",
+            "session_id",
+            "source",
+            "start_at_ms",
+            "end_at_ms",
+        ] {
+            if args.get(forbidden).is_some() {
+                return Err(MosuError::InvalidArgument(format!(
+                    "conversation tool argument `{forbidden}` cannot override Scope"
+                )));
+            }
+        }
+        let limit = args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .map_or(20, |value| (value as usize).clamp(1, 100));
+        match name {
+            "search_messages" => self
+                .scoped_search(
+                    args.get("keyword").and_then(Value::as_str).unwrap_or(""),
+                    scope,
+                    limit,
+                )
+                .map(|(_, evidence)| evidence),
+            "list_sessions" => self.list_sessions_scoped(scope, limit.min(200)),
+            "chat_stats" => self.chat_stats_scoped(scope),
+            "user_profile" => self.user_profile_scoped(scope, (limit * 250).clamp(1, 50_000)),
+            "contact_profile" => self.contact_profile_scoped(scope, (limit * 250).clamp(1, 50_000)),
+            other => Err(MosuError::Unsupported(format!(
+                "tool `{other}` is not available inside a conversation Scope"
+            ))),
+        }
+    }
+
+    fn scoped_search(
+        &self,
+        keyword: &str,
+        scope: &Scope,
+        limit: usize,
+    ) -> Result<(Vec<VerbatimQuote>, EvidenceItem)> {
+        let sb = self.lock_sandbox()?;
+        let mut clauses = Vec::new();
+        let keyword = keyword.trim();
+        if !keyword.is_empty() {
+            clauses.push(format!(
+                "(content LIKE '%{0}%' OR sender_name LIKE '%{0}%')",
+                escape_sql_literal(keyword)
+            ));
+        }
+        append_scope_clauses(scope, &mut clauses);
+        let where_sql = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", clauses.join(" AND "))
+        };
+        let sql = format!(
+            "SELECT source, id, session_id, sender_name, is_self, timestamp_ms, content \
+             FROM unified_messages {where_sql} ORDER BY timestamp_ms DESC LIMIT {limit}"
+        );
+        let result = sb.execute_readonly_sql(&sql, limit)?;
+        let quotes = result
+            .rows
+            .iter()
+            .filter(|row| row.len() >= 7)
+            .map(|row| VerbatimQuote {
+                source: parse_source_str(row[0].as_str().unwrap_or("wechat")),
+                message_id: row[1].as_str().unwrap_or("").to_string(),
+                session_id: row[2].as_str().unwrap_or("").to_string(),
+                sender_name: row[3].as_str().unwrap_or("").to_string(),
+                is_self: row[4].as_i64().unwrap_or(0) != 0,
+                timestamp_ms: row[5].as_i64().unwrap_or(0),
+                content: row[6].as_str().unwrap_or("").to_string(),
+            })
+            .collect::<Vec<_>>();
+        let summary = format!("Scope 内检索命中 {} 条消息原文", quotes.len());
+        let data = serde_json::to_value(&quotes)?;
+        let evidence = EvidenceItem::new(
+            "search_messages",
+            summary,
+            EvidenceSource::Verbatim,
+            Some(scope_evidence(scope, "原文消息检索")),
+            data,
+            quotes.clone(),
+        );
+        Ok((quotes, evidence))
+    }
+
+    fn list_sessions_scoped(&self, scope: &Scope, limit: usize) -> Result<EvidenceItem> {
+        let sb = self.lock_sandbox()?;
+        let messages = fetch_scoped_messages(&sb, scope, 50_000)?;
+        let sessions = top_sessions_from_messages(&messages, limit);
+        let data = serde_json::to_value(&sessions)?;
+        Ok(EvidenceItem::new(
+            "list_sessions",
+            format!("Scope 内列出 {} 个活跃会话", sessions.len()),
+            EvidenceSource::DbComputed,
+            Some(scope_evidence(scope, "会话排行")),
+            data,
+            Vec::new(),
+        ))
+    }
+
+    fn chat_stats_scoped(&self, scope: &Scope) -> Result<EvidenceItem> {
+        let sb = self.lock_sandbox()?;
+        let messages = fetch_scoped_messages(&sb, scope, 100_000)?;
+        let payload = ChatStatsPayload {
+            overview: overview_from_messages(&messages),
+            top_sessions: top_sessions_from_messages(&messages, 10),
+            time_distribution: time_distribution_from_messages(&messages),
+            top_keywords: extract_keywords(
+                messages.iter().map(|message| message.content.as_str()),
+                20,
+            ),
+        };
+        let summary = format!(
+            "Scope 内统计：总消息 {} 条（本人 {} 条）、{} 个会话、{} 位联系人",
+            payload.overview.total_messages,
+            payload.overview.my_messages,
+            payload.overview.total_sessions,
+            payload.overview.total_contacts
+        );
+        let data = serde_json::to_value(&payload)?;
+        Ok(EvidenceItem::new(
+            "chat_stats",
+            summary,
+            EvidenceSource::DbComputed,
+            Some(scope_evidence(scope, "消息总量/活跃会话/时段分布/高频词")),
+            data,
+            Vec::new(),
+        ))
+    }
+
+    fn user_profile_scoped(&self, scope: &Scope, limit: usize) -> Result<EvidenceItem> {
+        let sb = self.lock_sandbox()?;
+        let messages = fetch_scoped_messages(&sb, scope, limit)?;
+        let profile = build_user_profile(&messages);
+        let data = serde_json::to_value(&profile)?;
+        Ok(EvidenceItem::new(
+            "user_profile",
+            format!("Scope 内本人画像采样 {} 条消息", profile.total_messages),
+            EvidenceSource::DbComputed,
+            Some(scope_evidence(scope, "本人画像")),
+            data,
+            Vec::new(),
+        ))
+    }
+
+    fn contact_profile_scoped(&self, scope: &Scope, limit: usize) -> Result<EvidenceItem> {
+        let session_id = scope.session_id.as_deref().ok_or_else(|| {
+            MosuError::InvalidArgument("contact_profile requires a session Scope".to_string())
+        })?;
+        let sb = self.lock_sandbox()?;
+        let messages = fetch_scoped_messages(&sb, scope, limit)?;
+        let profile = build_contact_profile(session_id, session_id, &messages);
+        let data = serde_json::to_value(&profile)?;
+        Ok(EvidenceItem::new(
+            "contact_profile",
+            format!("Scope 内联系人画像采样 {} 条消息", profile.total_messages),
+            EvidenceSource::DbComputed,
+            Some(scope_evidence(scope, "双边关系画像")),
+            data,
+            Vec::new(),
+        ))
     }
 
     /// Dispatches a tool call by name and JSON arguments, returning a structured [`EvidenceItem`].
@@ -736,6 +962,84 @@ impl AgentToolBox {
         );
         Ok((report, ev))
     }
+}
+
+fn append_scope_clauses(scope: &Scope, clauses: &mut Vec<String>) {
+    if let Some(source) = &scope.source {
+        clauses.push(format!("source = '{}'", escape_sql_literal(source)));
+    }
+    if let Some(session_id) = &scope.session_id {
+        clauses.push(format!("session_id = '{}'", escape_sql_literal(session_id)));
+    }
+    if let Some(start) = scope.start_at_ms {
+        clauses.push(format!("timestamp_ms >= {start}"));
+    }
+    if let Some(end) = scope.end_at_ms {
+        clauses.push(format!("timestamp_ms < {end}"));
+    }
+}
+
+fn scope_evidence(scope: &Scope, dimension: &str) -> EvidenceScope {
+    EvidenceScope {
+        target: scope.session_id.as_ref().map_or_else(
+            || "当前 Scope".to_string(),
+            |session| format!("会话 {session}"),
+        ),
+        time_range: Some(format!(
+            "{}..{}",
+            scope
+                .start_at_ms
+                .map_or_else(|| "-inf".to_string(), |value| value.to_string()),
+            scope
+                .end_at_ms
+                .map_or_else(|| "+inf".to_string(), |value| value.to_string()),
+        )),
+        dimension: dimension.to_string(),
+        source_filter: scope.source.as_deref().and_then(|source| {
+            parse_source_arg(Some(&Value::String(source.to_string())))
+                .ok()
+                .flatten()
+        }),
+    }
+}
+
+fn fetch_scoped_messages(
+    sb: &ReadOnlySqlSandbox,
+    scope: &Scope,
+    limit: usize,
+) -> Result<Vec<Message>> {
+    let mut clauses = Vec::new();
+    append_scope_clauses(scope, &mut clauses);
+    let where_sql = if clauses.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {}", clauses.join(" AND "))
+    };
+    let sql = format!(
+        "SELECT source, id, session_id, kind, timestamp_ms, is_self, sender_id, sender_name, content, raw_type \
+         FROM unified_messages {where_sql} ORDER BY timestamp_ms DESC LIMIT {limit}"
+    );
+    let result = sb.execute_readonly_sql(&sql, limit)?;
+    let mut messages = result
+        .rows
+        .iter()
+        .filter(|row| row.len() >= 10)
+        .map(|row| Message {
+            source: parse_source_str(row[0].as_str().unwrap_or("wechat")),
+            id: row[1].as_str().unwrap_or("").to_string(),
+            session_id: row[2].as_str().unwrap_or("").to_string(),
+            kind: parse_message_kind(row[3].as_str().unwrap_or("text")),
+            timestamp_ms: row[4].as_i64().unwrap_or(0),
+            is_self: row[5].as_i64().unwrap_or(0) != 0,
+            sender_id: row[6].as_str().unwrap_or("").to_string(),
+            sender_name: row[7].as_str().unwrap_or("").to_string(),
+            content: row[8].as_str().unwrap_or("").to_string(),
+            media: None,
+            raw_type: row[9].as_i64().unwrap_or(0) as i32,
+        })
+        .collect::<Vec<_>>();
+    messages.reverse();
+    Ok(messages)
 }
 
 fn query_single_u64(sb: &ReadOnlySqlSandbox, sql: &str) -> Result<u64> {

@@ -1,5 +1,6 @@
 //! Mosu CLI entrypoint (`clap` v4 derive) wiring all workspace crates.
 
+mod agent_wechat;
 mod commands;
 mod config;
 mod format;
@@ -244,7 +245,7 @@ pub enum Commands {
         action: BotCommands,
     },
 
-    /// WeChat iLink bot channel status.
+    /// WeChat iLink status and personal Agent WeChat channel.
     Wechat {
         #[command(subcommand)]
         action: WeChatCommands,
@@ -431,6 +432,11 @@ pub enum BotCommands {
 
 #[derive(Debug, Subcommand)]
 pub enum WeChatCommands {
+    /// Control the separate Agent WeChat personal account channel.
+    Agent {
+        #[command(subcommand)]
+        action: agent_wechat::Action,
+    },
     /// Inspect WeChat iLink bot heartbeat liveness and cursor persistence state.
     Status {
         /// Override WeChat bot state directory (defaults to `$MOSU_HOME/wechat_bot`).

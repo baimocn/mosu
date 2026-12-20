@@ -9,6 +9,7 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use chrono::Utc;
+use mosu_ai::Scope;
 use mosu_model::{MosuError, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -302,11 +303,16 @@ pub struct AskOptions {
     pub max_steps: usize,
     pub max_branch_steps: usize,
     pub history: Vec<LlmMessage>,
+    /// `Some` enables the structured, fixed-scope conversation tool surface.
+    pub scope: Option<Scope>,
     pub model_routing: Option<StageModelRouting>,
     pub cancellation: Option<CancellationHandle>,
     pub persist: bool,
     pub source: String,
     pub temperature: Option<f32>,
+    /// Model-window budget applied to the in-loop tool transcript and the
+    /// composition prompt. Unknown windows fall back to a conservative default.
+    pub context_budget: crate::context::ContextBudget,
 }
 
 impl Default for AskOptions {
@@ -315,11 +321,13 @@ impl Default for AskOptions {
             max_steps: 10,
             max_branch_steps: 4,
             history: Vec::new(),
+            scope: None,
             model_routing: None,
             cancellation: None,
             persist: true,
             source: "agent".to_string(),
             temperature: Some(0.2),
+            context_budget: crate::context::ContextBudget::default(),
         }
     }
 }
@@ -374,7 +382,8 @@ impl AgentEngine {
         request: LlmCompletionRequest,
         run_id: &str,
         stage: &str,
-    ) -> Result<LlmCompletionResponse> {
+        cancellation: Option<&CancellationHandle>,
+    ) -> Result<Option<LlmCompletionResponse>> {
         let (delta_tx, mut delta_rx) = mpsc::unbounded_channel();
         let events_tx = self.events_tx.clone();
         let run_id = run_id.to_string();
@@ -388,9 +397,22 @@ impl AgentEngine {
                 });
             }
         });
-        let result = llm.complete_stream(request, Some(delta_tx)).await;
+        let result = if let Some(cancellation) = cancellation {
+            let wait_for_cancellation = async {
+                while !cancellation.is_cancelled() {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = wait_for_cancellation => None,
+                result = llm.complete_stream(request, Some(delta_tx)) => Some(result?),
+            }
+        } else {
+            Some(llm.complete_stream(request, Some(delta_tx)).await?)
+        };
         let _ = forward.await;
-        result
+        Ok(result)
     }
 
     /// Returns a reference to the underlying read-only [`AgentToolBox`].
@@ -401,6 +423,49 @@ impl AgentEngine {
 
     fn emit(&self, event: AgentEvent) {
         let _ = self.events_tx.send(event);
+    }
+
+    /// Keeps the running ReAct transcript inside the model window. Only the bodies of
+    /// oversized tool results are rewritten (as complete, source-preserving evidence
+    /// references); the tool message, its `tool_call_id` and `name` stay in place so
+    /// the assistant `tool_calls` block is never left orphaned.
+    fn enforce_request_budget(
+        &self,
+        messages: &mut [LlmMessage],
+        tools: &[ToolDefinition],
+        run_id: &str,
+        window: usize,
+        output_reserve: usize,
+        notices: &mut Vec<String>,
+    ) -> Result<()> {
+        // `messages` already contains the system prompt, the current question and every
+        // accumulated tool result, so it is counted once here together with the tool
+        // schemas and the reserved output budget.
+        let fit = crate::context::fit_request_budget(messages, tools, window, output_reserve);
+        if !fit.compactions.is_empty() {
+            let items = fit.compactions.len();
+            let note = format!(
+                "工具结果较大，已按完整证据单元压缩 {items} 项；来源、摘要与证据编号已保留，完整数据可按证据编号检索后再取证。"
+            );
+            notices.push(note.clone());
+            self.emit(AgentEvent::ContextCompacted {
+                run_id: run_id.to_string(),
+                stage: "collect".to_string(),
+                items,
+                note,
+            });
+        }
+        // Re-check the *whole* request after compaction. If it still does not fit we
+        // must fail clearly rather than send an over-budget request.
+        if !fit.fits {
+            let note = format!(
+                "本轮请求超出模型上下文窗口（约 {} tokens，上限 {}）：已按完整证据单元压缩工具结果仍无法容纳，请缩小范围、减少证据或缩短问题后重试。",
+                fit.total_tokens, fit.window_tokens
+            );
+            notices.push(note.clone());
+            return Err(MosuError::InvalidArgument(note));
+        }
+        Ok(())
     }
 
     /// Runs an end-to-end IM butler Q&A turn:
@@ -433,7 +498,15 @@ impl AgentEngine {
         messages.extend(opts.history.iter().cloned());
         messages.push(LlmMessage::user(question));
 
-        let tools = AgentToolBox::tool_definitions();
+        let tools = opts.scope.as_ref().map_or_else(
+            AgentToolBox::tool_definitions,
+            AgentToolBox::conversation_tool_definitions,
+        );
+        let context_window = opts
+            .context_budget
+            .model_window_tokens
+            .unwrap_or(crate::context::DEFAULT_CONTEXT_WINDOW_TOKENS);
+        let mut context_notices: Vec<String> = Vec::new();
         let mut steps: Vec<AgentStep> = Vec::new();
         let mut tools_called: Vec<String> = Vec::new();
         let mut evidence: Vec<EvidenceItem> = Vec::new();
@@ -461,6 +534,27 @@ impl AgentEngine {
                 model: routing.collect.model.clone(),
             });
 
+            // Enforce the input budget before the call: system prompt, tool schemas,
+            // current question and every accumulated tool result all count. Oversized
+            // tool results are compacted as complete, source-preserving evidence units.
+            // If the request still cannot fit, fail clearly instead of sending it.
+            if let Err(err) = self.enforce_request_budget(
+                &mut messages,
+                &tools,
+                &run_id,
+                context_window,
+                opts.context_budget.output_reserve_tokens,
+                &mut context_notices,
+            ) {
+                status = RunStatus::Failed;
+                error_msg = Some(err.to_string());
+                self.emit(AgentEvent::RunFailed {
+                    run_id: run_id.clone(),
+                    error: err.to_string(),
+                });
+                break;
+            }
+
             let resp = match self
                 .complete_with_deltas(
                     self.collect_llm.clone(),
@@ -472,10 +566,20 @@ impl AgentEngine {
                     },
                     &run_id,
                     "collect",
+                    Some(&cancel),
                 )
                 .await
             {
-                Ok(r) => r,
+                Ok(Some(r)) => r,
+                Ok(None) => {
+                    status = RunStatus::Cancelled;
+                    error_msg = Some("任务已由用户取消".to_string());
+                    self.emit(AgentEvent::RunCancelled {
+                        run_id: run_id.clone(),
+                        reason: "cancelled during collection model request".to_string(),
+                    });
+                    break;
+                }
                 Err(err) => {
                     status = RunStatus::Failed;
                     error_msg = Some(err.to_string());
@@ -509,7 +613,7 @@ impl AgentEngine {
                 }
 
                 let t0 = Instant::now();
-                if tc.name == "delegate_tasks" {
+                if tc.name == "delegate_tasks" && opts.scope.is_none() {
                     let goals: Vec<String> = tc
                         .arguments
                         .get("goals")
@@ -563,7 +667,13 @@ impl AgentEngine {
                 }
 
                 tools_called.push(tc.name.clone());
-                match self.toolbox.execute_tool(&tc.name, &tc.arguments) {
+                match opts.scope.as_ref().map_or_else(
+                    || self.toolbox.execute_tool(&tc.name, &tc.arguments),
+                    |scope| {
+                        self.toolbox
+                            .execute_conversation_tool(&tc.name, &tc.arguments, scope)
+                    },
+                ) {
                     Ok(ev) => {
                         primary_numbers.extend(ev.numbers.iter().cloned());
                         let summary = ev.summary.clone();
@@ -639,35 +749,107 @@ impl AgentEngine {
             && let Some(write_spec) = &routing.write
             && !evidence.is_empty()
         {
-            let write_prompt = build_compose_prompt(question, &evidence, &branches);
-            match self
-                .complete_with_deltas(
-                    writer.clone(),
-                    LlmCompletionRequest {
-                        model: write_spec.model.clone(),
-                        messages: vec![
-                            LlmMessage::system(
-                                "你是独立成文审校模型，仅根据下方工具证据写最终结论，严禁编造证据之外的数字或原话。",
-                            ),
-                            LlmMessage::user(write_prompt),
-                        ],
-                        tools: Vec::new(),
-                        temperature: opts.temperature,
-                    },
-                    &run_id,
-                    "write",
-                )
-                .await
-            {
-                Ok(composed) if !composed.content.trim().is_empty() => {
-                    raw_answer = composed.content;
-                    routing.applied = true;
+            let write_system = "你是独立成文审校模型，仅根据下方工具证据写最终结论，严禁编造证据之外的数字或原话。";
+            let write_fixed = crate::context::estimate_text_tokens(write_system)
+                .saturating_add(opts.context_budget.output_reserve_tokens)
+                .saturating_add(256);
+            // Start from the assembled history and shrink it if needed so the write
+            // stage also respects the input budget. Oldest non-system messages are
+            // dropped first, keeping the authoritative Scope system message.
+            let mut write_history: Vec<LlmMessage> = opts.history.clone();
+            let mut dropped_history = false;
+            let mut compose_available = 0usize;
+            loop {
+                let history_tokens = crate::context::estimate_messages_tokens(&write_history);
+                let remaining = context_window
+                    .saturating_sub(write_fixed)
+                    .saturating_sub(history_tokens);
+                if remaining >= 256 {
+                    compose_available = remaining.saturating_sub(64);
+                    break;
                 }
-                Ok(_) => {
-                    routing.compose_error = Some("成文模型返回空内容，已回退取证模型草稿".into());
+                if let Some(pos) = (0..write_history.len())
+                    .find(|index| write_history[*index].role != LlmRole::System)
+                {
+                    write_history.remove(pos);
+                    dropped_history = true;
+                } else if write_history.len() > 1 {
+                    write_history.remove(0);
+                    dropped_history = true;
+                } else {
+                    break;
                 }
-                Err(err) => {
-                    routing.compose_error = Some(err.to_string());
+            }
+            if dropped_history {
+                let note =
+                    "成文阶段为控制输入预算，未纳入部分较早对话；如结论需要前文，请缩小范围后重试。"
+                        .to_string();
+                context_notices.push(note);
+            }
+            let (write_prompt, compose_omitted) =
+                build_compose_prompt(question, &evidence, &branches, compose_available);
+            if compose_omitted > 0 {
+                let note = format!(
+                    "成文阶段的证据较多，已按完整证据单元压缩 {compose_omitted} 项；来源与证据编号已保留，完整数据可按证据编号检索。"
+                );
+                context_notices.push(note.clone());
+                self.emit(AgentEvent::ContextCompacted {
+                    run_id: run_id.clone(),
+                    stage: "write".to_string(),
+                    items: compose_omitted,
+                    note,
+                });
+            }
+            let mut write_messages = vec![LlmMessage::system(write_system)];
+            // Preserve the authoritative Scope's system role instead of flattening
+            // trusted instructions and untrusted history into one user message.
+            write_messages.extend(write_history);
+            write_messages.push(LlmMessage::user(write_prompt));
+            let write_total = write_fixed
+                .saturating_add(crate::context::estimate_messages_tokens(&write_messages));
+            if write_total > context_window {
+                // Controlled degradation: keep the collect-stage draft instead of
+                // sending an over-budget composition request.
+                let note = format!(
+                    "成文阶段的上下文仍超出模型窗口（约 {write_total} tokens，上限 {context_window}），已回退取证模型草稿；请缩小范围或减少证据后重试。"
+                );
+                context_notices.push(note);
+                routing.compose_error = Some("成文阶段超预算，已回退取证草稿".into());
+            } else {
+                match self
+                    .complete_with_deltas(
+                        writer.clone(),
+                        LlmCompletionRequest {
+                            model: write_spec.model.clone(),
+                            messages: write_messages,
+                            tools: Vec::new(),
+                            temperature: opts.temperature,
+                        },
+                        &run_id,
+                        "write",
+                        Some(&cancel),
+                    )
+                    .await
+                {
+                    Ok(Some(composed)) if !composed.content.trim().is_empty() => {
+                        raw_answer = composed.content;
+                        routing.applied = true;
+                    }
+                    Ok(Some(_)) => {
+                        routing.compose_error =
+                            Some("成文模型返回空内容，已回退取证模型草稿".into());
+                    }
+                    Ok(None) => {
+                        status = RunStatus::Cancelled;
+                        error_msg = Some("任务已由用户取消".to_string());
+                        self.emit(AgentEvent::RunCancelled {
+                            run_id: run_id.clone(),
+                            reason: "cancelled during composition model request".to_string(),
+                        });
+                    }
+                    Err(err) => {
+                        routing.compose_error = Some(err.to_string());
+                    }
                 }
             }
         }
@@ -720,6 +902,7 @@ impl AgentEngine {
             settlement,
             number_audit,
             contract,
+            context_notices: context_notices.clone(),
             error: error_msg,
         };
 
@@ -800,16 +983,21 @@ impl AgentEngine {
                     break;
                 }
                 match self
-                    .collect_llm
-                    .complete(LlmCompletionRequest {
-                        model: model.to_string(),
-                        messages: sub_msgs.clone(),
-                        tools: sub_tools.clone(),
-                        temperature,
-                    })
+                    .complete_with_deltas(
+                        self.collect_llm.clone(),
+                        LlmCompletionRequest {
+                            model: model.to_string(),
+                            messages: sub_msgs.clone(),
+                            tools: sub_tools.clone(),
+                            temperature,
+                        },
+                        run_id,
+                        "branch",
+                        Some(cancel),
+                    )
                     .await
                 {
-                    Ok(resp) => {
+                    Ok(Some(resp)) => {
                         if resp.tool_calls.is_empty() {
                             branch_report = resp.content;
                             break;
@@ -837,6 +1025,11 @@ impl AgentEngine {
                                 }
                             }
                         }
+                    }
+                    Ok(None) => {
+                        branch_state = BranchState::Cancelled;
+                        branch_error = Some("cancelled".to_string());
+                        break;
                     }
                     Err(err) => {
                         branch_state = BranchState::Failed;
@@ -892,24 +1085,58 @@ fn build_compose_prompt(
     question: &str,
     evidence: &[EvidenceItem],
     branches: &BranchTree,
-) -> String {
+    budget_tokens: usize,
+) -> (String, usize) {
     let mut lines = Vec::new();
-    lines.push(format!("用户问题：{question}"));
-    lines.push("已采集工具证据：".to_string());
+    let mut used = 0_usize;
+    let mut omitted = 0_usize;
+    let push = |lines: &mut Vec<String>, used: &mut usize, line: String| {
+        *used = used.saturating_add(crate::context::estimate_text_tokens(&line));
+        lines.push(line);
+    };
+    push(&mut lines, &mut used, format!("当前用户问题：{question}"));
+    push(&mut lines, &mut used, "已采集工具证据：".to_string());
     for ev in evidence {
-        lines.push(format!(
+        let full = format!(
             "- [{} | {:?}] {}: {}",
             ev.tool, ev.source, ev.summary, ev.data
-        ));
-    }
-    if !branches.roots.is_empty() {
-        lines.push("子代理分支回报（经转述）：".to_string());
-        for b in &branches.roots {
-            lines.push(format!("- [{} | {}] {}", b.id, b.goal, b.report));
+        );
+        let compact = format!(
+            "- [{} | {:?}] {}（数据较大已按完整证据单元省略，可按证据编号 {} 检索后再取证）",
+            ev.tool, ev.source, ev.summary, ev.id
+        );
+        let full_tokens = crate::context::estimate_text_tokens(&full);
+        if used.saturating_add(full_tokens) <= budget_tokens {
+            push(&mut lines, &mut used, full);
+        } else {
+            omitted += 1;
+            push(&mut lines, &mut used, compact);
         }
     }
-    lines.push(
+    if !branches.roots.is_empty() {
+        push(
+            &mut lines,
+            &mut used,
+            "子代理分支回报（经转述）：".to_string(),
+        );
+        for b in &branches.roots {
+            let full = format!("- [{} | {}] {}", b.id, b.goal, b.report);
+            let compact = format!(
+                "- [{} | {}] （分支回报较长已省略，可按分支 {} 查看）",
+                b.id, b.goal, b.id
+            );
+            if used.saturating_add(crate::context::estimate_text_tokens(&full)) <= budget_tokens {
+                push(&mut lines, &mut used, full);
+            } else {
+                omitted += 1;
+                push(&mut lines, &mut used, compact);
+            }
+        }
+    }
+    push(
+        &mut lines,
+        &mut used,
         "请严格基于上述证据写出简洁、准确的中文回答，不得引入证据之外的统计数字。".to_string(),
     );
-    lines.join("\n")
+    (lines.join("\n"), omitted)
 }

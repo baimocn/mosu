@@ -4,6 +4,7 @@
 
 pub mod backend;
 pub mod demo;
+mod services;
 pub mod state;
 pub mod theme;
 pub mod views;
@@ -11,9 +12,10 @@ pub mod views;
 pub use state::{Message, MosuApp, NavTab, SourceFilter, WindowKind};
 pub use theme::{DesignTokens, ThemeMode, default_cjk_font, load_system_cjk_font_bytes};
 
-/// Launches the native Iced 0.14 desktop application.
+/// Launches the native Iced 0.14 desktop application with native IME support.
 pub fn run() -> iced::Result {
-    let mut app = iced::daemon(MosuApp::title, MosuApp::update, MosuApp::view)
+    let mut app = iced::daemon(MosuApp::boot, MosuApp::update, MosuApp::view)
+        .title(MosuApp::title)
         .theme(MosuApp::theme)
         .subscription(MosuApp::subscription)
         .default_font(default_cjk_font());
@@ -22,11 +24,12 @@ pub fn run() -> iced::Result {
         app = app.font(font_bytes);
     }
 
-    app.run_with(MosuApp::boot)
+    app.run()
 }
 
 #[cfg(test)]
 mod tests {
+    mod flows;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -34,8 +37,9 @@ mod tests {
     use mosu_agent::LANE_COLORS;
     use mosu_index::{IndexStore, ReadOnlySqlSandbox};
     use mosu_model::{
-        ChatDataSource, Contact, MediaRef, Message as ChatMessage, MessageKind, MessageQuery,
-        ResolvedMedia, Result, SearchHit, Session, SessionKind, SourceKind,
+        ChatDataSource, Contact, MediaKind, MediaRef, Message as ChatMessage, MessageKind,
+        MessageQuery, Moment, MomentComment, ResolvedMedia, Result, SearchHit, Session,
+        SessionKind, SourceKind,
     };
 
     use crate::demo;
@@ -43,6 +47,7 @@ mod tests {
         Message, MosuApp, NavTab, SourceFilter, WindowKind, build_sample_branch_tree,
         builtin_emoji_tokens, strip_builtin_emoji_tokens,
     };
+    use crate::state::{SessionKey, search::Event as SearchEvent};
     use crate::theme::{DesignTokens, ThemeMode, hex_color};
     use crate::views::agent::layout_branch_tree;
 
@@ -71,6 +76,22 @@ mod tests {
     impl Drop for TempWorkDir {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    // Drive real Iced tasks in tests without starting a display server or touching
+    // the system clipboard. Queued completions run through the same root reducer.
+    async fn dispatch(app: &mut MosuApp, message: Message) {
+        use futures_util::StreamExt;
+        let mut pending = vec![app.update(message)];
+        while let Some(task) = pending.pop() {
+            if let Some(mut stream) = iced_runtime::task::into_stream(task) {
+                while let Some(action) = stream.next().await {
+                    if let iced_runtime::Action::Output(message) = action {
+                        pending.push(app.update(message));
+                    }
+                }
+            }
         }
     }
 
@@ -112,6 +133,39 @@ mod tests {
                 mime_type: None,
                 bytes: Vec::new(),
             })
+        }
+    }
+
+    struct MomentSource(Vec<Moment>);
+
+    impl ChatDataSource for MomentSource {
+        fn source_kind(&self) -> SourceKind {
+            SourceKind::WeChat
+        }
+
+        fn list_sessions(&self) -> Result<Vec<Session>> {
+            Ok(Vec::new())
+        }
+
+        fn list_contacts(&self) -> Result<Vec<Contact>> {
+            Ok(Vec::new())
+        }
+
+        fn query_messages(&self, _query: &MessageQuery) -> Result<Vec<ChatMessage>> {
+            Ok(Vec::new())
+        }
+
+        fn resolve_media(&self, media: &MediaRef) -> Result<ResolvedMedia> {
+            Ok(ResolvedMedia {
+                kind: media.kind,
+                local_path: media.local_path.clone(),
+                mime_type: None,
+                bytes: Vec::new(),
+            })
+        }
+
+        fn list_moments(&self, _limit: usize, _offset: usize) -> Result<Vec<Moment>> {
+            Ok(self.0.clone())
         }
     }
 
@@ -233,6 +287,53 @@ mod tests {
         // Modulo wrap-around
         assert_eq!(light.lane_color(8), light.lane_color(0));
         assert_eq!(dark.lane_color(9), dark.lane_color(1));
+
+        // Text roles remain readable across the bespoke rail, hero and card
+        // surfaces in both themes.
+        let contrast = |a: iced::Color, b: iced::Color| {
+            let linear = |channel: f32| {
+                if channel <= 0.04045 {
+                    channel / 12.92
+                } else {
+                    ((channel + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            let luminance = |color: iced::Color| {
+                0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b)
+            };
+            let (hi, lo) = {
+                let l1 = luminance(a);
+                let l2 = luminance(b);
+                (l1.max(l2) + 0.05, l1.min(l2) + 0.05)
+            };
+            hi / lo
+        };
+        for tokens in [light, dark] {
+            assert!(contrast(tokens.text_primary, tokens.bg_card) >= 4.5);
+            assert!(contrast(tokens.text_muted, tokens.bg_card) >= 3.0);
+            assert!(contrast(tokens.text_on_rail, tokens.bg_rail) >= 4.5);
+            assert!(contrast(tokens.text_on_hero, tokens.bg_hero) >= 4.5);
+            assert!(contrast(iced::Color::WHITE, tokens.accent_action) >= 4.5);
+        }
+    }
+
+    #[test]
+    fn archive_counts_use_grouping_and_remain_exact() {
+        assert_eq!(crate::views::format_count(0), "0");
+        assert_eq!(crate::views::format_count(999), "999");
+        assert_eq!(crate::views::format_count(1_000), "1,000");
+        assert_eq!(crate::views::format_count(677_742), "677,742");
+        assert_eq!(crate::views::format_count(12_345_678), "12,345,678");
+    }
+
+    #[test]
+    fn embedded_app_icon_decodes_at_128_square() {
+        let icon = crate::state::window_icon().expect("embedded Mosu icon must decode");
+        let (rgba, size) = icon.into_raw();
+        assert_eq!(size.width, 128);
+        assert_eq!(size.height, 128);
+        assert_eq!(rgba.len(), 128 * 128 * 4);
+        assert!(rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[3] > 0));
     }
 
     #[test]
@@ -278,15 +379,24 @@ mod tests {
         assert_eq!(app.theme_mode, ThemeMode::Light);
         let main_id = iced::window::Id::unique();
         app.windows.insert(main_id, WindowKind::Main);
+        app.demo_mode = true;
+        app.reply_draft = "不应在演示截图泄露的草稿".to_string();
+        app.search.query = "私人关键词".to_string();
+        app.bot_input = "私人输入".to_string();
+        app.bot_draft_reply = "私人候选回复".to_string();
+        app.clone_session_id = "private-session-id".to_string();
+        app.agent_question = "私人问题".to_string();
+        app.memory_input = "私人记忆".to_string();
+        app.agent_action_target = "private:123456".to_string();
+        app.agent_action_text = "私人外发正文".to_string();
+        app.agent_action_media_path = "/home/private/file.png".to_string();
 
         for tab in NavTab::ALL {
             let _ = app.update(Message::SelectTab(tab));
             assert_eq!(app.active_tab, tab);
             assert!(app.title(main_id).contains(tab.label()));
-            if let Some(kind) = tab.window_kind() {
-                let _ = app.update(Message::OpenWindow(kind));
-                assert!(app.windows.values().any(|open| *open == kind));
-            }
+            assert_eq!(app.windows.len(), 1);
+            let _ = app.view(main_id);
         }
 
         let _ = app.update(Message::ToggleTheme);
@@ -313,8 +423,12 @@ mod tests {
         let tmp = TempWorkDir::new("browse_state");
         assert_eq!(crate::state::DEFAULT_BROWSE_PAGE_SIZE, 200);
         let mut app = MosuApp::with_paths(tmp.db_path(), tmp.runs_dir());
-        app.selected_session_id = Some("wxid_alice".into());
-        app.selected_session_source = Some(SourceKind::WeChat);
+        app.using_demo_fallback = false;
+        app.selected_session = Some(SessionKey {
+            id: "wxid_alice".into(),
+            source: SourceKind::WeChat,
+        });
+        app.session_messages_loading = true;
         app.session_message_total = 60;
         app.session_messages = vec![browse_message("wx_3", 3), browse_message("wx_4", 4)];
 
@@ -325,7 +439,10 @@ mod tests {
             total: 60,
             kind: SessionPageKind::Older,
         };
-        let _ = app.update(Message::SessionMessagesLoaded(Box::new(page)));
+        let _ = app.update(Message::SessionMessagesLoaded(
+            app.browse_request,
+            Box::new(page),
+        ));
         let ids: Vec<&str> = app.session_messages.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, vec!["wx_1", "wx_2", "wx_3", "wx_4"]);
         assert_eq!(app.session_message_total, 60);
@@ -337,8 +454,14 @@ mod tests {
         };
         let _ = app.update(Message::OpenSearchHit(Box::new(hit)));
         assert_eq!(app.active_tab, NavTab::Browse);
-        assert_eq!(app.selected_session_id.as_deref(), Some("wxid_alice"));
-        assert_eq!(app.selected_session_source, Some(SourceKind::WeChat));
+        assert_eq!(
+            app.selected_session.as_ref().map(|s| s.id.as_str()),
+            Some("wxid_alice")
+        );
+        assert_eq!(
+            app.selected_session.as_ref().map(|s| s.source),
+            Some(SourceKind::WeChat)
+        );
         assert_eq!(app.highlighted_message_id.as_deref(), Some("wx_4"));
         assert!(app.session_messages.is_empty());
         assert!(app.session_messages_loading);
@@ -351,8 +474,14 @@ mod tests {
             snippet: None,
             score: None,
         })));
-        assert_eq!(app.selected_session_id.as_deref(), Some("qq_group_1"));
-        assert_eq!(app.selected_session_source, Some(SourceKind::QqNt));
+        assert_eq!(
+            app.selected_session.as_ref().map(|s| s.id.as_str()),
+            Some("qq_group_1")
+        );
+        assert_eq!(
+            app.selected_session.as_ref().map(|s| s.source),
+            Some(SourceKind::QqNt)
+        );
     }
 
     #[tokio::test]
@@ -489,16 +618,13 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires MOSU_REAL_INDEX_DB and local source/media fixtures"]
+    #[ignore = "requires a local MOSU_REAL_INDEX_DB and matching source data"]
     fn real_index_session_pages_are_200_and_non_overlapping_when_configured() {
-        let Some(path) = std::env::var_os("MOSU_REAL_INDEX_DB").map(PathBuf::from) else {
-            eprintln!("skip: MOSU_REAL_INDEX_DB is not set");
-            return;
-        };
-        if !path.is_file() {
-            eprintln!("skip: {} does not exist", path.display());
-            return;
-        }
+        let path = PathBuf::from(
+            std::env::var_os("MOSU_REAL_INDEX_DB")
+                .expect("set MOSU_REAL_INDEX_DB for real-data checks"),
+        );
+        assert!(path.is_file(), "the requested index must exist");
         let store = IndexStore::open_readonly(&path).expect("open real index");
         let sandbox = ReadOnlySqlSandbox::open(&path).expect("open read-only sandbox");
         for (source_name, source) in [("wechat", SourceKind::WeChat), ("qqnt", SourceKind::QqNt)] {
@@ -565,16 +691,13 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "requires MOSU_REAL_INDEX_DB and local source/media fixtures"]
+    #[ignore = "requires a local MOSU_REAL_INDEX_DB and matching source data"]
     async fn real_media_samples_resolve_when_configured() {
-        let Some(path) = std::env::var_os("MOSU_REAL_INDEX_DB").map(PathBuf::from) else {
-            eprintln!("skip: MOSU_REAL_INDEX_DB is not set");
-            return;
-        };
-        if !path.is_file() {
-            eprintln!("skip: {} does not exist", path.display());
-            return;
-        }
+        let path = PathBuf::from(
+            std::env::var_os("MOSU_REAL_INDEX_DB")
+                .expect("set MOSU_REAL_INDEX_DB for real-data checks"),
+        );
+        assert!(path.is_file(), "the requested index must exist");
         for source in [SourceKind::WeChat, SourceKind::QqNt] {
             let report = crate::backend::verify_real_media_samples(path.clone(), source, 10)
                 .await
@@ -596,16 +719,13 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "requires MOSU_REAL_INDEX_DB and local source/media fixtures"]
+    #[ignore = "requires a local MOSU_REAL_INDEX_DB and matching source data"]
     async fn real_wechat_voice_silk_samples_decode_when_configured() {
-        let Some(path) = std::env::var_os("MOSU_REAL_INDEX_DB").map(PathBuf::from) else {
-            eprintln!("skip: MOSU_REAL_INDEX_DB is not set");
-            return;
-        };
-        if !path.is_file() {
-            eprintln!("skip: {} does not exist", path.display());
-            return;
-        }
+        let path = PathBuf::from(
+            std::env::var_os("MOSU_REAL_INDEX_DB")
+                .expect("set MOSU_REAL_INDEX_DB for real-data checks"),
+        );
+        assert!(path.is_file(), "the requested index must exist");
         let report = crate::backend::verify_real_voice_samples(path, 10)
             .await
             .expect("real voice verification");
@@ -622,16 +742,13 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "requires MOSU_REAL_INDEX_DB and local source/media fixtures"]
+    #[ignore = "requires a local MOSU_REAL_INDEX_DB and matching source data"]
     async fn real_analytics_session_filter_when_configured() {
-        let Some(path) = std::env::var_os("MOSU_REAL_INDEX_DB").map(PathBuf::from) else {
-            eprintln!("skip: MOSU_REAL_INDEX_DB is not set");
-            return;
-        };
-        if !path.is_file() {
-            eprintln!("skip: {} does not exist", path.display());
-            return;
-        }
+        let path = PathBuf::from(
+            std::env::var_os("MOSU_REAL_INDEX_DB")
+                .expect("set MOSU_REAL_INDEX_DB for real-data checks"),
+        );
+        assert!(path.is_file(), "the requested index must exist");
         let sandbox = ReadOnlySqlSandbox::open(&path).unwrap();
         let result = sandbox
             .execute_readonly_sql(
@@ -682,8 +799,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn app_readonly_sql_sandbox_allows_select_and_blocks_writes() {
+    #[tokio::test]
+    async fn app_readonly_sql_sandbox_allows_select_and_blocks_writes() {
         let tmp = TempWorkDir::new("sql");
         seed_real_index_db(&tmp.db_path());
 
@@ -696,7 +813,7 @@ mod tests {
             "SELECT source, COUNT(*) AS cnt FROM unified_messages GROUP BY source ORDER BY cnt DESC"
                 .to_string(),
         ));
-        let _ = app.update(Message::ExecuteSql);
+        dispatch(&mut app, Message::ExecuteSql).await;
         assert!(app.sql_error.is_none(), "SELECT should succeed");
         let res = app.sql_result.as_ref().expect("sql result present");
         assert_eq!(res.columns, vec!["source", "cnt"]);
@@ -710,7 +827,7 @@ mod tests {
             "PRAGMA query_only = OFF",
         ] {
             let _ = app.update(Message::SqlInputChanged(forbidden.to_string()));
-            let _ = app.update(Message::ExecuteSql);
+            dispatch(&mut app, Message::ExecuteSql).await;
             assert!(
                 app.sql_result.is_none(),
                 "write SQL must not return rows: {forbidden}"
@@ -726,28 +843,38 @@ mod tests {
         }
     }
 
-    #[test]
-    fn app_fts5_cross_platform_search_and_source_filtering() {
+    #[tokio::test]
+    async fn app_fts5_cross_platform_search_and_source_filtering() {
         let tmp = TempWorkDir::new("fts");
         seed_real_index_db(&tmp.db_path());
 
         let mut app = MosuApp::with_paths(tmp.db_path(), tmp.runs_dir());
 
         // Cross-platform search hits both WeChat and QQ NT
-        let _ = app.update(Message::SearchInputChanged("分布式架构".to_string()));
-        let _ = app.update(Message::ExecuteSearch);
-        assert_eq!(app.search_result.total, 2);
-        assert_eq!(app.search_result.hits.len(), 2);
+        let _ = app.update(Message::Search(SearchEvent::Input(
+            "分布式架构".to_string(),
+        )));
+        dispatch(&mut app, Message::Search(SearchEvent::Execute)).await;
+        assert_eq!(app.search.result.total, 2);
+        assert_eq!(app.search.result.hits.len(), 2);
 
         // Filter to QQ NT only
-        let _ = app.update(Message::SearchSourceChanged(SourceFilter::QqNt));
-        assert_eq!(app.search_result.total, 1);
-        assert_eq!(app.search_result.hits[0].message.source, SourceKind::QqNt);
+        dispatch(
+            &mut app,
+            Message::Search(SearchEvent::Source(SourceFilter::QqNt)),
+        )
+        .await;
+        assert_eq!(app.search.result.total, 1);
+        assert_eq!(app.search.result.hits[0].message.source, SourceKind::QqNt);
 
         // Filter to WeChat only
-        let _ = app.update(Message::SearchSourceChanged(SourceFilter::WeChat));
-        assert_eq!(app.search_result.total, 1);
-        assert_eq!(app.search_result.hits[0].message.source, SourceKind::WeChat);
+        dispatch(
+            &mut app,
+            Message::Search(SearchEvent::Source(SourceFilter::WeChat)),
+        )
+        .await;
+        assert_eq!(app.search.result.total, 1);
+        assert_eq!(app.search.result.hits[0].message.source, SourceKind::WeChat);
     }
 
     #[test]
@@ -904,7 +1031,11 @@ mod tests {
                 display_name: "gpt-4o-mini".to_string(),
             },
         ];
-        let _ = app.update(Message::ModelsDetected(Ok(detected)));
+        let _ = app.update(Message::LlmBaseUrlChanged(
+            "https://example.invalid/v1".into(),
+        ));
+        let _ = app.update(Message::DetectModels);
+        let _ = app.update(Message::ModelsDetected(1, Ok(detected)));
         assert_eq!(app.detected_models.len(), 3);
         assert_eq!(app.model_catalog.total_models, 3);
 
@@ -921,7 +1052,7 @@ mod tests {
     fn all_eleven_tabs_navigation_and_moments_fallback() {
         let tmp = TempWorkDir::new("tabs_moments");
         let mut app = MosuApp::with_paths(tmp.db_path(), tmp.runs_dir());
-        assert_eq!(NavTab::ALL.len(), 11);
+        assert_eq!(NavTab::ALL.len(), 13);
         let main_id = iced::window::Id::unique();
         app.windows.insert(main_id, WindowKind::Main);
 
@@ -942,8 +1073,8 @@ mod tests {
         assert!(crate::backend::load_moments_from_db(&tmp.db_path()).is_empty());
     }
 
-    #[test]
-    fn export_center_html_and_incremental_state() {
+    #[tokio::test]
+    async fn export_center_queries_full_database_and_tracks_incremental_state() {
         let tmp = TempWorkDir::new("export_center");
         seed_real_index_db(&tmp.db_path());
         let mut app = MosuApp::with_paths(tmp.db_path(), tmp.runs_dir());
@@ -954,21 +1085,432 @@ mod tests {
             mosu_analytics::ExportFormat::Html,
         ));
         let _ = app.update(Message::StartExportCenter);
+        assert!(app.export_exporting);
+        let report = crate::backend::export_chat_records_async(
+            tmp.db_path(),
+            "__all__".to_string(),
+            None,
+            "全部会话".to_string(),
+            mosu_analytics::ExportFormat::Html,
+            export_dir.clone(),
+            false,
+            None,
+            None,
+            Vec::new(),
+        )
+        .await
+        .expect("export all");
+        assert_eq!(report.exported_count, 3);
+        let _ = app.update(Message::ExportCompleted(Ok(report)));
+        assert!(!app.export_exporting);
         let status = app.export_status.as_deref().unwrap_or("");
         assert!(
             status.contains("已导出 3 条消息"),
             "unexpected status: {status}"
         );
-        assert!(export_dir.join("mosu_全部会话.html").exists());
+        let html = export_dir.join("mosu_全部会话.html");
+        assert!(html.exists());
+        assert!(
+            std::fs::read_to_string(&html)
+                .expect("read html")
+                .contains("今天讨论分布式架构")
+        );
 
         // Incremental export creates .mosu_export_state.json
-        let _ = app.update(Message::ToggleExportIncremental);
-        let _ = app.update(Message::ExportFormatChanged(
+        let report = crate::backend::export_chat_records_async(
+            tmp.db_path(),
+            "__all__".to_string(),
+            None,
+            "全部会话".to_string(),
             mosu_analytics::ExportFormat::Json,
-        ));
-        let _ = app.update(Message::StartExportCenter);
+            export_dir.clone(),
+            true,
+            None,
+            None,
+            Vec::new(),
+        )
+        .await
+        .expect("incremental export");
+        assert_eq!(report.exported_count, 3);
         assert!(export_dir.join(".mosu_export_state.json").exists());
         assert!(export_dir.join("mosu_全部会话.json").exists());
+    }
+
+    #[tokio::test]
+    async fn bulk_export_and_advanced_search_do_not_use_preview_cache() {
+        let tmp = TempWorkDir::new("bulk_export_search");
+        let base_ts = 1_740_000_000_000i64;
+        let messages = (0..550)
+            .map(|index| ChatMessage {
+                id: format!("bulk_{index}"),
+                session_id: "bulk_session".to_string(),
+                source: SourceKind::WeChat,
+                kind: if index % 5 == 0 {
+                    MessageKind::Image
+                } else {
+                    MessageKind::Text
+                },
+                timestamp_ms: base_ts + index * 1_000,
+                is_self: index % 2 == 0,
+                sender_id: "wxid_bulk".to_string(),
+                sender_name: "批量测试".to_string(),
+                content: format!("项目批量消息 {index}"),
+                media: None,
+                raw_type: 1,
+            })
+            .collect::<Vec<_>>();
+        {
+            let mut store = IndexStore::open(tmp.db_path()).expect("open index");
+            store
+                .ingest_source(&MockSource {
+                    kind: SourceKind::WeChat,
+                    contacts: Vec::new(),
+                    sessions: vec![Session {
+                        id: "bulk_session".to_string(),
+                        source: SourceKind::WeChat,
+                        kind: SessionKind::Direct,
+                        title: "批量会话".to_string(),
+                        last_message_ts_ms: Some(base_ts + 549_000),
+                        last_message_preview: Some("项目批量消息 549".to_string()),
+                        message_count: 550,
+                        unread_count: 0,
+                        is_pinned: false,
+                        is_muted: false,
+                        avatar: None,
+                    }],
+                    messages,
+                })
+                .expect("ingest bulk");
+        }
+
+        let mut app = MosuApp::with_paths(tmp.db_path(), tmp.runs_dir());
+        assert_eq!(app.sessions.len(), 1);
+        assert!(
+            app.all_messages.len() < 550,
+            "startup cache should stay bounded"
+        );
+
+        let export_dir = tmp.0.join("bulk_exports");
+        let report = crate::backend::export_chat_records_async(
+            tmp.db_path(),
+            "bulk_session".to_string(),
+            Some(SourceKind::WeChat),
+            "批量会话".to_string(),
+            mosu_analytics::ExportFormat::Txt,
+            export_dir.clone(),
+            false,
+            None,
+            None,
+            Vec::new(),
+        )
+        .await
+        .expect("export full session");
+        assert_eq!(report.exported_count, 550);
+        let exported = std::fs::read_to_string(export_dir.join("mosu_批量会话.txt"))
+            .expect("read exported txt");
+        assert_eq!(exported.matches("项目批量消息").count(), 550);
+
+        let range_report = crate::backend::export_chat_records_async(
+            tmp.db_path(),
+            "bulk_session".to_string(),
+            Some(SourceKind::WeChat),
+            "批量会话".to_string(),
+            mosu_analytics::ExportFormat::Txt,
+            tmp.0.join("range_exports"),
+            false,
+            Some(base_ts + 10_000),
+            Some(base_ts + 29_999),
+            Vec::new(),
+        )
+        .await
+        .expect("export date range");
+        assert_eq!(range_report.exported_count, 20);
+
+        let kind_report = crate::backend::export_chat_records_async(
+            tmp.db_path(),
+            "__all__".to_string(),
+            Some(SourceKind::WeChat),
+            "仅图片".to_string(),
+            mosu_analytics::ExportFormat::Txt,
+            tmp.0.join("kind_exports"),
+            false,
+            None,
+            None,
+            vec![MessageKind::Image],
+        )
+        .await
+        .expect("export media kind filter");
+        assert_eq!(kind_report.exported_count, 110);
+
+        let _ = app.update(Message::Search(SearchEvent::Input("项目".to_string())));
+        dispatch(&mut app, Message::Search(SearchEvent::Execute)).await;
+        assert_eq!(app.search.result.total, 550);
+        assert_eq!(app.search.result.hits.len(), 50);
+        assert!(app.search.result.truncated);
+        dispatch(&mut app, Message::Search(SearchEvent::More)).await;
+        assert_eq!(app.search.result.hits.len(), 100);
+
+        dispatch(
+            &mut app,
+            Message::Search(SearchEvent::Kind(crate::state::AnalyticsKindFilter::Media)),
+        )
+        .await;
+        assert_eq!(app.search.result.total, 110);
+        assert!(
+            app.search
+                .result
+                .hits
+                .iter()
+                .all(|hit| hit.message.kind == MessageKind::Image)
+        );
+
+        let _ = app.update(Message::Search(SearchEvent::Start(
+            "not-a-date".to_string(),
+        )));
+        dispatch(&mut app, Message::Search(SearchEvent::Execute)).await;
+        assert!(app.search.error.is_some());
+        assert!(app.search.result.hits.is_empty());
+    }
+
+    #[test]
+    fn moments_loader_preserves_media_and_preview_state() {
+        let tmp = TempWorkDir::new("moments_media");
+        seed_real_index_db(&tmp.db_path());
+        let moment = Moment {
+            id: "moment_1".to_string(),
+            source: SourceKind::WeChat,
+            author_id: "wxid_alice".to_string(),
+            author_name: "爱丽丝".to_string(),
+            timestamp_ms: 1_740_000_500_000,
+            content: "带图动态".to_string(),
+            media: vec![
+                MediaRef::new(MediaKind::Image).with_md5("4e437d6e900b5fb8213068d1d4131393"),
+            ],
+            likes: vec!["Bob".to_string()],
+            comments: vec![MomentComment {
+                author_id: "bob".to_string(),
+                author_name: Some("Bob".to_string()),
+                content: "好看".to_string(),
+                timestamp_ms: Some(1_740_000_510_000),
+            }],
+        };
+        {
+            let mut store = IndexStore::open(tmp.db_path()).expect("open index");
+            store
+                .ingest_source(&MomentSource(vec![moment]))
+                .expect("ingest moments");
+        }
+
+        let loaded = crate::backend::load_moments_from_db(&tmp.db_path());
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].media.len(), 1);
+        assert_eq!(
+            loaded[0].media[0].md5.as_deref(),
+            Some("4e437d6e900b5fb8213068d1d4131393")
+        );
+
+        let mut app = MosuApp::with_paths(tmp.db_path(), tmp.runs_dir());
+        assert_eq!(app.moments.len(), 1);
+        let _ = app.update(Message::MomentFilterChanged("带图".to_string()));
+        let _ = app.update(Message::ToggleMomentMediaOnly);
+        let _ = crate::views::moments::view(&app, app.theme_mode.tokens());
+        let _ = app.update(Message::OpenMomentMedia {
+            key: crate::state::MediaKey::moment(&app.moments[0], 0),
+            kind: MediaKind::Image,
+            caption: "带图动态".to_string(),
+        });
+        assert_eq!(
+            app.media_preview
+                .as_ref()
+                .map(|preview| (preview.key.id.as_str(), preview.key.moment_index)),
+            Some(("moment_1", Some(0)))
+        );
+    }
+
+    #[test]
+    fn annual_report_html_is_offline_and_can_be_anonymized() {
+        let tmp = TempWorkDir::new("annual_report");
+        let snapshot = crate::backend::AnalyticsSnapshot {
+            overview: mosu_analytics::OverviewStats {
+                total_messages: 12_345,
+                my_messages: 6_000,
+                total_sessions: 42,
+                total_contacts: 88,
+                first_ts_ms: None,
+                last_ts_ms: None,
+                by_source: mosu_analytics::SourceDistribution {
+                    wechat: 7_000,
+                    qqnt: 5_345,
+                },
+            },
+            time_distribution: mosu_analytics::TimeDistribution {
+                hourly: (0..24)
+                    .map(|hour| mosu_analytics::HourBucket {
+                        hour,
+                        count: if hour == 20 { 9_999 } else { 100 },
+                    })
+                    .collect(),
+                weekday: vec![
+                    mosu_analytics::WeekdayBucket {
+                        weekday: 0,
+                        name: "周日".to_string(),
+                        count: 500,
+                    },
+                    mosu_analytics::WeekdayBucket {
+                        weekday: 1,
+                        name: "周一".to_string(),
+                        count: 9_000,
+                    },
+                ],
+                monthly: vec![
+                    mosu_analytics::MonthBucket {
+                        month: "2026-01".to_string(),
+                        count: 1_000,
+                    },
+                    mosu_analytics::MonthBucket {
+                        month: "2026-12".to_string(),
+                        count: 11_345,
+                    },
+                ],
+                total: 12_345,
+            },
+            top_sessions: vec![mosu_analytics::SessionRank {
+                session_id: "private-session".to_string(),
+                source: SourceKind::WeChat,
+                title: "私密会话标题".to_string(),
+                message_count: 10_000,
+                my_message_count: 5_000,
+                last_ts_ms: None,
+            }],
+            top_keywords: vec![mosu_analytics::KeywordCount {
+                word: "私密关键词".to_string(),
+                count: 321,
+            }],
+            sentiment_summary: mosu_analytics::SentimentSummary {
+                avg_score: 0.42,
+                positive: 80,
+                negative: 5,
+                neutral: 15,
+                positive_rate: 0.8,
+                negative_rate: 0.05,
+                top_positive_words: Vec::new(),
+                top_negative_words: Vec::new(),
+            },
+            user_profile: None,
+            sampled_messages: 12_345,
+        };
+
+        let raw_path =
+            crate::backend::export_annual_report_html("2026", &snapshot, &tmp.0.join("raw"), false)
+                .expect("export raw annual report");
+        let raw = std::fs::read_to_string(raw_path).expect("read raw report");
+        assert!(raw.contains("2026 年度回顾"));
+        assert!(raw.contains("12345"));
+        assert!(raw.contains("私密会话标题"));
+        assert!(raw.contains("私密关键词"));
+        assert!(!raw.contains("<script"));
+        assert!(!raw.contains("https://"));
+
+        let masked_path = crate::backend::export_annual_report_html(
+            "2026",
+            &snapshot,
+            &tmp.0.join("masked"),
+            true,
+        )
+        .expect("export masked annual report");
+        let masked = std::fs::read_to_string(masked_path).expect("read masked report");
+        assert!(masked.contains("演示脱敏版"));
+        assert!(!masked.contains("私密会话标题"));
+        assert!(!masked.contains("私密关键词"));
+        assert!(!masked.contains("private-session"));
+    }
+
+    #[test]
+    fn agent_run_markdown_export_contains_audit_and_supports_redaction() {
+        let tmp = TempWorkDir::new("agent_export");
+        let branches = mosu_agent::BranchTree::default();
+        let audit = mosu_agent::NumberAuditReport::default();
+        let contract = mosu_agent::ContractReport::default();
+        let record = mosu_agent::RunRecord {
+            context_notices: vec![],
+            id: "run-test-20261216".to_string(),
+            question: "私密问题：统计某联系人".to_string(),
+            raw_answer: "私密回答正文".to_string(),
+            answer: "私密回答正文".to_string(),
+            status: mosu_agent::RunStatus::Completed,
+            source: "unit-test".to_string(),
+            created_at_ms: 1_740_000_000_000,
+            saved_at_ms: 1_740_000_001_000,
+            elapsed_ms: 1_250,
+            model_routing: mosu_agent::StageModelRouting::single_model("deepseek-test"),
+            steps: Vec::new(),
+            evidence: Vec::new(),
+            primary_numbers: std::collections::BTreeSet::new(),
+            relay_numbers: std::collections::BTreeSet::new(),
+            branches,
+            settlement: mosu_agent::SettlementReport::default(),
+            number_audit: audit,
+            contract,
+            error: None,
+        };
+        let raw_path = crate::backend::export_run_markdown(&record, &tmp.0.join("raw"), false)
+            .expect("raw markdown");
+        let raw = std::fs::read_to_string(raw_path).expect("read raw markdown");
+        assert!(raw.contains("# Mosu IM 管家运行记录"));
+        assert!(raw.contains("私密问题：统计某联系人"));
+        assert!(raw.contains("私密回答正文"));
+        assert!(raw.contains("deepseek-test"));
+        assert!(raw.contains("## 证据清单"));
+
+        let masked_path = crate::backend::export_run_markdown(&record, &tmp.0.join("masked"), true)
+            .expect("masked markdown");
+        let masked = std::fs::read_to_string(masked_path).expect("read masked markdown");
+        assert!(masked.contains("演示脱敏版"));
+        assert!(!masked.contains("私密问题"));
+        assert!(!masked.contains("私密回答正文"));
+    }
+
+    #[test]
+    fn annual_report_action_locks_global_year_scope() {
+        let tmp = TempWorkDir::new("annual_state");
+        seed_real_index_db(&tmp.db_path());
+        let mut app = MosuApp::with_paths(tmp.db_path(), tmp.runs_dir());
+        app.analytics_source = SourceFilter::WeChat;
+        app.analytics_scope = crate::state::AnalyticsScope::Session;
+        app.analytics_session_id = "private-session".to_string();
+        app.analytics_kind_filter = crate::state::AnalyticsKindFilter::Media;
+        app.annual_report_year = "2026".to_string();
+        let _ = app.update(Message::GenerateAnnualReport);
+        assert_eq!(app.annual_report_active_year.as_deref(), Some("2026"));
+        assert_eq!(app.analytics_scope, crate::state::AnalyticsScope::Global);
+        assert_eq!(app.analytics_source, SourceFilter::All);
+        assert_eq!(
+            app.analytics_kind_filter,
+            crate::state::AnalyticsKindFilter::All
+        );
+        assert_eq!(app.analytics_start_date, "2026-01-01");
+        assert_eq!(app.analytics_end_date, "2026-12-31");
+        assert!(app.analytics_request.is_running());
+        let _ = app.update(Message::RunAnalytics);
+        assert!(app.annual_report_active_year.is_none());
+    }
+
+    #[test]
+    fn source_scan_preserves_existing_valid_paths() {
+        let tmp = TempWorkDir::new("source_scan");
+        seed_real_index_db(&tmp.db_path());
+        let mut app = MosuApp::with_paths(tmp.db_path(), tmp.runs_dir());
+        let valid_dir = tmp.0.join("valid_wechat");
+        let valid_db = tmp.0.join("valid_nt_msg.db");
+        std::fs::create_dir_all(&valid_dir).expect("create valid wechat dir");
+        std::fs::write(&valid_db, b"placeholder").expect("create qq db placeholder");
+        app.wechat_data_path = valid_dir.display().to_string();
+        app.qqnt_data_path = valid_db.display().to_string();
+
+        let _ = app.update(Message::ScanWeChatDirs);
+        let _ = app.update(Message::ScanQqNtDbs);
+        assert_eq!(app.wechat_data_path, valid_dir.display().to_string());
+        assert_eq!(app.qqnt_data_path, valid_db.display().to_string());
     }
 
     #[test]
@@ -1001,9 +1543,18 @@ mod tests {
         let _ = app.update(Message::UseReplySuggestion("稍后回复".to_string()));
         assert!(!app.reply_panel_open);
         assert_eq!(app.reply_draft, "稍后回复");
+        let next = app
+            .sessions
+            .iter()
+            .find(|session| {
+                app.selected_session
+                    .as_ref()
+                    .is_none_or(|key| key.id != session.id || key.source != session.source)
+            })
+            .expect("a second session to switch to");
         let _ = app.update(Message::SelectSession {
-            session_id: "next-session".to_string(),
-            source: SourceKind::WeChat,
+            session_id: next.id.clone(),
+            source: next.source,
         });
         assert!(!app.reply_panel_open);
         assert!(app.reply_draft.is_empty());

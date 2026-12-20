@@ -1,12 +1,10 @@
 //! Offline analytics workbench: compact filters, KPI summary, activity chart,
 //! AI insight panel, rankings, sentiment, profile and local export.
 
-use iced::mouse;
-use iced::widget::canvas::{self, Canvas, Frame, Geometry, Text};
 use iced::widget::{
-    Column, NativeSpace as Space, Row, button, column, container, row, scrollable, text, text_input,
+    Column, Row, Space, button, column, container, row, scrollable, text, text_input,
 };
-use iced::{Alignment, Color, Element, Length, Pixels, Point, Rectangle, Renderer, Size, Theme};
+use iced::{Alignment, Color, Element, Length};
 use mosu_analytics::ExportFormat;
 use mosu_model::SourceKind;
 
@@ -25,6 +23,7 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
     let total_messages = overview.total_messages;
     let active_sessions = overview.total_sessions;
     let peak = app
+        .report()
         .time_distribution
         .hourly
         .iter()
@@ -34,22 +33,20 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
             || "—".to_string(),
             |bucket| format!("{:02}:00", bucket.hour),
         );
-    let primary_source = if app.analytics_source == SourceFilter::WeChat {
-        format!("微信 · {}", overview.by_source.wechat)
-    } else if app.analytics_source == SourceFilter::QqNt {
-        format!("QQ NT · {}", overview.by_source.qqnt)
+    let primary_source = if total_messages == 0 {
+        "—".into()
+    } else if app.analytics_snapshot.is_some() && app.analytics_source == SourceFilter::WeChat {
+        format!("微信 · {}", super::format_count(overview.by_source.wechat))
+    } else if app.analytics_snapshot.is_some() && app.analytics_source == SourceFilter::QqNt {
+        format!("QQ NT · {}", super::format_count(overview.by_source.qqnt))
     } else if overview.by_source.wechat >= overview.by_source.qqnt {
-        format!("微信 · {}", overview.by_source.wechat)
+        format!("微信 · {}", super::format_count(overview.by_source.wechat))
     } else {
-        format!("QQ NT · {}", overview.by_source.qqnt)
+        format!("QQ NT · {}", super::format_count(overview.by_source.qqnt))
     };
 
     let mut scope_filters = Row::new().spacing(4).align_y(Alignment::Center);
-    for scope in [
-        AnalyticsScope::Global,
-        AnalyticsScope::Session,
-        AnalyticsScope::Contact,
-    ] {
+    for scope in [AnalyticsScope::Global, AnalyticsScope::Session] {
         scope_filters = scope_filters.push(filter_chip(
             scope.label(),
             app.analytics_scope == scope,
@@ -81,8 +78,16 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
     }
     let session_selector: Element<'_, Message> = if app.analytics_scope == AnalyticsScope::Global {
         text("全库范围").size(t.font_xs).color(t.text_muted).into()
+    } else if app.demo_mode {
+        container(super::readonly_sensitive_input(
+            demo::mask_content(&app.analytics_session_id, true),
+            "会话 ID",
+            t,
+        ))
+        .width(Length::Fixed(178.0))
+        .into()
     } else {
-        text_input("会话或联系人 ID", &app.analytics_session_id)
+        text_input("会话 ID", &app.analytics_session_id)
             .on_input(Message::AnalyticsSessionChanged)
             .padding([6, 8])
             .size(t.font_xs)
@@ -90,15 +95,21 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
             .width(Length::Fixed(178.0))
             .into()
     };
-    let run_label = if app.analytics_loading {
-        "计算中…"
+    let analytics_wait = app
+        .analytics_request
+        .started_at
+        .map_or_else(String::new, |started| {
+            format!(" · {}s", started.elapsed().as_secs())
+        });
+    let run_label = if app.analytics_request.is_running() {
+        format!("计算中{analytics_wait}")
     } else {
-        "运行分析"
+        "运行分析".to_string()
     };
     let run_button: Element<'_, Message> = button(text(run_label).size(t.font_xs))
         .padding([6, 12])
         .style(theme::button_primary(t))
-        .on_press_maybe((!app.analytics_loading).then_some(Message::RunAnalytics))
+        .on_press_maybe((!app.analytics_request.is_running()).then_some(Message::RunAnalytics))
         .into();
     let active_filter_summary = format!(
         "{} · {} · {} · {}~{}",
@@ -196,33 +207,329 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
         filter_bar = filter_bar.push(filters);
     }
     if let Some(error) = &app.analytics_error {
-        filter_bar = filter_bar.push(text(error).size(t.font_xs).color(t.status_err));
+        filter_bar = filter_bar.push(
+            text(if app.demo_mode {
+                "分析失败，请检查条件及索引。"
+            } else {
+                error.as_str()
+            })
+            .size(t.font_xs)
+            .color(t.status_err),
+        );
     }
     let filter_bar = container(filter_bar)
         .width(Length::Fill)
         .padding([8, 12])
         .style(theme::container_elevated(t));
 
+    let annual_generate_btn = button(
+        row![
+            theme::icon("calendar", t.accent_primary),
+            text(
+                if app.analytics_request.is_running() && app.annual_report_active_year.is_some() {
+                    "生成中…"
+                } else {
+                    "生成年度回顾"
+                }
+            )
+            .size(t.font_xs)
+            .color(t.accent_primary),
+        ]
+        .spacing(5)
+        .align_y(Alignment::Center),
+    )
+    .padding([6, 11])
+    .style(theme::button_tool(
+        t,
+        app.annual_report_active_year.is_some(),
+    ))
+    .on_press_maybe((!app.analytics_request.is_running()).then_some(Message::GenerateAnnualReport));
+    let annual_export_btn: Element<'_, Message> = if app.annual_report_active_year.is_some()
+        && app.analytics_snapshot.is_some()
+        && !app.analytics_request.is_running()
+    {
+        button(
+            row![
+                theme::icon("folder", t.text_secondary),
+                text("导出 HTML").size(t.font_xs)
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center),
+        )
+        .padding([6, 11])
+        .style(theme::button_secondary(t))
+        .on_press(Message::ExportAnnualReport)
+        .into()
+    } else {
+        Space::new().width(0).into()
+    };
+    let annual_control = container(
+        row![
+            theme::icon("spark", t.accent_primary),
+            text("年度回顾").size(t.font_sm).color(t.text_primary),
+            text_input("年份，例如 2026", &app.annual_report_year)
+                .on_input(Message::AnnualYearChanged)
+                .on_submit(Message::GenerateAnnualReport)
+                .padding([6, 8])
+                .size(t.font_xs)
+                .style(theme::text_input_style(t))
+                .width(Length::Fixed(96.0)),
+            annual_generate_btn,
+            annual_export_btn,
+            if let Some(error) = &app.annual_report_error {
+                text(if app.demo_mode {
+                    "分析失败，请检查条件及索引。"
+                } else {
+                    error.as_str()
+                })
+                .size(t.font_xs)
+                .color(t.status_err)
+            } else {
+                text("锁定全库、全年日期；生成后可离线打开或打印为 PDF")
+                    .size(t.font_xs)
+                    .color(t.text_muted)
+            },
+        ]
+        .spacing(t.space_sm)
+        .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .padding([7, 11])
+    .style(theme::container_elevated(t));
+
+    let annual_showcase: Element<'_, Message> = if let Some(year) = &app.annual_report_active_year {
+        if app.analytics_request.is_running() {
+            container(
+                row![
+                    theme::icon("clock", t.accent_primary),
+                    text(format!(
+                        "正在计算 {year} 年度回顾，锁定全库与全年范围…{analytics_wait}"
+                    ))
+                    .size(t.font_sm)
+                    .color(t.text_secondary),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding(16)
+            .style(theme::container_elevated(t))
+            .into()
+        } else if let Some(snapshot) = &app.analytics_snapshot {
+            let overview = &snapshot.overview;
+            let profile = snapshot.user_profile.as_ref();
+            let peak_month = snapshot
+                .time_distribution
+                .monthly
+                .iter()
+                .max_by_key(|bucket| bucket.count)
+                .filter(|bucket| bucket.count > 0);
+            let peak_hour = snapshot
+                .time_distribution
+                .hourly
+                .iter()
+                .max_by_key(|bucket| bucket.count)
+                .filter(|bucket| bucket.count > 0);
+            let top_session = snapshot.top_sessions.first();
+            let top_keywords = snapshot
+                .top_keywords
+                .iter()
+                .take(5)
+                .map(|keyword| demo::mask_content(&keyword.word, app.demo_mode))
+                .collect::<Vec<_>>()
+                .join(" · ");
+            let mut card = column![
+                row![
+                    text(format!("{year} 年度回顾"))
+                        .size(24.0)
+                        .color(t.text_primary),
+                    Space::new().width(Length::Fill),
+                    text(if app.using_demo_fallback {
+                        "内置演示数据"
+                    } else if app.demo_mode {
+                        "演示脱敏版"
+                    } else {
+                        "本地原文明细"
+                    })
+                    .size(t.font_xs)
+                    .color(t.text_muted),
+                ]
+                .align_y(Alignment::Center),
+                text(match overview.total_messages {
+                    100_000.. => "这一年的对话，足以装下一整座个人记忆图书馆。",
+                    10_000.. => "许多看似平常的句子，正在汇成只属于你的时间线。",
+                    _ => "每一句被认真保存的话，都是可以回看的时光切片。",
+                })
+                .size(t.font_sm)
+                .color(t.text_secondary),
+                row![
+                    annual_metric("消息总数", overview.total_messages.to_string(), t),
+                    annual_metric("活跃会话", overview.total_sessions.to_string(), t),
+                    annual_metric(
+                        "活跃天数",
+                        profile.map_or("—".to_string(), |value| value.active_days.to_string()),
+                        t,
+                    ),
+                    annual_metric(
+                        "夜猫指数",
+                        profile.map_or("—".to_string(), |value| format!(
+                            "{:.0}%",
+                            value.rhythm.night_owl_index * 100.0
+                        )),
+                        t,
+                    ),
+                ]
+                .spacing(8),
+                row![
+                    annual_metric(
+                        "年度最高月",
+                        peak_month.map_or("—".to_string(), |bucket| format!(
+                            "{} · {}",
+                            bucket.month, bucket.count
+                        )),
+                        t,
+                    ),
+                    annual_metric(
+                        "最活跃时段",
+                        peak_hour
+                            .map_or("—".to_string(), |bucket| format!("{:02}:00", bucket.hour)),
+                        t,
+                    ),
+                    annual_metric(
+                        "最活跃会话",
+                        top_session.map_or("—".to_string(), |session| format!(
+                            "{} · {} 条",
+                            demo::mask_name(&session.title, app.demo_mode),
+                            session.message_count
+                        )),
+                        t,
+                    ),
+                    annual_metric(
+                        "年度关键词",
+                        if top_keywords.is_empty() {
+                            "—".to_string()
+                        } else {
+                            top_keywords
+                        },
+                        t,
+                    ),
+                ]
+                .spacing(8),
+                row![
+                    text(format!(
+                        "正向情感 {:.1}% · 平均分 {:+.2}",
+                        snapshot.sentiment_summary.positive_rate * 100.0,
+                        snapshot.sentiment_summary.avg_score
+                    ))
+                    .size(t.font_xs)
+                    .color(t.text_muted)
+                    .width(Length::Fill),
+                    if app.annual_report_path.is_some() {
+                        text(if app.using_demo_fallback {
+                            "HTML 已导出到演示数据目录"
+                        } else if app.demo_mode {
+                            "HTML 已导出（演示脱敏版）"
+                        } else {
+                            "HTML 已导出到导出目录"
+                        })
+                        .size(t.font_xs)
+                        .color(t.status_ok)
+                    } else {
+                        text("点击上方「导出 HTML」生成可分享离线报告")
+                            .size(t.font_xs)
+                            .color(t.text_muted)
+                    },
+                ]
+                .align_y(Alignment::Center),
+            ]
+            .spacing(10);
+            if let Some(error) = &app.annual_report_error {
+                card = card.push(
+                    text(if app.demo_mode {
+                        "分析失败，请检查条件及索引。"
+                    } else {
+                        error.as_str()
+                    })
+                    .size(t.font_xs)
+                    .color(t.status_err),
+                );
+            }
+            container(card)
+                .width(Length::Fill)
+                .padding(18)
+                .style(theme::container_badge(
+                    Color {
+                        a: 0.10,
+                        ..t.accent_primary
+                    },
+                    t.text_primary,
+                    t.radius_md,
+                ))
+                .into()
+        } else {
+            Space::new().height(0).into()
+        }
+    } else {
+        Space::new().height(0).into()
+    };
+
     let kpi_row = row![
-        kpi_tile("消息总数", total_messages.to_string(), t.text_primary, t),
-        kpi_tile("活跃会话", active_sessions.to_string(), t.text_primary, t),
+        kpi_tile(
+            "消息总数",
+            super::format_count(total_messages),
+            t.text_primary,
+            t
+        ),
+        metric_rule(t),
+        kpi_tile(
+            "活跃会话",
+            super::format_count(active_sessions),
+            t.text_primary,
+            t
+        ),
+        metric_rule(t),
         kpi_tile("峰值时段", peak, t.text_primary, t),
-        kpi_tile("主要来源", primary_source, t.brand_wechat, t),
+        metric_rule(t),
+        kpi_tile(
+            "主要来源",
+            primary_source,
+            if overview.by_source.wechat >= overview.by_source.qqnt {
+                t.brand_wechat
+            } else {
+                t.brand_qq
+            },
+            t,
+        ),
     ]
-    .spacing(8);
+    .spacing(t.space_md)
+    .align_y(Alignment::Center);
+    let kpi_scope = if app.analytics_snapshot.is_some() {
+        if app.using_demo_fallback {
+            "当前分析结果 · 内置演示数据"
+        } else {
+            "当前分析结果"
+        }
+    } else if app.analytics_request.is_running() {
+        "正在计算 · 消息总数和会话数为全库概览，其余图表为启动预览"
+    } else {
+        "消息总数和会话数为全库概览；其余图表为启动预览，运行分析后显示筛选结果"
+    };
+    let kpi_strip =
+        container(column![text(kpi_scope).size(t.font_xs).color(t.text_muted), kpi_row].spacing(6))
+            .width(Length::Fill)
+            .padding([12.0, 18.0])
+            .style(theme::container_card(t));
 
     let hourly_counts = hourly_counts(app);
-    let chart_widget = Canvas::new(HourlyBarChart {
-        hourly: hourly_counts,
-        tokens: t,
-    })
-    .width(Length::Fill)
-    .height(Length::Fixed(226.0));
+    let chart_widget = hourly_chart(hourly_counts, t);
     let chart_column = column![
         row![
-            text("24 小时活跃度").size(t.font_sm).color(t.text_primary),
+            text("24 小时活跃度")
+                .font(theme::display_cjk_font())
+                .size(19.0)
+                .color(t.text_primary),
             Space::new().width(Length::Fill),
-            text(format!("{} 条消息", app.time_distribution.total))
+            text(format!("{} 条消息", app.report().time_distribution.total))
                 .size(t.font_xs)
                 .color(t.text_muted),
         ]
@@ -232,7 +539,7 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
     .spacing(4)
     .width(Length::Fill);
 
-    let summary_content: Element<'_, Message> = if app.analytics_ai_loading {
+    let summary_content: Element<'_, Message> = if app.summary_request.is_running() {
         text("正在生成摘要…")
             .size(t.font_xs)
             .color(t.text_muted)
@@ -255,8 +562,10 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
         .padding([6, 9])
         .style(theme::button_tool(t, false))
         .on_press_maybe(
-            (!app.analytics_ai_loading && app.analytics_snapshot.is_some())
-                .then_some(Message::SummarizeAnalytics),
+            (!app.demo_mode
+                && !app.summary_request.is_running()
+                && app.analytics_snapshot.is_some())
+            .then_some(Message::SummarizeAnalytics),
         )
         .into()
     };
@@ -265,9 +574,20 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
             .padding(5)
             .style(theme::button_tool(t, false))
             .on_press_maybe(
-                (!app.analytics_ai_loading && app.analytics_snapshot.is_some())
-                    .then_some(Message::SummarizeAnalytics),
+                (!app.demo_mode
+                    && !app.summary_request.is_running()
+                    && app.analytics_snapshot.is_some())
+                .then_some(Message::SummarizeAnalytics),
             )
+            .into()
+    } else {
+        Space::new().width(0).into()
+    };
+    let summary_copy: Element<'_, Message> = if app.analytics_ai_summary.is_some() {
+        button(theme::icon("copy", t.text_muted))
+            .padding(5)
+            .style(theme::button_tool(t, false))
+            .on_press(Message::CopyAnalyticsSummary)
             .into()
     } else {
         Space::new().width(0).into()
@@ -278,6 +598,7 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
                 text("AI 洞察").size(t.font_sm).color(t.text_primary),
                 text("仅基于统计").size(10.0).color(t.text_muted),
                 Space::new().width(Length::Fill),
+                summary_copy,
                 summary_refresh,
             ]
             .spacing(6)
@@ -294,15 +615,87 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
         .spacing(18)
         .align_y(Alignment::Start);
 
+    let max_month_count = app
+        .report()
+        .time_distribution
+        .monthly
+        .iter()
+        .map(|bucket| bucket.count)
+        .max()
+        .unwrap_or(0)
+        .max(1);
+    let mut month_bars = Row::new().spacing(12).align_y(Alignment::End);
+    if app.report().time_distribution.monthly.is_empty() {
+        month_bars = month_bars.push(
+            text("当前范围暂无按月趋势数据")
+                .size(t.font_xs)
+                .color(t.text_muted),
+        );
+    } else {
+        for bucket in app
+            .report()
+            .time_distribution
+            .monthly
+            .iter()
+            .rev()
+            .take(12)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+        {
+            let ratio = bucket.count as f32 / max_month_count as f32;
+            let bar_height = 6.0 + ratio.sqrt() * 46.0;
+            month_bars = month_bars.push(
+                column![
+                    container(
+                        text(bucket.count.to_string())
+                            .size(10.0)
+                            .color(t.accent_primary),
+                    )
+                    .width(Length::Fixed(54.0))
+                    .height(Length::Fixed(bar_height))
+                    .align_x(Alignment::Center)
+                    .style(theme::container_badge(
+                        Color {
+                            a: 0.18,
+                            ..t.accent_primary
+                        },
+                        t.accent_primary,
+                        t.radius_sm,
+                    )),
+                    text(bucket.month.clone()).size(10.0).color(t.text_muted),
+                ]
+                .spacing(3)
+                .width(Length::Fixed(54.0))
+                .align_x(Alignment::Center),
+            );
+        }
+    }
+    let monthly_section = container(
+        column![
+            row![
+                text("月度活跃趋势").size(t.font_sm).color(t.text_primary),
+                text("最近 12 个月").size(10.0).color(t.text_muted),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            month_bars,
+        ]
+        .spacing(8),
+    )
+    .width(Length::Fill)
+    .padding(12)
+    .style(theme::container_elevated(t));
+
     let mut ranking = Column::new().spacing(5);
-    if app.top_sessions.is_empty() {
+    if app.report().top_sessions.is_empty() {
         ranking = ranking.push(
             text("当前范围暂无活跃会话")
                 .size(t.font_xs)
                 .color(t.text_muted),
         );
     } else {
-        for (idx, item) in app.top_sessions.iter().take(8).enumerate() {
+        for (idx, item) in app.report().top_sessions.iter().take(8).enumerate() {
             let src_color = match item.source {
                 SourceKind::WeChat => t.brand_wechat,
                 SourceKind::QqNt => t.brand_qq,
@@ -348,7 +741,7 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
         row![
             text("高频会话").size(t.font_sm).color(t.text_primary),
             Space::new().width(Length::Fill),
-            app.top_sessions.first().map_or_else(
+            app.report().top_sessions.first().map_or_else(
                 || text("").size(t.font_xs),
                 |top| text(format!("最高 {} 条", top.message_count))
                     .size(t.font_xs)
@@ -362,10 +755,10 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
     .width(Length::Fill);
 
     let mut keyword_rows = Column::new().spacing(5);
-    if app.top_keywords.is_empty() {
+    if app.report().top_keywords.is_empty() {
         keyword_rows = keyword_rows.push(text("暂无关键词").size(t.font_xs).color(t.text_muted));
     } else {
-        for chunk in app.top_keywords.chunks(2) {
+        for chunk in app.report().top_keywords.chunks(2) {
             let mut row = Row::new().spacing(5);
             for keyword in chunk {
                 row = row.push(
@@ -399,11 +792,22 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
     ]
     .spacing(8);
 
-    let sentiment = &app.sentiment_summary;
-    let neutral_rate = (1.0 - sentiment.positive_rate - sentiment.negative_rate).max(0.0);
+    let sentiment = &app.report().sentiment_summary;
+    let sentiment_count = sentiment.positive + sentiment.neutral + sentiment.negative;
+    let neutral_rate = if sentiment_count == 0 {
+        0.0
+    } else {
+        sentiment.neutral as f64 / sentiment_count as f64
+    };
     let sentiment_section = column![
         row![
-            text("情感倾向").size(t.font_sm).color(t.text_primary),
+            text(if app.analytics_snapshot.is_some() {
+                format!("情感倾向 · 分析范围内 {sentiment_count} 条文本")
+            } else {
+                format!("情感倾向 · 启动预览 {sentiment_count} 条评分")
+            })
+            .size(t.font_sm)
+            .color(t.text_primary),
             Space::new().width(Length::Fill),
             text(format!("均值 {:+.2}", sentiment.avg_score))
                 .size(t.font_xs)
@@ -448,22 +852,18 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
         .align_y(Alignment::Start);
 
     let mut body = column![
-        column![
-            text("分析概览").size(t.font_xl).color(t.text_primary),
-            text("按范围、来源与类型查看本地归档")
-                .size(t.font_sm)
-                .color(t.text_muted),
-        ]
-        .spacing(t.space_xs),
         filter_bar,
-        kpi_row,
+        annual_control,
+        annual_showcase,
+        kpi_strip,
         headline_row,
-        secondary_row,
+        monthly_section,
+        secondary_row
     ]
     .spacing(14)
     .width(Length::Fill);
 
-    if let Some(profile) = &app.user_profile {
+    if let Some(profile) = &app.report().user_profile {
         let mut insights = Column::new().spacing(2);
         for insight in profile.insights.iter().take(3) {
             insights = insights.push(
@@ -475,7 +875,13 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
         let profile_panel = container(
             row![
                 column![
-                    text("个人画像").size(t.font_sm).color(t.text_primary),
+                    text(if app.analytics_snapshot.is_none() {
+                        format!("个人画像 · 预览 {} 条", app.report().sampled_messages)
+                    } else {
+                        "个人画像".to_string()
+                    })
+                    .size(t.font_sm)
+                    .color(t.text_primary),
                     text(format!(
                         "{} 活跃天 · 夜猫指数 {:.0}% · 平均 {:.1} 字",
                         profile.active_days,
@@ -531,13 +937,13 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
         bottom: 16.0,
         left: 16.0,
     })
-    .style(theme::container_surface(t))
+    .style(theme::container_canvas(t))
     .into()
 }
 
 fn hourly_counts(app: &MosuApp) -> [u64; 24] {
     let mut counts = [0u64; 24];
-    for bucket in &app.time_distribution.hourly {
+    for bucket in &app.report().time_distribution.hourly {
         if usize::from(bucket.hour) < 24 {
             counts[usize::from(bucket.hour)] = bucket.count;
         }
@@ -567,14 +973,22 @@ fn kpi_tile<'a>(
     container(
         column![
             text(label).size(t.font_xs).color(t.text_muted),
-            text(value).size(t.font_lg).color(color),
+            text(value)
+                .font(theme::display_cjk_font())
+                .size(30.0)
+                .color(color),
         ]
-        .spacing(2),
+        .spacing(1),
     )
     .width(Length::Fill)
-    .padding([9, 11])
-    .style(theme::container_elevated(t))
+    .padding([3, 4])
     .into()
+}
+
+fn metric_rule<'a>(t: DesignTokens) -> Element<'a, Message> {
+    container(Space::new().width(1).height(46))
+        .style(theme::container_badge(t.divider, t.divider, 0.0))
+        .into()
 }
 
 fn sentiment_pill<'a>(
@@ -614,17 +1028,22 @@ fn export_btn<'a>(label: &'a str, fmt: ExportFormat, t: DesignTokens) -> Element
 /// Saved filter context for the shell's adjustable sidebar.
 pub fn context_view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
     let snapshot_label = if app.analytics_snapshot.is_some() {
-        "已应用当前筛选"
+        if app.using_demo_fallback {
+            "已应用当前筛选 · 演示数据"
+        } else {
+            "已应用当前筛选"
+        }
     } else {
-        "全局索引快照"
+        "启动预览 · 尚未应用筛选"
     };
     let total = app
         .analytics_snapshot
         .as_ref()
-        .map_or(app.time_distribution.total, |snap| {
+        .map_or(app.report().time_distribution.total, |snap| {
             snap.time_distribution.total
         });
     let top_hour = app
+        .report()
         .time_distribution
         .hourly
         .iter()
@@ -698,7 +1117,7 @@ pub fn context_view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
                 text(format!("峰值 {top_hour}"))
                     .size(t.font_xs)
                     .color(t.text_muted),
-                text(format!("{} 个高频会话", app.top_sessions.len()))
+                text(format!("{} 个高频会话", app.report().top_sessions.len()))
                     .size(t.font_xs)
                     .color(t.text_muted),
             ]
@@ -711,8 +1130,8 @@ pub fn context_view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
             left: 16.0,
         }),
         container(
-            text("单联系人分析限定与其直接会话")
-                .size(10.0)
+            text("跨平台会话 ID 相同时，请同时选择数据来源。")
+                .size(t.font_xs)
                 .color(t.text_muted),
         )
         .padding(16),
@@ -721,77 +1140,86 @@ pub fn context_view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
     .into()
 }
 
-/// Custom `iced::widget::canvas` program drawing the 24-hour activity chart.
-pub struct HourlyBarChart {
-    pub hourly: [u64; 24],
-    pub tokens: DesignTokens,
+fn hourly_bar_heights(hourly: &[u64; 24]) -> [f32; 24] {
+    let max = hourly.iter().copied().max().unwrap_or(0).max(1) as f32;
+    std::array::from_fn(|hour| hourly[hour] as f32 / max * 180.0)
 }
 
-impl canvas::Program<Message> for HourlyBarChart {
-    type State = ();
-
-    fn draw(
-        &self,
-        _state: &Self::State,
-        renderer: &Renderer,
-        _theme: &Theme,
-        bounds: Rectangle,
-        _cursor: mouse::Cursor,
-    ) -> Vec<Geometry> {
-        let mut frame = Frame::new(renderer, bounds.size());
-        let pad_left = 28.0_f32;
-        let pad_right = 8.0_f32;
-        let pad_top = 16.0_f32;
-        let pad_bottom = 28.0_f32;
-        let plot_w = (bounds.width - pad_left - pad_right).max(24.0);
-        let plot_h = (bounds.height - pad_top - pad_bottom).max(24.0);
-        let max_val = self.hourly.iter().copied().max().unwrap_or(1).max(1);
-
-        // Quiet horizontal guides help read bar height without competing with data.
-        for step in 0..=2 {
-            let y = pad_top + plot_h * (step as f32 / 2.0);
-            frame.fill_rectangle(
-                Point::new(pad_left, y),
-                Size::new(plot_w, 1.0),
-                Color {
-                    a: if step == 2 { 1.0 } else { 0.5 },
-                    ..self.tokens.divider
-                },
-            );
-        }
-        frame.fill_text(Text {
-            content: max_val.to_string(),
-            position: Point::new(2.0, pad_top - 5.0),
-            color: self.tokens.text_muted,
-            size: Pixels(10.0),
-            ..Text::default()
-        });
-
-        let slot_w = plot_w / 24.0;
-        let bar_w = (slot_w * 0.64).max(4.0);
-        for (hour, &count) in self.hourly.iter().enumerate() {
-            let ratio = count as f32 / max_val as f32;
-            let bar_h = ratio * plot_h;
-            let x = pad_left + hour as f32 * slot_w + (slot_w - bar_w) * 0.5;
-            let y = pad_top + plot_h - bar_h;
-            let bar_color = if hour < 6 {
-                self.tokens.brand_qq
-            } else {
-                self.tokens.accent_primary
-            };
-            if bar_h > 0.0 {
-                frame.fill_rectangle(Point::new(x, y), Size::new(bar_w, bar_h), bar_color);
+// Widget backgrounds use the same renderer path as the rest of the dashboard.
+fn hourly_chart<'a>(hourly: [u64; 24], t: DesignTokens) -> Element<'a, Message> {
+    let heights = hourly_bar_heights(&hourly);
+    let peak = hourly.iter().copied().max().unwrap_or(0);
+    let mut bars = Row::new().width(Length::Fill).align_y(Alignment::End);
+    for (hour, height) in heights.into_iter().enumerate() {
+        let color = if hourly[hour] == peak && peak > 0 {
+            t.accent_primary
+        } else if hour < 6 {
+            Color {
+                a: 0.46,
+                ..t.brand_qq
             }
-            if hour % 3 == 0 {
-                frame.fill_text(Text {
-                    content: format!("{hour:02}"),
-                    position: Point::new(x, pad_top + plot_h + 6.0),
-                    color: self.tokens.text_muted,
-                    size: Pixels(10.0),
-                    ..Text::default()
-                });
+        } else {
+            Color {
+                a: 0.42,
+                ..t.accent_primary
             }
-        }
-        vec![frame.into_geometry()]
+        };
+        let bar = container(Space::new().width(1).height(height))
+            .width(Length::Fill)
+            .style(theme::container_badge(color, color, 2.0));
+        bars = bars.push(
+            column![
+                container(bar).width(Length::Fill).padding([0, 2]),
+                text(if hour % 3 == 0 {
+                    format!("{hour:02}")
+                } else {
+                    String::new()
+                })
+                .size(10.0)
+                .color(t.text_muted),
+            ]
+            .width(Length::Fill)
+            .align_x(Alignment::Center),
+        );
+    }
+    column![
+        text(peak.to_string()).size(10.0).color(t.text_muted),
+        container(bars)
+            .height(Length::Fixed(205.0))
+            .align_y(Alignment::End),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fixed(226.0))
+    .into()
+}
+
+fn annual_metric<'a>(label: &'static str, value: String, t: DesignTokens) -> Element<'a, Message> {
+    container(
+        column![
+            text(label).size(10.0).color(t.text_muted),
+            text(value).size(t.font_sm).color(t.text_primary),
+        ]
+        .spacing(3),
+    )
+    .width(Length::Fill)
+    .padding([9, 11])
+    .style(theme::container_elevated(t))
+    .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn analytics_hourly_bars_show_nonzero_counts() {
+        let mut counts = [0; 24];
+        counts[3] = 1;
+        counts[23] = 2;
+        let heights = hourly_bar_heights(&counts);
+        assert_eq!(heights[0], 0.0);
+        assert_eq!(heights[3], 90.0);
+        assert_eq!(heights[23], 180.0);
+        assert!(hourly_bar_heights(&[0; 24]).iter().all(|h| *h == 0.0));
     }
 }

@@ -1,73 +1,162 @@
 //! Desktop shell, navigation and window router.
 
 pub mod agent;
+mod agent_conversation;
 pub mod analytics;
 pub mod bot_channel;
 pub mod browse;
+mod components;
 pub mod data_center;
 pub mod export;
 pub mod home;
 pub mod layout;
+mod library;
 pub mod mcp;
 pub mod moments;
 pub mod search;
 pub mod settings;
+mod shell;
 
-use iced::widget::{
-    Column, Space, button, column, container, image, row, scrollable, text, text_input,
-};
-use iced::{Alignment, Color, ContentFit, Element, Length};
+use iced::widget::{Space, button, column, container, image, mouse_area, opaque, row, stack, text};
+use iced::{Alignment, Element, Length};
 
 use crate::demo;
 use crate::state::{Message, MosuApp, NavTab, WindowKind};
-use crate::theme::{self, DesignTokens, ThemeMode};
+use crate::theme::{self, DesignTokens};
+
+/// Converts low-level resolver failures into safe, actionable user-facing copy.
+pub(crate) fn media_error_text(error: &str) -> &str {
+    if error.contains("not found") || error.contains("未找到") || error.contains("不存在") {
+        "媒体文件尚未缓存到本机；请先在原客户端下载或打开一次后重试"
+    } else {
+        "媒体暂时无法加载；请检查本地缓存后重试"
+    }
+}
+
+/// Read-only, input-shaped field used when demo redaction is active. Keeping
+/// masked text out of editable widgets prevents a later edit from feeding the
+/// redacted placeholder back into application state.
+pub(crate) fn readonly_sensitive_input<'a>(
+    display: String,
+    placeholder: &'static str,
+    t: DesignTokens,
+) -> Element<'a, Message> {
+    let empty = display.is_empty();
+    container(
+        text(if empty {
+            placeholder.to_string()
+        } else {
+            display
+        })
+        .size(t.font_sm)
+        .color(if empty {
+            t.text_muted
+        } else {
+            t.text_secondary
+        }),
+    )
+    .width(Length::Fill)
+    .padding([8, 9])
+    .style(theme::container_input(t))
+    .into()
+}
+
+/// Groups large counts with ASCII thousands separators so six-digit archive
+/// totals remain scannable in dense desktop layouts.
+pub(crate) fn format_count(value: u64) -> String {
+    let raw = value.to_string();
+    let mut out = String::with_capacity(raw.len() + raw.len() / 3);
+    for (index, ch) in raw.chars().enumerate() {
+        if index > 0 && (raw.len() - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
 
 /// The main window has a quiet icon rail, a context pane and a single work pane.
-/// All work tabs use the same 48px title bar; navigation never replaces the
+/// All work tabs use the same 52px title bar; navigation never replaces the
 /// window and never discards an open dataset or a running request.
 #[must_use]
 pub fn view(app: &MosuApp) -> Element<'_, Message> {
     let t = app.theme_mode.tokens();
-    if app.command_open {
-        return command_palette(app, t);
+    if app.library.covered {
+        return library::cover(t);
     }
-    let grid = iced::widget::pane_grid(&app.layout.panes, |_, pane, _| match pane {
-        crate::views::layout::WorkPane::Context => {
-            iced::widget::pane_grid::Content::new(build_context(app, t))
-        }
-        crate::views::layout::WorkPane::Workspace => {
-            let work = column![
-                build_header(app, t),
-                container(build_body(app, t))
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-            ]
-            .width(Length::Fill)
-            .height(Length::Fill);
-            iced::widget::pane_grid::Content::new(work)
-        }
-    })
-    .spacing(0)
-    .on_resize(8, Message::PaneResized)
-    .style(theme::pane(t));
-    let shell = container(
-        row![
-            build_rail(app, t),
-            container(grid.height(Length::Fill))
+    if app.command_open {
+        return shell::command::command_palette(app, t);
+    }
+    let workspace = || {
+        column![
+            shell::header::build_header(app, t),
+            container(build_body(app, t))
                 .width(Length::Fill)
                 .height(Length::Fill)
         ]
-        .height(Length::Fill),
-    )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .style(theme::container_canvas(t));
+        .width(Length::Fill)
+        .height(Length::Fill)
+    };
+    let content: Element<'_, Message> = if app.layout.compact() {
+        let work = workspace();
+        if app.layout.drawer_open {
+            let drawer = row![
+                opaque(
+                    container(shell::context::build_context(app, t))
+                        .width(app.layout.context_width)
+                ),
+                mouse_area(
+                    container(Space::new().width(Length::Fill).height(Length::Fill)).style(|_| {
+                        container::Style {
+                            background: Some(iced::Color::BLACK.scale_alpha(0.20).into()),
+                            ..Default::default()
+                        }
+                    })
+                )
+                .on_press(Message::ToggleLayoutContext)
+            ]
+            .height(Length::Fill);
+            stack![work, opaque(drawer)].into()
+        } else {
+            work.into()
+        }
+    } else {
+        iced::widget::pane_grid(&app.layout.panes, |_, pane, _| match pane {
+            layout::WorkPane::Context => {
+                iced::widget::pane_grid::Content::new(shell::context::build_context(app, t))
+            }
+            layout::WorkPane::Workspace => iced::widget::pane_grid::Content::new(workspace()),
+        })
+        .spacing(0)
+        .on_resize(8, Message::PaneResized)
+        .style(theme::pane(t))
+        .height(Length::Fill)
+        .into()
+    };
+    let inner: Element<Message> = if app.library.book.dock {
+        column![content, shell::rail::dock(app, t)]
+            .height(Length::Fill)
+            .into()
+    } else {
+        row![
+            shell::rail::build_rail(app, t),
+            container(content).width(Length::Fill).height(Length::Fill)
+        ]
+        .height(Length::Fill)
+        .into()
+    };
+    let shell = container(inner)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(theme::container_canvas(t));
     shell.into()
 }
 
 fn build_body(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
     match app.active_tab {
         NavTab::Home => home::view(app, t),
+        NavTab::Diary => library::diary(app, t),
+        NavTab::Companion => library::companion(app, t),
         NavTab::DataCenter => data_center::view(app, t),
         NavTab::Browse => browse::view(app, t),
         NavTab::Moments => moments::view(app, t),
@@ -81,425 +170,53 @@ fn build_body(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
     }
 }
 
-fn rail_entry<'a>(tab: NavTab, active: NavTab, t: DesignTokens) -> Element<'a, Message> {
-    let label = text(tab.label()).size(t.font_xs);
-    let icon = button(theme::icon(
-        tab.command_icon(),
-        if tab == active {
-            t.accent_primary
-        } else {
-            t.text_secondary
-        },
-    ))
-    .width(Length::Fixed(36.0))
-    .height(Length::Fixed(36.0))
-    .padding(8)
-    .style(theme::button_tool(t, tab == active))
-    .on_press(Message::SelectTab(tab));
-    let entry = column![
-        icon,
-        label.color(if tab == active {
-            t.accent_primary
-        } else {
-            t.text_muted
-        })
-    ]
-    .spacing(2)
-    .align_x(Alignment::Center);
-    button(entry)
-        .width(Length::Fixed(52.0))
-        .height(Length::Fixed(54.0))
-        .padding(0)
-        .style(theme::button_tool(t, tab == active))
-        .on_press(Message::SelectTab(tab))
-        .into()
-}
-
-fn build_rail(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
-    let mut entries = Column::new().spacing(4).align_x(Alignment::Center);
-    for tab in [
-        NavTab::Home,
-        NavTab::Browse,
-        NavTab::Moments,
-        NavTab::Analytics,
-        NavTab::Agent,
-        NavTab::DataCenter,
-        NavTab::Settings,
-    ] {
-        entries = entries.push(rail_entry(tab, app.active_tab, t));
-    }
-    let logo = container(text("M").size(t.font_md).color(Color::WHITE))
-        .width(32)
-        .height(32)
-        .center(32)
-        .style(theme::container_badge(
-            t.accent_primary,
-            Color::WHITE,
-            t.radius_md,
-        ));
-    let rail = container(
-        column![
-            container(logo).padding(iced::Padding {
-                top: 16.0,
-                right: 0.0,
-                bottom: 14.0,
-                left: 0.0
-            }),
-            button(theme::icon(
-                "panel",
-                if app.layout.context_open {
-                    t.accent_primary
-                } else {
-                    t.text_secondary
-                },
-            ))
-            .padding(8)
-            .style(theme::button_tool(
-                t,
-                app.layout.context_open && app.layout.viewport >= 1000.0
-            ))
-            .on_press(Message::ToggleLayoutContext),
-            scrollable(entries).height(Length::Fill),
-        ]
-        .align_x(Alignment::Center)
-        .height(Length::Fill),
-    )
-    .width(Length::Fixed(56.0))
-    .height(Length::Fill)
-    .style(theme::container_sidebar(t));
-    rail.into()
-}
-
-fn build_context(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
-    let title = app.active_tab.label();
-    let body: Element<'_, Message> = match app.active_tab {
-        NavTab::Browse => browse::context_view(app, t),
-        NavTab::Agent => agent::context_view(app, t),
-        NavTab::Analytics => analytics::context_view(app, t),
-        NavTab::Home => {
-            let mut col = Column::new().spacing(2);
-            for tab in [
-                NavTab::Browse,
-                NavTab::Analytics,
-                NavTab::Agent,
-                NavTab::DataCenter,
-                NavTab::Search,
-                NavTab::Moments,
-            ] {
-                col = col.push(
-                    button(
-                        row![
-                            theme::icon(tab.command_icon(), t.text_secondary),
-                            text(tab.label()).size(t.font_sm),
-                            Space::with_width(Length::Fill),
-                            text(tab.context_hint()).size(t.font_xs).color(t.text_muted)
-                        ]
-                        .spacing(10)
-                        .align_y(Alignment::Center),
-                    )
-                    .width(Length::Fill)
-                    .padding([10, 16])
-                    .style(theme::button_tool(t, false))
-                    .on_press(Message::SelectTab(tab)),
-                );
-            }
-            column![
-                context_heading("工作区", t),
-                col,
-                context_heading("本地索引", t),
-                nav_line("消息", app.overview.total_messages, t),
-                nav_line("会话", app.overview.total_sessions, t),
-                nav_line("联系人", app.overview.total_contacts, t),
-                container(
-                    text(demo::mask_path(
-                        &app.db_path.display().to_string(),
-                        app.demo_mode
-                    ))
-                    .size(t.font_xs)
-                    .color(t.text_muted)
-                )
-                .padding([12, 16]),
-            ]
-            .spacing(6)
-            .into()
-        }
-        _ => {
-            let hint = match app.active_tab {
-                NavTab::DataCenter => "接入、同步、索引",
-                NavTab::Moments => "朋友圈内容",
-                NavTab::Search => "全文检索",
-                NavTab::Export => "本地导出",
-                NavTab::BotChannel => "分身与通道",
-                NavTab::Mcp => "工具协议",
-                NavTab::Settings => "模型与隐私",
-                _ => "",
-            };
-            column![
-                context_heading(title, t),
-                container(text(hint).size(t.font_sm).color(t.text_muted)).padding([4, 16]),
-                Space::with_height(16),
-                container(text("常用工作区").size(t.font_xs).color(t.text_muted)).padding([0, 16]),
-                Column::from_iter(
-                    [NavTab::Browse, NavTab::Analytics, NavTab::Agent]
-                        .into_iter()
-                        .map(|tab| {
-                            button(
-                                row![
-                                    theme::icon(tab.command_icon(), t.text_secondary),
-                                    text(tab.label()).size(t.font_sm)
-                                ]
-                                .spacing(10),
-                            )
-                            .width(Length::Fill)
-                            .padding([10, 16])
-                            .style(theme::button_tool(t, false))
-                            .on_press(Message::SelectTab(tab))
-                            .into()
-                        })
-                ),
-            ]
-            .spacing(6)
-            .into()
-        }
-    };
-    // Browse owns its session-list scroll area; other contexts are short
-    // index/navigation summaries and scroll as one block.
-    let context_body: Element<'_, Message> = if app.active_tab == NavTab::Browse {
-        container(body)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
-    } else {
-        container(scrollable(body).height(Length::Fill))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
-    };
-    container(
-        column![
-            container(text(title).size(t.font_md).color(t.text_primary))
-                .height(48)
-                .padding([0, 16]),
-            context_body
-        ]
-        .height(Length::Fill),
-    )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .style(theme::container_sidebar(t))
-    .into()
-}
-
-fn context_heading<'a>(label: &'a str, t: DesignTokens) -> Element<'a, Message> {
-    container(text(label).size(t.font_xs).color(t.text_muted))
-        .padding(iced::Padding {
-            top: 20.0,
-            right: 16.0,
-            bottom: 8.0,
-            left: 16.0,
-        })
-        .into()
-}
-
-fn nav_line<'a>(label: &'a str, value: u64, t: DesignTokens) -> Element<'a, Message> {
-    row![
-        text(label).size(t.font_sm).color(t.text_secondary),
-        Space::with_width(Length::Fill),
-        text(value.to_string()).size(t.font_xs).color(t.text_muted)
-    ]
-    .padding([7, 16])
-    .into()
-}
-
-fn build_header(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
-    let search: Element<'_, Message> = if app.active_tab != NavTab::Search {
-        let placeholder = if app.active_tab == NavTab::Browse {
-            "搜索会话"
-        } else {
-            "搜索工作区  ⌘ K"
-        };
-        button(text(placeholder).size(t.font_xs).color(t.text_muted))
-            .padding([7, 12])
-            .style(theme::button_secondary(t))
-            .on_press(Message::OpenCommand)
-            .into()
-    } else {
-        button(text("返回聊天").size(t.font_xs))
-            .padding([7, 12])
-            .style(theme::button_tool(t, false))
-            .on_press(Message::SelectTab(NavTab::Browse))
-            .into()
-    };
-    let bar: Element<'_, Message> = row![
-        text(app.active_tab.label())
-            .size(t.font_md)
-            .color(t.text_primary),
-        Space::with_width(Length::Fill),
-        search,
-        button(theme::icon(
-            if app.theme_mode == ThemeMode::Light {
-                "moon"
-            } else {
-                "sun"
-            },
-            t.text_secondary,
-        ))
-        .padding(8)
-        .style(theme::button_tool(t, false))
-        .on_press(Message::ToggleTheme),
-        button(text(if app.demo_mode { "脱敏" } else { "展示" }).size(t.font_xs))
-            .padding([6, 8])
-            .style(theme::button_tool(t, app.demo_mode))
-            .on_press(Message::ToggleDemoMode),
-    ]
-    .spacing(6)
-    .align_y(Alignment::Center)
-    .into();
-    let rule = container(Space::new(0, 0)).height(1);
-    column![
-        container(bar)
-            .height(47)
-            .width(Length::Fill)
-            .align_y(Alignment::Center)
-            .padding([10, 16]),
-        container(rule)
-            .height(1)
-            .width(Length::Fill)
-            .style(theme::container_sidebar(t)),
-    ]
-    .into()
-}
-
-fn command_palette(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
-    let mut options = Column::new().spacing(2);
-    let filter = app.command_filter.trim().to_lowercase();
-    let mut matches = 0usize;
-    for tab in NavTab::ALL {
-        let searchable = format!("{} {}", tab.label().to_lowercase(), tab.command_icon());
-        if !filter.is_empty() && !searchable.contains(&filter) {
-            continue;
-        }
-        matches += 1;
-        let detail = match tab {
-            NavTab::Browse => "搜索并浏览本地聊天",
-            NavTab::Analytics => "统计活动、关键词与情感",
-            NavTab::Agent => "只读取证与运行详情",
-            NavTab::DataCenter => "导入、验证、同步及重建",
-            _ => tab.label(),
-        };
-        options = options.push(
-            button(
-                row![
-                    theme::icon(tab.command_icon(), t.text_secondary),
-                    column![
-                        text(tab.label()).size(t.font_sm).color(t.text_primary),
-                        text(detail).size(t.font_xs).color(t.text_muted)
-                    ]
-                ]
-                .spacing(12),
-            )
-            .width(Length::Fill)
-            .padding([8, 12])
-            .style(theme::button_tool(t, false))
-            .on_press(Message::SelectTab(tab)),
-        );
-    }
-    if matches == 0 {
-        options = options.push(
-            container(text("没有匹配的工作区").size(t.font_sm).color(t.text_muted))
-                .padding([24, 12]),
-        );
-    }
-    let search_row = row![
-        theme::icon("search", t.text_muted),
-        text_input(
-            "按名称或英文别名跳转，例如 agent、chat、analysis…",
-            &app.command_filter
-        )
-        .id(iced::widget::text_input::Id::new("mosu-command"))
-        .on_input(Message::CommandFilterChanged)
-        .on_submit(Message::SelectTab(app.command_target()))
-        .padding([9, 8])
-        .size(t.font_md)
-        .style(theme::text_input_style(t))
-        .width(Length::Fill),
-        button(theme::icon("close", t.text_secondary))
-            .padding(7)
-            .style(theme::button_tool(t, false))
-            .on_press(Message::CloseCommand),
-    ]
-    .spacing(10)
-    .align_y(Alignment::Center);
-    let palette = container(
-        column![
-            row![
-                text("快速跳转").size(t.font_lg).color(t.text_primary),
-                Space::with_width(Length::Fill),
-                text(format!("{matches} 项"))
-                    .size(t.font_xs)
-                    .color(t.text_muted),
-            ]
-            .align_y(Alignment::Center),
-            search_row,
-            container(scrollable(options).style(theme::scroll(t)))
-                .height(Length::Fixed(430.0))
-                .width(Length::Fill),
-            text("Enter 打开  ·  Esc 关闭")
-                .size(t.font_xs)
-                .color(t.text_muted),
-        ]
-        .spacing(12),
-    )
-    .width(Length::Fill)
-    .max_width(620.0)
-    .padding(16)
-    .style(theme::container_surface(t));
-    container(
-        column![
-            container(
-                button(
-                    row![
-                        theme::icon("back", t.text_secondary),
-                        text("返回工作台").size(t.font_xs).color(t.text_secondary),
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
-                )
-                .padding([5, 8])
-                .style(theme::button_tool(t, false))
-                .on_press(Message::CloseCommand)
-            )
-            .width(Length::Fill)
-            .padding([12, 16]),
-            palette,
-        ]
-        .align_x(Alignment::Center)
-        .height(Length::Fill),
-    )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .style(theme::container_canvas(t))
-    .into()
-}
-
-/// Renders a dedicated native window. The shared state is global, but each
-/// window renders just its workflow instead of duplicating the main sidebar.
+/// Independent windows share the same state and privacy curtain.
 #[must_use]
 pub fn window_view(app: &MosuApp, kind: WindowKind) -> Element<'_, Message> {
     if kind == WindowKind::Main {
         return view(app);
     }
     let t = app.theme_mode.tokens();
-    let body: Element<'_, Message> = match kind {
-        WindowKind::Chat => browse::compact_view(app, t),
-        WindowKind::Moments => moments::view(app, t),
-        WindowKind::Analytics => analytics::view(app, t),
-        WindowKind::Agent => agent::view(app, t),
-        WindowKind::CloneTwin => bot_channel::view(app, t),
+    if app.library.covered {
+        return library::cover(t);
+    }
+    let body = match kind {
+        WindowKind::Companion => library::companion(app, t),
+        WindowKind::Main => view(app),
         WindowKind::Media => media_view(app, t),
-        WindowKind::Main => unreachable!(),
+        WindowKind::Chat => row![
+            container(browse::context_view(app, t))
+                .width(262)
+                .height(Length::Fill)
+                .style(theme::container_sidebar(t)),
+            container(browse::view(app, t))
+                .width(Length::Fill)
+                .height(Length::Fill)
+        ]
+        .into(),
+        WindowKind::Agent => row![
+            container(agent::context_view(app, t))
+                .width(262)
+                .height(Length::Fill)
+                .style(theme::container_sidebar(t)),
+            container(agent::view(app, t))
+                .width(Length::Fill)
+                .height(Length::Fill)
+        ]
+        .into(),
+        WindowKind::Analytics => analytics::view(app, t),
+        WindowKind::Moments => moments::view(app, t),
+        WindowKind::CloneTwin => bot_channel::view(app, t),
     };
-    container(body)
+    let mut frame = column![components::data_origin(app.using_demo_fallback, t)];
+    if kind == WindowKind::Companion
+        && !app.demo_mode
+        && let Some(error) = &app.status_banner
+        && (error.contains("提醒内容") || error.contains("笔记目录"))
+    {
+        frame = frame.push(text(error).size(t.font_xs).color(t.status_err));
+    }
+    container(frame.push(body).height(Length::Fill))
         .width(Length::Fill)
         .height(Length::Fill)
         .padding(t.space_md)
@@ -520,10 +237,22 @@ fn media_view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
         .style(theme::container_surface(t))
         .into();
     };
+    if app.demo_mode {
+        return container(
+            text("演示脱敏已隐藏媒体预览")
+                .size(t.font_sm)
+                .color(t.text_muted),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .center(Length::Fill)
+        .style(theme::container_surface(t))
+        .into();
+    }
     let message = app
         .session_messages
         .iter()
-        .find(|message| message.id == preview.message_id);
+        .find(|message| message.source == preview.key.source && message.id == preview.key.id);
     let mut body = column![
         text(demo::mask_content(&preview.caption, app.demo_mode))
             .size(t.font_sm)
@@ -533,14 +262,29 @@ fn media_view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
     .align_x(Alignment::Center);
     if matches!(
         preview.kind,
-        mosu_model::MediaKind::Image | mosu_model::MediaKind::Emoticon
+        mosu_model::MediaKind::Image
+            | mosu_model::MediaKind::Emoticon
+            | mosu_model::MediaKind::Thumbnail
     ) {
-        if let Some(handle) = app.image_cache.get(&preview.message_id).cloned() {
+        let images = if preview.key.moment_index.is_some() {
+            &app.moment_images
+        } else {
+            &app.chat_images
+        };
+        if let Some(Ok(handle)) = images.get(&preview.key) {
             body = body.push(
-                image(handle)
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .content_fit(ContentFit::Contain),
+                column![
+                    text("滚轮缩放，拖动查看细节")
+                        .size(t.font_xs)
+                        .color(t.text_muted),
+                    image::Viewer::<image::Handle>::new(handle.clone())
+                        .min_scale(0.2)
+                        .max_scale(10.0)
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                ]
+                .spacing(8)
+                .height(Length::Fill),
             );
         } else {
             body = body.push(
@@ -554,7 +298,7 @@ fn media_view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
             button(text("播放语音").size(t.font_sm))
                 .padding([9, 16])
                 .style(theme::button_primary(t))
-                .on_press(Message::PlayVoice(preview.message_id.clone())),
+                .on_press(Message::PlayVoice(preview.key.id.clone())),
         );
         if let Some(status) = &app.voice_status {
             body = body.push(text(status.clone()).size(t.font_xs).color(t.text_muted));
@@ -583,10 +327,18 @@ fn media_view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
             button(text("用系统播放器打开").size(t.font_sm))
                 .padding([9, 16])
                 .style(theme::button_primary(t))
-                .on_press(Message::OpenMediaExternal(preview.message_id.clone())),
+                .on_press(Message::OpenMediaExternal(preview.key.id.clone())),
         );
         if let Some(status) = &app.media_external_status {
-            body = body.push(text(status.clone()).size(t.font_xs).color(t.text_muted));
+            body = body.push(
+                text(if app.demo_mode {
+                    "媒体打开状态已更新（演示脱敏已隐藏路径）".to_string()
+                } else {
+                    status.clone()
+                })
+                .size(t.font_xs)
+                .color(t.text_muted),
+            );
         }
     }
     container(body)

@@ -6,7 +6,7 @@ use mosu_model::{
     ChatDataSource, Contact, MediaRef, Message, MessageKind, MessageQuery, Moment, MosuError,
     Result, SearchHit, SearchQuery, SearchResult, Session, SessionKind, SourceKind,
 };
-use rusqlite::{Connection, OpenFlags, Row, params_from_iter, types::Value};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params_from_iter, types::Value};
 use serde::{Deserialize, Serialize};
 
 use crate::sandbox::ReadOnlySqlSandbox;
@@ -248,6 +248,39 @@ impl IndexStore {
         Ok(messages)
     }
 
+    /// Loads the nearest messages strictly before a (timestamp, id) cursor,
+    /// returning them in chat order.
+    pub fn messages_before(
+        &self,
+        source: SourceKind,
+        session_id: &str,
+        cursor_timestamp_ms: i64,
+        cursor_id: &str,
+        limit: usize,
+    ) -> Result<Vec<Message>> {
+        let sql = format!(
+            "SELECT {MESSAGE_COLUMNS} FROM unified_messages m \
+             WHERE m.source = ?1 AND m.session_id = ?2 AND (m.timestamp_ms, m.id) < (?3, ?4) \
+             ORDER BY m.timestamp_ms DESC, m.id DESC LIMIT ?5"
+        );
+        let mut stmt = self.conn.prepare(&sql).map_err(db_err)?;
+        let rows = stmt
+            .query_map(
+                rusqlite::params![
+                    source.as_str(),
+                    session_id,
+                    cursor_timestamp_ms,
+                    cursor_id,
+                    usize_to_i64(limit)
+                ],
+                row_to_message,
+            )
+            .map_err(db_err)?;
+        let mut messages = rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_err)?;
+        messages.reverse();
+        Ok(messages)
+    }
+
     /// Loads up to `limit` messages from a session inside a timestamp window,
     /// returned in natural chat order. Used by date navigation.
     pub fn messages_for_session_range(
@@ -359,67 +392,49 @@ impl IndexStore {
         before: usize,
         after: usize,
     ) -> Result<Vec<Message>> {
-        let target_ts: Option<i64> = self
+        let target_sql = format!(
+            "SELECT {MESSAGE_COLUMNS} FROM unified_messages m \
+             WHERE m.source = ?1 AND m.session_id = ?2 AND m.id = ?3"
+        );
+        let target = self
             .conn
             .query_row(
-                "SELECT timestamp_ms FROM unified_messages \
-                 WHERE source = ?1 AND session_id = ?2 AND id = ?3",
+                &target_sql,
                 rusqlite::params![source.as_str(), session_id, message_id],
-                |row| row.get(0),
+                row_to_message,
             )
-            .ok();
-        let Some(target_ts) = target_ts else {
-            return self.messages_for_session(source, session_id, before + after + 1, 0);
+            .optional()
+            .map_err(db_err)?;
+        let Some(target) = target else {
+            let limit = before.saturating_add(after).saturating_add(1);
+            return self.messages_for_session(source, session_id, limit, 0);
         };
 
-        let before_sql = format!(
-            "SELECT {MESSAGE_COLUMNS} FROM unified_messages m \
-             WHERE m.source = ?1 AND m.session_id = ?2 AND m.timestamp_ms <= ?3 \
-             ORDER BY m.timestamp_ms DESC, m.id DESC LIMIT ?4"
-        );
         let after_sql = format!(
             "SELECT {MESSAGE_COLUMNS} FROM unified_messages m \
-             WHERE m.source = ?1 AND m.session_id = ?2 AND m.timestamp_ms > ?3 \
-             ORDER BY m.timestamp_ms ASC, m.id ASC LIMIT ?4"
+             WHERE m.source = ?1 AND m.session_id = ?2 AND (m.timestamp_ms, m.id) > (?3, ?4) \
+             ORDER BY m.timestamp_ms ASC, m.id ASC LIMIT ?5"
         );
-        let mut before_msgs = {
-            let mut stmt = self.conn.prepare(&before_sql).map_err(db_err)?;
-            let rows = stmt
-                .query_map(
-                    rusqlite::params![
-                        source.as_str(),
-                        session_id,
-                        target_ts,
-                        usize_to_i64(before.saturating_add(1))
-                    ],
-                    row_to_message,
-                )
-                .map_err(db_err)?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(row.map_err(db_err)?);
-            }
-            out.reverse();
-            out
-        };
-        let after_msgs = {
-            let mut stmt = self.conn.prepare(&after_sql).map_err(db_err)?;
-            let rows = stmt
-                .query_map(
-                    rusqlite::params![source.as_str(), session_id, target_ts, usize_to_i64(after)],
-                    row_to_message,
-                )
-                .map_err(db_err)?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(row.map_err(db_err)?);
-            }
-            out
-        };
-        before_msgs.extend(after_msgs);
-        let mut seen = std::collections::HashSet::new();
-        before_msgs.retain(|m| seen.insert(m.id.clone()));
-        Ok(before_msgs)
+        let mut messages =
+            self.messages_before(source, session_id, target.timestamp_ms, message_id, before)?;
+        let mut stmt = self.conn.prepare(&after_sql).map_err(db_err)?;
+        let rows = stmt
+            .query_map(
+                rusqlite::params![
+                    source.as_str(),
+                    session_id,
+                    target.timestamp_ms,
+                    message_id,
+                    usize_to_i64(after)
+                ],
+                row_to_message,
+            )
+            .map_err(db_err)?;
+        messages.push(target);
+        for row in rows {
+            messages.push(row.map_err(db_err)?);
+        }
+        Ok(messages)
     }
 
     /// Returns the latest indexed message timestamp (ms) for `source`, if any.
@@ -485,7 +500,7 @@ impl IndexStore {
                     m.sender_id, m.sender_name, m.content, m.media_json, m.raw_type \
              FROM unified_messages m \
              {where_sql} \
-             ORDER BY m.timestamp_ms DESC \
+             ORDER BY m.timestamp_ms DESC, m.source ASC, m.id ASC \
              LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
         );
 
@@ -555,7 +570,7 @@ impl IndexStore {
              FROM messages_fts \
              JOIN unified_messages m ON m.rowid = messages_fts.rowid \
              {where_sql} \
-             ORDER BY rank ASC, m.timestamp_ms DESC \
+             ORDER BY rank ASC, m.timestamp_ms DESC, m.source ASC, m.id ASC \
              LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
         );
 
@@ -631,7 +646,7 @@ impl IndexStore {
                     m.sender_id, m.sender_name, m.content, m.media_json, m.raw_type \
              FROM unified_messages m \
              {where_sql} \
-             ORDER BY m.timestamp_ms DESC \
+             ORDER BY m.timestamp_ms DESC, m.source ASC, m.id ASC \
              LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
         );
 
@@ -1016,4 +1031,54 @@ fn usize_to_i64(v: usize) -> i64 {
 
 fn u64_to_i64(v: u64) -> i64 {
     i64::try_from(v).unwrap_or(i64::MAX)
+}
+
+#[cfg(test)]
+mod paging_tests {
+    use super::*;
+
+    #[test]
+    fn cursor_and_search_context_order_identical_timestamps_by_id() {
+        let store = IndexStore::open_in_memory().unwrap();
+        for (source, session, id, timestamp) in [
+            ("wechat", "s", "z-old", 99),
+            ("wechat", "s", "c", 100),
+            ("wechat", "s", "a", 100),
+            ("wechat", "s", "d", 100),
+            ("wechat", "s", "b", 100),
+            ("wechat", "s", "e", 100),
+            ("wechat", "other", "00-other", 100),
+            ("qqnt", "s", "00-qq", 100),
+            ("wechat", "s", "a-new", 101),
+        ] {
+            store
+                .connection()
+                .execute(
+                    "INSERT INTO unified_messages
+                    (source, session_id, id, timestamp_ms, kind, sender_id, sender_name, content)
+                 VALUES (?1, ?2, ?3, ?4, 'text', 'sender', 'Sender', 'fixture')",
+                    rusqlite::params![source, session, id, timestamp],
+                )
+                .unwrap();
+        }
+
+        let context = store
+            .messages_around(SourceKind::WeChat, "s", "c", 1, 1)
+            .unwrap();
+        let ids: Vec<_> = context.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["b", "c", "d"]);
+
+        let oldest = &context[0];
+        let page = store
+            .messages_before(SourceKind::WeChat, "s", oldest.timestamp_ms, &oldest.id, 2)
+            .unwrap();
+        let ids: Vec<_> = page.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["z-old", "a"]);
+        assert!(
+            store
+                .messages_before(SourceKind::WeChat, "s", 99, "z-old", 2)
+                .unwrap()
+                .is_empty()
+        );
+    }
 }

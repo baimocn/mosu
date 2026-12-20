@@ -14,10 +14,11 @@ members = [
     "crates/mosu-mcp",
     "crates/mosu-cli",
     "crates/mosu-gui",
+    "crates/mosu-gui/iced-compat",
 ]
 
 [workspace.package]
-version = "2.0.0-alpha.6"
+version = "2.0.0-alpha.7"
 edition = "2024"
 license = "MIT"
 

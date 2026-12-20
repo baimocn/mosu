@@ -15,16 +15,37 @@ use mosu_model::{Message as ChatMessage, MessageKind, SourceKind};
 use std::collections::HashSet;
 
 pub fn context_view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
-    let tools = row![
-        text_input("筛选会话", &app.session_filter)
+    let filter_field: Element<'_, Message> = if app.demo_mode {
+        super::readonly_sensitive_input(
+            demo::mask_content(&app.session_filter, true),
+            "搜索会话",
+            t,
+        )
+    } else {
+        text_input("搜索会话", &app.session_filter)
             .on_input(Message::SessionFilterChanged)
             .padding([7, 9])
             .size(t.font_sm)
-            .style(theme::text_input_style(t)),
-        button(text("…").size(t.font_md))
-            .padding([6, 8])
-            .style(theme::button_tool(t, app.show_empty_sessions))
-            .on_press(Message::ToggleShowEmptySessions),
+            .style(theme::text_input_style(t))
+            .into()
+    };
+    let tools = row![
+        filter_field,
+        button(theme::icon(
+            if app.show_empty_sessions {
+                "check"
+            } else {
+                "filter"
+            },
+            if app.show_empty_sessions {
+                t.accent_primary
+            } else {
+                t.text_muted
+            },
+        ))
+        .padding(7)
+        .style(theme::button_tool(t, app.show_empty_sessions))
+        .on_press(Message::ToggleShowEmptySessions),
     ]
     .spacing(6)
     .align_y(Alignment::Center);
@@ -38,17 +59,18 @@ pub fn context_view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
         );
     }
     let mut sessions = Column::new().spacing(0);
-    let filtered = app.filtered_sessions();
-    if filtered.is_empty() {
+    let (visible, total) = app.session_list_page();
+    let shown = visible.len();
+    if visible.is_empty() {
         sessions = sessions.push(
             container(text("没有匹配的会话").size(t.font_sm).color(t.text_muted)).padding(22),
         );
     }
-    for sess in filtered.iter() {
-        let selected = app.selected_session_id.as_deref() == Some(sess.id.as_str())
-            && app
-                .selected_session_source
-                .is_none_or(|source| source == sess.source);
+    for sess in visible {
+        let selected = app
+            .selected_session
+            .as_ref()
+            .is_some_and(|key| key.id == sess.id && key.source == sess.source);
         let title = demo::mask_name(&sess.title, app.demo_mode);
         let preview = sess
             .last_message_preview
@@ -63,16 +85,12 @@ pub fn context_view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
         let avatar = container(
             text(avatar_initial(&title))
                 .size(t.font_sm)
-                .color(Color::WHITE),
+                .color(src_color),
         )
         .width(34)
         .height(34)
         .center(34)
-        .style(theme::container_badge(
-            src_color,
-            Color::WHITE,
-            t.radius_pill,
-        ));
+        .style(theme::source_badge(t, src_color));
         let item = button(
             row![
                 avatar,
@@ -116,23 +134,57 @@ pub fn context_view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
         // Shading part of a row, not a box around every thumbnail, helps scanning.
         sessions = sessions.push(item);
     }
+    if shown < total {
+        sessions = sessions.push(
+            container(
+                button(text("加载更多会话").size(t.font_xs))
+                    .padding([5, 12])
+                    .style(theme::button_secondary(t))
+                    .on_press(Message::MoreSessions),
+            )
+            .center_x(Length::Fill)
+            .padding([8, 10]),
+        );
+    }
+    let count = if shown == total {
+        total.to_string()
+    } else {
+        format!("{shown} / {total}")
+    };
     column![
         container(
             column![
                 container(
                     row![
-                        text("会话").size(t.font_lg).color(t.text_primary),
-                        Space::with_width(Length::Fill),
-                        text(format!("{}", filtered_len(app)))
-                            .size(t.font_xs)
-                            .color(t.text_muted)
+                        text("会话").size(t.font_md).color(t.text_primary),
+                        Space::new().width(Length::Fill),
+                        text(count).size(t.font_xs).color(t.text_muted)
                     ]
                     .spacing(8)
                     .align_y(Alignment::Center)
                 )
                 .padding([16, 14]),
                 tools,
-                filters
+                filters,
+                {
+                    use crate::state::library::{Event, Filter::*};
+                    let mut chips = row![].spacing(2);
+                    for (label, f) in [
+                        ("全部", All),
+                        ("私聊", Friends),
+                        ("群聊", Groups),
+                        ("置顶", Pinned),
+                        ("未读", Unread),
+                    ] {
+                        chips = chips.push(
+                            button(text(label).size(t.font_xs))
+                                .padding([4, 7])
+                                .style(theme::button_tool(t, app.library.filter == f))
+                                .on_press(Event::Filter(f).into()),
+                        );
+                    }
+                    container(chips.wrap()).padding([0, 5])
+                }
             ]
             .spacing(9),
         )
@@ -143,18 +195,11 @@ pub fn context_view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
             left: 4.0
         }),
         scrollable(sessions)
+            .id(MosuApp::session_list_scroll_id())
             .height(Length::Fill)
             .style(theme::scroll(t)),
     ]
     .into()
-}
-
-fn filtered_len(app: &MosuApp) -> usize {
-    app.filtered_sessions().len()
-}
-
-pub fn compact_view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
-    view(app, t)
 }
 
 /// Continuation heuristic depends on sender and time, never on alternating rows.
@@ -176,112 +221,114 @@ fn continues(previous: Option<&ChatMessage>, current: &ChatMessage) -> bool {
 pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
     let visible_msgs: &[ChatMessage] = &app.session_messages;
     let total_msgs = app.session_message_total;
-    let selected = app.selected_session_id.as_deref().and_then(|sid| {
-        app.sessions.iter().find(|s| {
-            s.id == sid
-                && app
-                    .selected_session_source
-                    .is_none_or(|source| s.source == source)
-        })
-    });
-    let title = selected
-        .map(|s| demo::mask_name(&s.title, app.demo_mode))
-        .unwrap_or_else(|| "选择会话".into());
-    let source = selected
-        .map(|s| {
-            if s.source == SourceKind::WeChat {
-                "微信"
-            } else {
-                "QQ NT"
-            }
-        })
-        .unwrap_or("本地索引");
+    let Some(key) = app.selected_session.as_ref() else {
+        return container(
+            text("请选择会话或调整筛选条件")
+                .size(t.font_sm)
+                .color(t.text_muted),
+        )
+        .center(Length::Fill)
+        .style(theme::container_surface(t))
+        .into();
+    };
+    let session = selected_session(app);
+    let title = session
+        .map(|session| demo::mask_name(&session.title, app.demo_mode))
+        .unwrap_or_else(|| "会话".into());
+    let (source, source_color) = match key.source {
+        SourceKind::WeChat => ("微信", t.brand_wechat),
+        SourceKind::QqNt => ("QQ NT", t.brand_qq),
+    };
+    let outside_filter =
+        !session.is_some_and(|session| app.session_matches_browse_filters(session));
     let avatar = container(
         text(avatar_initial(&title))
-            .size(t.font_md)
-            .color(Color::WHITE),
+            .size(t.font_sm)
+            .color(source_color),
     )
-    .width(32)
-    .height(32)
     .center(32)
-    .style(theme::container_badge(
-        selected.map_or(t.accent_primary, |s| {
-            if s.source == SourceKind::WeChat {
-                t.brand_wechat
-            } else {
-                t.brand_qq
-            }
-        }),
-        Color::WHITE,
-        t.radius_pill,
-    ));
-    let loading_state = if app.session_messages_loading {
-        "正在读取…"
+    .style(theme::source_badge(t, source_color));
+    let status = if app.session_messages_loading {
+        "正在读取…".to_string()
+    } else if app.session_messages_error.is_some() {
+        "读取未完成".to_string()
     } else {
-        "已同步"
+        format!("显示 {} / {} 条", visible_msgs.len(), total_msgs)
     };
-    let topbar = container(
-        row![
-            avatar,
-            column![
-                text(title.clone()).size(t.font_md).color(t.text_primary),
-                text(format!(
-                    "{source}  ·  {loading_state}  ·  已加载 {}/{}",
-                    visible_msgs.len(),
-                    total_msgs
-                ))
-                .size(t.font_xs)
-                .color(t.text_muted),
-            ]
-            .spacing(1),
-            Space::with_width(Length::Fill),
-            button(theme::icon("calendar", t.text_secondary))
-                .padding(7)
-                .style(theme::button_tool(t, false))
-                .on_press(Message::JumpToDate),
-            button(
-                text(if app.show_session_details {
-                    "收起详情"
-                } else {
-                    "详情"
-                })
-                .size(t.font_xs)
-            )
-            .padding([6, 8])
-            .style(theme::button_tool(t, app.show_session_details))
-            .on_press(Message::ToggleSessionDetails),
-            button(text("多选").size(t.font_xs))
+    let mut session_status = row![
+        container(text(source).size(10.0).color(source_color))
+            .padding([1, 5])
+            .style(theme::source_badge(t, source_color)),
+        text(status).size(t.font_xs).color(t.text_muted),
+    ]
+    .spacing(5)
+    .align_y(Alignment::Center);
+    if app.using_demo_fallback {
+        session_status = session_status.push(text("演示数据").size(t.font_xs).color(t.text_muted));
+    }
+    if outside_filter {
+        session_status =
+            session_status.push(text("筛选外会话").size(t.font_xs).color(t.text_muted));
+    }
+    let topbar =
+        container(
+            row![
+                avatar,
+                column![
+                    text(title.clone()).size(t.font_sm).color(t.text_primary),
+                    session_status,
+                ]
+                .spacing(1),
+                Space::new().width(Length::Fill),
+                button(text("查找").size(t.font_xs))
+                    .padding([6, 8])
+                    .style(theme::button_tool(t, false))
+                    .on_press_maybe(app.selected_session.clone().map(|key| Message::Search(
+                        crate::state::search::Event::Session(Some(key))
+                    ))),
+                button(text("问管家").size(t.font_xs))
+                    .padding([6, 8])
+                    .style(theme::button_tool(t, false))
+                    .on_press_maybe(
+                        (app.selected_session.is_some() && !app.demo_mode)
+                            .then_some(crate::state::library::Event::AskSession.into())
+                    ),
+                button(
+                    text(if app.show_session_details {
+                        "收起详情"
+                    } else {
+                        "详情"
+                    })
+                    .size(t.font_xs)
+                )
                 .padding([6, 8])
-                .style(theme::button_tool(t, app.message_selection_mode))
-                .on_press(Message::ToggleMessageSelectionMode),
-            button(theme::icon("more", t.text_secondary))
-                .padding(7)
-                .style(theme::button_tool(t, app.message_menu_open))
-                .on_press(Message::ToggleMessageMenu),
-        ]
-        .spacing(4)
-        .align_y(Alignment::Center),
-    )
-    .height(48)
-    .padding([0, 16]);
+                .style(theme::button_tool(t, app.show_session_details))
+                .on_press(Message::ToggleSessionDetails),
+                button(text("多选").size(t.font_xs))
+                    .padding([6, 8])
+                    .style(theme::button_tool(t, app.message_selection_mode))
+                    .on_press(Message::ToggleMessageSelectionMode),
+                button(theme::icon("more", t.text_secondary))
+                    .padding(7)
+                    .style(theme::button_tool(t, app.message_menu_open))
+                    .on_press(Message::ToggleMessageMenu),
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center),
+        )
+        .height(48)
+        .padding([0, 16]);
 
     let mut stream = Column::new().spacing(2).width(Length::Fill);
     if app.session_messages_loading {
-        stream = stream.push(notice("正在从索引读取消息…", t));
-    } else if total_msgs > visible_msgs.len() {
+        stream = stream.push(notice("正在读取消息…", t));
+    } else if app.can_load_older_messages() {
         stream = stream.push(
             container(
-                button(
-                    text(format!(
-                        "查看更早消息 · {} / {} 条",
-                        visible_msgs.len(),
-                        total_msgs
-                    ))
-                    .size(t.font_xs),
-                )
-                .padding([5, 12])
-                .style(theme::button_secondary(t))
-                .on_press(Message::LoadMoreMessages),
+                button(text("查看更早消息").size(t.font_xs))
+                    .padding([5, 12])
+                    .style(theme::button_secondary(t))
+                    .on_press(Message::LoadMoreMessages),
             )
             .width(Length::Fill)
             .center_x(Length::Fill)
@@ -289,9 +336,17 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
         );
     }
     if let Some(error) = &app.session_messages_error {
-        stream = stream.push(notice(format!("消息加载失败：{error}"), t));
+        let message = if app.demo_mode {
+            "消息读取未完成，请重试。".to_string()
+        } else {
+            error.clone()
+        };
+        stream = stream.push(notice(message, t));
     }
-    if visible_msgs.is_empty() && !app.session_messages_loading {
+    if visible_msgs.is_empty()
+        && !app.session_messages_loading
+        && app.session_messages_error.is_none()
+    {
         stream = stream.push(
             container(
                 text("这里还没有可显示的消息")
@@ -354,30 +409,29 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
                 }),
         )
         .on_right_press(Message::SelectMessageContext(msg.id.clone()));
+        let avatar_color = if msg.is_self {
+            t.accent_primary
+        } else if msg.source == SourceKind::WeChat {
+            t.brand_wechat
+        } else {
+            t.brand_qq
+        };
         let avatar: Element<'_, Message> = if grouped {
-            Space::new(32, 28).into()
+            Space::new().width(32).height(28).into()
         } else {
             container(
                 text(avatar_initial(&sender))
                     .size(t.font_xs)
-                    .color(Color::WHITE),
+                    .color(avatar_color),
             )
             .width(32)
             .height(32)
             .center(32)
-            .style(theme::container_badge(
-                if msg.is_self {
-                    t.accent_primary
-                } else {
-                    t.brand_wechat
-                },
-                Color::WHITE,
-                t.radius_pill,
-            ))
+            .style(theme::source_badge(t, avatar_color))
             .into()
         };
         let author: Element<'_, Message> = if grouped {
-            Space::with_height(0).into()
+            Space::new().height(0).into()
         } else {
             text(format!("{sender} · {}", ts.get(11..16).unwrap_or(&ts)))
                 .size(t.font_xs)
@@ -393,12 +447,12 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
                 Alignment::Start
             });
         let aligned: Element<'_, Message> = if msg.is_self {
-            row![Space::with_width(Length::Fill), message, avatar]
+            row![Space::new().width(Length::Fill), message, avatar]
                 .spacing(6)
                 .align_y(Alignment::Start)
                 .into()
         } else {
-            row![avatar, message, Space::with_width(Length::Fill)]
+            row![avatar, message, Space::new().width(Length::Fill)]
                 .spacing(6)
                 .align_y(Alignment::Start)
                 .into()
@@ -417,15 +471,19 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
         }
         if app.message_selection_mode {
             line = line.push(
-                checkbox("", app.selected_message_ids.contains(&msg.id)).on_toggle({
-                    let id = msg.id.clone();
-                    move |_| Message::ToggleMessageSelected(id.clone())
-                }),
+                checkbox(app.selected_message_ids.contains(&msg.id))
+                    .label("")
+                    .on_toggle({
+                        let id = msg.id.clone();
+                        move |_| Message::ToggleMessageSelected(id.clone())
+                    }),
             );
         }
         stream = stream.push(container(line).width(Length::Fill).padding([3, 22]));
     }
     let scroll_area = scrollable(stream.height(Length::Shrink))
+        .id(MosuApp::browse_scroll_id())
+        .anchor_bottom()
         .height(Length::Fill)
         .style(theme::scroll(t));
     let conversation: Element<'_, Message> = container(scroll_area)
@@ -453,7 +511,9 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
                 .width(Length::Fill),
         )
         .push(composer(app, t));
-    if let Some(status) = &app.voice_status {
+    if !app.demo_mode
+        && let Some(status) = &app.voice_status
+    {
         main = main.push(text(status).size(t.font_xs).color(t.text_muted));
     }
 
@@ -498,9 +558,9 @@ fn reply_popover<'a>(app: &'a MosuApp, t: DesignTokens) -> Element<'a, Message> 
         row![
             theme::icon("spark", t.accent_primary),
             text("回复建议").size(t.font_sm).color(t.text_primary),
-            Space::with_width(Length::Fill),
+            Space::new().width(Length::Fill),
             button(
-                text(if app.reply_loading {
+                text(if app.reply_request.is_running() {
                     "思考中…"
                 } else if app.reply_suggestions.is_empty() {
                     "生成建议"
@@ -511,7 +571,10 @@ fn reply_popover<'a>(app: &'a MosuApp, t: DesignTokens) -> Element<'a, Message> 
             )
             .padding([5, 9])
             .style(theme::button_secondary(t))
-            .on_press_maybe((!app.reply_loading).then_some(Message::GenerateReplySuggestions)),
+            .on_press_maybe(
+                (!app.reply_request.is_running() && !app.demo_mode && !app.using_demo_fallback)
+                    .then_some(Message::GenerateReplySuggestions)
+            ),
             button(theme::icon("close", t.text_secondary))
                 .padding(5)
                 .style(theme::button_tool(t, false))
@@ -523,13 +586,19 @@ fn reply_popover<'a>(app: &'a MosuApp, t: DesignTokens) -> Element<'a, Message> 
     ]
     .spacing(10);
     if let Some(error) = &app.reply_error {
+        let error = if app.demo_mode {
+            "回复建议生成失败"
+        } else {
+            error.as_str()
+        };
         pop = pop.push(text(error).size(t.font_xs).color(t.status_err));
     }
     for suggestion in &app.reply_suggestions {
+        let suggestion_display = demo::mask_content(suggestion, app.demo_mode);
         pop = pop.push(
             button(
                 row![
-                    text(suggestion)
+                    text(suggestion_display)
                         .size(t.font_sm)
                         .color(t.text_secondary)
                         .width(Length::Fill),
@@ -541,10 +610,15 @@ fn reply_popover<'a>(app: &'a MosuApp, t: DesignTokens) -> Element<'a, Message> 
             .width(Length::Fill)
             .padding([8, 10])
             .style(theme::button_nav(t, false))
-            .on_press(Message::UseReplySuggestion(suggestion.clone())),
+            .on_press_maybe(
+                (!app.demo_mode).then(|| Message::UseReplySuggestion(suggestion.clone())),
+            ),
         );
     }
-    if app.reply_suggestions.is_empty() && !app.reply_loading && app.reply_error.is_none() {
+    if app.reply_suggestions.is_empty()
+        && !app.reply_request.is_running()
+        && app.reply_error.is_none()
+    {
         pop = pop.push(
             text("根据当前会话生成草稿。只会填入下方，不会发送。")
                 .size(t.font_xs)
@@ -564,7 +638,9 @@ fn message_menu<'a>(app: &'a MosuApp, t: DesignTokens) -> Element<'a, Message> {
             .width(Length::Fill)
             .padding([7, 10])
             .style(theme::button_primary(t))
-            .on_press(Message::CopySelectedMessages)
+            .on_press_maybe(
+                (!app.selected_message_ids.is_empty()).then_some(Message::CopySelectedMessages),
+            )
             .into()
     } else {
         button(text("进入多选").size(t.font_xs))
@@ -602,6 +678,26 @@ fn message_menu<'a>(app: &'a MosuApp, t: DesignTokens) -> Element<'a, Message> {
                 .style(theme::button_tool(t, app.show_session_details))
                 .on_press(Message::ToggleSessionDetails),
             selection_button,
+            button(text("摘录选中消息").size(t.font_xs))
+                .width(Length::Fill)
+                .padding([7, 10])
+                .style(theme::button_tool(t, false))
+                .on_press_maybe(
+                    (!app.demo_mode
+                        && (app.selected_message_id.is_some()
+                            || !app.selected_message_ids.is_empty()))
+                    .then_some(crate::state::library::Event::SaveSelection.into())
+                ),
+            button(text("在导出中心打开此会话").size(t.font_xs))
+                .width(Length::Fill)
+                .padding([7, 10])
+                .style(theme::button_tool(t, false))
+                .on_press_maybe(
+                    app.selected_session
+                        .clone()
+                        .map(crate::state::library::Event::ExportSession)
+                        .map(Into::into)
+                ),
         ]
         .spacing(6),
     )
@@ -618,19 +714,37 @@ fn composer(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
             .align_x(Alignment::End)
             .into()
     } else {
-        Space::with_height(0).into()
+        Space::new().height(0).into()
     };
-    let input_row = row![
-        button(theme::icon("attach", t.text_secondary))
-            .padding(8)
-            .style(theme::button_tool(t, false))
-            .on_press(Message::ToggleReplyPanel),
+    let draft_field: Element<'_, Message> = if app.demo_mode {
+        super::readonly_sensitive_input(
+            demo::mask_content(&app.reply_draft, true),
+            "输入消息草稿，或让 AI 帮你拟一句…",
+            t,
+        )
+    } else {
         text_input("输入消息草稿，或让 AI 帮你拟一句…", &app.reply_draft)
             .on_input(Message::ReplyDraftChanged)
             .padding([9, 5])
             .size(t.font_sm)
             .style(theme::text_input_style(t))
-            .width(Length::Fill),
+            .into()
+    };
+    let input_row = row![
+        button(theme::icon(
+            "trash",
+            if app.reply_draft.is_empty() {
+                t.text_muted
+            } else {
+                t.status_err
+            },
+        ))
+        .padding(8)
+        .style(theme::button_tool(t, false))
+        .on_press_maybe(
+            (!app.demo_mode && !app.reply_draft.is_empty()).then_some(Message::ClearReplyDraft)
+        ),
+        draft_field,
         button(
             row![
                 theme::icon("spark", t.accent_primary),
@@ -655,7 +769,7 @@ fn composer(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
         )
         .padding([8, 10])
         .style(theme::button_primary(t))
-        .on_press(Message::CopyReplyDraft),
+        .on_press_maybe((!app.reply_draft.trim().is_empty()).then_some(Message::CopyReplyDraft)),
     ]
     .spacing(6)
     .align_y(Alignment::Center);
@@ -687,6 +801,27 @@ fn content_view<'a>(
     t: DesignTokens,
 ) -> Column<'a, Message> {
     let mut bubble_content = Column::new().spacing(5);
+    if app.demo_mode || app.using_demo_fallback {
+        let placeholder = match msg.kind {
+            MessageKind::Image => Some("图片"),
+            MessageKind::Emoticon => Some("表情"),
+            MessageKind::Video => Some("视频"),
+            MessageKind::Voice => Some("语音"),
+            MessageKind::File => Some("文件"),
+            _ if msg.media.is_some() => Some("媒体"),
+            _ => None,
+        };
+        if let Some(label) = placeholder {
+            return bubble_content.push(
+                text(format!("[{label}]"))
+                    .size(t.font_sm)
+                    .color(t.text_muted),
+            );
+        }
+        if app.demo_mode {
+            return bubble_content.push(text(content).size(t.font_sm));
+        }
+    }
     match msg.kind {
         MessageKind::Quote => {
             let (reply, quote) = split_quote_content(&content);
@@ -703,10 +838,11 @@ fn content_view<'a>(
             } else {
                 180.0
             };
-            if let Some(handle) = app.image_cache.get(&msg.id).cloned() {
+            let key = crate::state::MediaKey::chat(msg);
+            if let Some(Ok(handle)) = app.chat_images.get(&key) {
                 bubble_content = bubble_content.push(
                     button(
-                        image(handle)
+                        image(handle.clone())
                             .width(Length::Fixed(220.0))
                             .height(Length::Fixed(height))
                             .content_fit(ContentFit::Contain),
@@ -715,17 +851,25 @@ fn content_view<'a>(
                     .style(theme::button_tool(t, false))
                     .on_press(Message::OpenMediaPreview(msg.id.clone())),
                 );
-            } else if let Some(error) = app.image_errors.get(&msg.id) {
+            } else if let Some(Err(error)) = app.chat_images.get(&key) {
                 bubble_content = bubble_content.push(
-                    text(format!("图片加载失败：{error}"))
+                    text(format!("图片加载失败：{}", super::media_error_text(error)))
                         .size(t.font_xs)
                         .color(t.status_err),
                 );
             } else {
                 bubble_content = bubble_content.push(
-                    container(text("图片解密加载中…").size(t.font_xs).color(t.text_muted))
-                        .padding([28, 46])
-                        .style(theme::container_quote(t)),
+                    container(
+                        text(if msg.media.is_some() {
+                            "图片解密加载中…"
+                        } else {
+                            "缺少本地媒体引用"
+                        })
+                        .size(t.font_xs)
+                        .color(t.text_muted),
+                    )
+                    .padding([28, 46])
+                    .style(theme::container_quote(t)),
                 );
             }
         }
@@ -758,42 +902,33 @@ fn content_view<'a>(
                 );
                 return bubble_content;
             }
-            let names = builtin_emoji_tokens(&content);
+            // Unknown or unavailable [tags] are message text. Leave them in place.
+            let names = if msg.source == SourceKind::WeChat && !app.demo_mode {
+                builtin_emoji_tokens(&content)
+            } else {
+                Vec::new()
+            };
             let known: HashSet<String> = names
                 .iter()
-                .filter(|name| {
-                    app.builtin_emoji_cache.contains_key(*name)
-                        || app.builtin_emoji_loading.contains(*name)
-                        || app.builtin_emoji_errors.contains_key(*name)
-                })
+                .filter(|name| app.builtin_emoji_cache.contains_key(*name))
                 .cloned()
                 .collect();
             if known.is_empty() {
                 bubble_content = bubble_content.push(text(content).size(t.font_sm));
             } else {
                 let mut emoji_row = Row::new().spacing(4).align_y(Alignment::Center);
-                for name in &names {
-                    if !known.contains(name) {
-                        continue;
-                    }
-                    if let Some(handle) = app.builtin_emoji_cache.get(name).cloned() {
-                        emoji_row = emoji_row.push(
-                            image(handle)
-                                .width(Length::Fixed(30.0))
-                                .height(Length::Fixed(30.0))
-                                .content_fit(ContentFit::Contain),
-                        );
-                    } else {
-                        emoji_row = emoji_row.push(
-                            text(format!("[{name}]"))
-                                .size(t.font_xs)
-                                .color(t.text_muted),
-                        );
-                    }
+                for handle in names
+                    .iter()
+                    .filter_map(|name| app.builtin_emoji_cache.get(name))
+                {
+                    emoji_row = emoji_row.push(
+                        image(handle.clone())
+                            .width(Length::Fixed(30.0))
+                            .height(Length::Fixed(30.0))
+                            .content_fit(ContentFit::Contain),
+                    );
                 }
-                if !names.is_empty() {
-                    bubble_content = bubble_content.push(emoji_row);
-                }
+                bubble_content = bubble_content.push(emoji_row);
                 let plain = strip_builtin_emoji_tokens(&content, &known);
                 if !plain.trim().is_empty() {
                     bubble_content = bubble_content.push(text(plain).size(t.font_sm));
@@ -836,7 +971,7 @@ fn content_view<'a>(
                                 text(content).size(t.font_sm).color(t.text_secondary),
                             ]
                             .spacing(2),
-                            Space::with_width(Length::Fill),
+                            Space::new().width(Length::Fill),
                             text("打开").size(t.font_xs).color(t.text_muted),
                         ]
                         .spacing(8)
@@ -918,16 +1053,15 @@ fn avatar_initial(name: &str) -> String {
         .map_or_else(|| "?".to_string(), String::from)
 }
 
+fn selected_session(app: &MosuApp) -> Option<&mosu_model::Session> {
+    let key = app.selected_session.as_ref()?;
+    app.sessions
+        .iter()
+        .find(|session| session.id == key.id && session.source == key.source)
+}
+
 fn session_details<'a>(app: &'a MosuApp, title: &str, t: DesignTokens) -> Element<'a, Message> {
-    let session = app
-        .selected_session_id
-        .as_deref()
-        .zip(app.selected_session_source)
-        .and_then(|(id, source)| {
-            app.sessions
-                .iter()
-                .find(|session| session.id == id && session.source == source)
-        });
+    let session = selected_session(app);
     let mut lines = column![
         text("会话详情").size(t.font_md).color(t.text_primary),
         text(title.to_string())
@@ -943,10 +1077,11 @@ fn session_details<'a>(app: &'a MosuApp, title: &str, t: DesignTokens) -> Elemen
                     .color(t.text_muted),
             )
             .push(
-                text(format!(
-                    "会话 ID: {}",
-                    demo::mask_content(&session.id, app.demo_mode)
-                ))
+                text(if app.demo_mode {
+                    "会话 ID 已隐藏".to_string()
+                } else {
+                    format!("会话 ID: {}", session.id)
+                })
                 .size(t.font_xs)
                 .color(t.text_muted),
             )
@@ -989,6 +1124,32 @@ fn session_details<'a>(app: &'a MosuApp, title: &str, t: DesignTokens) -> Elemen
                 text(demo::mask_content(&message.content, app.demo_mode))
                     .size(t.font_xs)
                     .color(t.text_secondary),
+            )
+            .push(
+                row![
+                    button(text("复制正文").size(t.font_xs))
+                        .padding([5, 9])
+                        .style(theme::button_secondary(t))
+                        .on_press(Message::CopyMessage(message.id.clone())),
+                    button(text("摘录").size(t.font_xs))
+                        .padding([5, 9])
+                        .style(theme::button_secondary(t))
+                        .on_press_maybe((!app.demo_mode).then(|| {
+                            crate::state::library::Event::Clip(
+                                crate::state::library::Clip::from_message(message),
+                            )
+                            .into()
+                        })),
+                    button(text("查看媒体").size(t.font_xs))
+                        .padding([5, 9])
+                        .style(theme::button_secondary(t))
+                        .on_press_maybe(
+                            (!app.demo_mode && !app.using_demo_fallback && message.media.is_some())
+                                .then(|| Message::OpenMediaPreview(message.id.clone()))
+                        ),
+                ]
+                .spacing(t.space_xs)
+                .align_y(Alignment::Center),
             );
     }
 

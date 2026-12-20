@@ -8,6 +8,7 @@
 //!   constant-time token verification (`verify_token_ct`), and a loopback-only `127.0.0.1`
 //!   HTTP/1.1 + NDJSON server.
 
+pub mod agent_wechat;
 pub mod dispatch;
 pub mod ilink;
 pub mod journal;

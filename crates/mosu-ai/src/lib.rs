@@ -11,7 +11,12 @@ use thiserror::Error;
 
 pub mod store;
 
-pub use store::{ActionAuditRecord, AiStore, MemoryCandidate, StoreError};
+pub use store::{
+    ActionAuditRecord, AiStore, Conversation, ConversationSummary, ExecutionEvent,
+    ExecutionOutcome, ExecutionUpdate, MemoryCandidate, Scope, StoreError, SummaryEntry,
+    SummaryFacet, TaskCheckpoint, TaskPlanSource, TaskRecord, TaskStatus, TaskStep, TaskStepKind,
+    TaskStepStatus, Turn, TurnStatus,
+};
 
 /// Supported wire protocols.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]

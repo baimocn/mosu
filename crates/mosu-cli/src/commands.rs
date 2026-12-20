@@ -285,7 +285,7 @@ pub async fn run(cli: Cli) -> Result<Option<String>> {
             handle_agent(action, &config_path, index_override, format).await
         }
         Commands::Bot { action } => handle_bot(action, &config_path, format).await,
-        Commands::Wechat { action } => handle_wechat(action, format),
+        Commands::Wechat { action } => handle_wechat(action, &config_path, format).await,
         Commands::Dispatch { action } => {
             handle_dispatch(action, &config_path, index_override, format).await
         }
@@ -693,8 +693,15 @@ async fn handle_bot(
     }
 }
 
-fn handle_wechat(action: WeChatCommands, format: OutputFormat) -> Result<Option<String>> {
+async fn handle_wechat(
+    action: WeChatCommands,
+    config_path: &Path,
+    format: OutputFormat,
+) -> Result<Option<String>> {
     match action {
+        WeChatCommands::Agent { action } => {
+            crate::agent_wechat::handle(action, config_path, format).await
+        }
         WeChatCommands::Status { state_dir, max_age } => {
             let dir = state_dir.unwrap_or_else(default_wechat_bot_dir);
             let ilink_cfg = ILinkConfig::new("", &dir);

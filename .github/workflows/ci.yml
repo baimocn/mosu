@@ -49,8 +49,12 @@ jobs:
         run: cargo test --workspace --locked
       - name: Build release binaries
         run: cargo build --release --locked -p mosu-gui -p mosu-cli
+      - name: Verify personal WeChat channel with local fixtures
+        run: python3 packaging/linux/verify-agent-wechat.py target/release/mosu-cli
       - name: Verify native X11 input methods
         run: bash packaging/linux/verify-ime-x11.sh target/release/mosu-gui "$RUNNER_TEMP/ime-evidence"
+      - name: Verify native workbench workflows
+        run: bash packaging/linux/verify-workbench-x11.sh target/release/mosu-gui "$RUNNER_TEMP/workbench-evidence"
       - name: Package and verify installation
         run: |
           bash packaging/linux/package.sh
@@ -73,4 +77,105 @@ jobs:
         with:
           name: ime-x11-evidence
           path: ${{ runner.temp }}/ime-evidence
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: workbench-x11-evidence
+          path: ${{ runner.temp }}/workbench-evidence
+          if-no-files-found: ignore
+
+  native:
+    name: Native / ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            platform: windows-x86_64
+            cargo_jobs: 4
+            executable: .exe
+          - os: macos-15
+            platform: macos-aarch64
+            cargo_jobs: 2
+            executable: ''
+          - os: macos-15-intel
+            platform: macos-x86_64
+            cargo_jobs: 4
+            executable: ''
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_BUILD_JOBS: ${{ matrix.cargo_jobs }}
+      MACOSX_DEPLOYMENT_TARGET: '13.0'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Locate Windows libclang
+        if: runner.os == 'Windows'
+        run: echo 'LIBCLANG_PATH=C:/Program Files/LLVM/bin' >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.platform }}
+          cache-on-failure: true
+      - name: Test on native host
+        run: cargo test --workspace --locked
+      - name: Build native release binaries
+        run: cargo build --release --locked -p mosu-gui -p mosu-cli
+      - name: Start native GUI with isolated sample data
+        run: python packaging/common/verify-native.py "target/release/mosu-gui${{ matrix.executable }}" "$RUNNER_TEMP/native-startup"
+      - name: Package native release
+        run: python packaging/common/package-native.py
+      - name: Verify archive and packaged GUI
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import hashlib, subprocess, sys, tempfile, zipfile
+          archive, = Path('dist').glob('mosu-*.zip')
+          checksum = archive.with_suffix('.zip.sha256').read_text().split()[0]
+          assert hashlib.sha256(archive.read_bytes()).hexdigest() == checksum
+          with tempfile.TemporaryDirectory(prefix='mosu-install-') as folder:
+              with zipfile.ZipFile(archive) as bundle:
+                  bundle.extractall(folder)
+              root, = Path(folder).iterdir()
+              if sys.platform == 'darwin':
+                  gui = root/'Mosu.app/Contents/MacOS/mosu-gui'
+                  gui.chmod(0o755)
+                  (root/'mosu-cli').chmod(0o755)
+                  subprocess.run(['codesign','--verify','--deep','--strict',str(root/'Mosu.app')],check=True)
+              else:
+                  destination=Path(folder)/'installed'
+                  subprocess.run(['powershell','-NoProfile','-ExecutionPolicy','Bypass','-File',str(root/'Install.ps1'),'-Destination',str(destination)],check=True)
+                  versions, = destination.iterdir()
+                  gui = versions/'mosu-gui.exe'
+                  assert gui.read_bytes() == (root/'mosu-gui.exe').read_bytes()
+              cli = root/('mosu-cli.exe' if sys.platform=='win32' else 'mosu-cli')
+              subprocess.run([str(cli),'--version'],check=True)
+              subprocess.run([sys.executable,'packaging/common/verify-native.py',str(gui),'dist/package-startup'],check=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.platform }}
+          path: |
+            dist/*.zip
+            dist/*.zip.sha256
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: startup-${{ matrix.platform }}
+          path: |
+            ${{ runner.temp }}/native-startup
+            dist/package-startup
           if-no-files-found: ignore

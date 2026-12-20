@@ -12,6 +12,7 @@ pub struct Workbench {
     pub panes: State<WorkPane>,
     pub context_open: bool,
     pub context_width: f32,
+    pub drawer_open: bool,
     pub viewport: f32,
 }
 
@@ -25,7 +26,8 @@ impl Default for Workbench {
             panes,
             context_open: true,
             context_width: 300.0,
-            viewport: 1224.0,
+            viewport: 1280.0 - crate::theme::DesignTokens::light().rail_width,
+            drawer_open: false,
         };
         workbench.apply_width();
         workbench
@@ -33,32 +35,63 @@ impl Default for Workbench {
 }
 
 impl Workbench {
+    // Keep enough space for a conversation and its composer. The narrow
+    // overlay is independent of the user's preferred wide-screen split.
+    const MIN_WORKSPACE: f32 = 656.0;
+    const MIN_CONTEXT: f32 = 232.0;
+
+    pub fn compact(&self) -> bool {
+        self.viewport < Self::MIN_WORKSPACE + Self::MIN_CONTEXT
+    }
+
+    pub fn context_visible(&self) -> bool {
+        if self.compact() {
+            self.drawer_open
+        } else {
+            self.context_open
+        }
+    }
+
+    pub fn workspace_width(&self) -> f32 {
+        if self.compact() || !self.context_open {
+            return self.viewport;
+        }
+        self.viewport - self.split_width()
+    }
+
+    fn split_width(&self) -> f32 {
+        self.context_width
+            .min((self.viewport - Self::MIN_WORKSPACE).max(Self::MIN_CONTEXT))
+    }
+
     /// Restore on actual window width so a narrow window never gives the
     /// sidebar a disproportionate amount of space.
     pub fn set_viewport(&mut self, viewport: f32) {
         self.viewport = viewport.max(640.0);
+        if !self.compact() {
+            self.drawer_open = false;
+        }
         self.apply_width();
     }
 
     pub fn resized(&mut self, event: pane_grid::ResizeEvent) {
-        let ratio = event.ratio.clamp(0.16, 0.48);
-        self.context_width = (ratio * self.viewport).clamp(208.0, 400.0);
+        let ratio = event.ratio.clamp(0.0, 0.48);
+        self.context_width = (ratio * self.viewport).clamp(Self::MIN_CONTEXT, 400.0);
         self.apply_width();
-    }
-
-    fn context_ratio(&self) -> f32 {
-        let max = if self.viewport < 800.0 { 0.30 } else { 0.45 };
-        (self.context_width / self.viewport).clamp(0.16, max)
     }
 
     fn apply_width(&mut self) {
         let split = self.panes.layout().splits().next().copied();
         if let Some(split) = split {
-            self.panes.resize(split, self.context_ratio());
+            self.panes.resize(split, self.split_width() / self.viewport);
         }
     }
 
     pub fn toggle_context(&mut self) {
+        if self.compact() {
+            self.drawer_open = !self.drawer_open;
+            return;
+        }
         if self.context_open {
             if let Some(context) = self.pane_of(WorkPane::Context) {
                 self.panes.close(context);
@@ -92,20 +125,30 @@ impl Workbench {
 mod tests {
     use super::*;
     #[test]
-    fn compact_window_keeps_most_of_the_width_for_content() {
-        let mut workbench = Workbench::default();
-        let saved_width = workbench.context_width;
-        workbench.set_viewport(660.0);
-        assert!(workbench.context_ratio() <= 0.30);
-        assert_eq!(workbench.context_width, saved_width);
-        workbench.set_viewport(900.0);
-        assert_eq!(workbench.context_ratio(), saved_width / 900.0);
+    fn narrow_overlay_does_not_change_the_wide_screen_preference() {
+        let mut w = Workbench::default();
+        w.set_viewport(656.0);
+        assert!(w.compact());
+        assert_eq!(w.workspace_width(), 656.0);
+        assert!(!w.context_visible());
+        w.toggle_context();
+        assert!(w.context_visible());
+        assert_eq!(w.workspace_width(), 656.0);
+        w.set_viewport(888.0);
+        assert!(w.context_visible());
+        assert_eq!(w.workspace_width(), 656.0);
+        w.toggle_context();
+        w.set_viewport(720.0);
+        w.toggle_context();
+        w.set_viewport(1216.0);
+        assert!(!w.context_visible());
+        assert_eq!(w.workspace_width(), 1216.0);
     }
 
     #[test]
     fn width_is_clamped_and_context_can_reopen() {
         let mut workbench = Workbench::default();
-        workbench.set_viewport(880.0);
+        workbench.set_viewport(980.0);
         assert!(workbench.context_width <= 400.0);
         assert_eq!(workbench.panes.len(), 2);
         workbench.toggle_context();

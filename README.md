@@ -6,6 +6,8 @@
 
 ---
 
+[三端发行与验证范围](docs/cross-platform-release.md)记录 Windows、macOS 与 Linux 的安装方式和限制。
+
 ## 核心特性
 
 - **双源只读解密（微信 + QQ NT）**
@@ -17,8 +19,10 @@
 - **双 AI 引擎清晰解耦**
   - **IM 管家 Agent (`mosu-agent`)**：全放开只读 SQL 沙箱 + 高层分析工具、多代理分支树泳道与三层子树结算、分池数字审计、五环节契约与 9 大家族模型目录（支持 dsh 风格 `Base URL` + `API Key` + 4 协议自动检测模型）。
   - **数字分身 Bot (`mosu-bot`)**：个人发言语料 BM25 RAG + 多风格 Persona + AI 腔硬校验与自动反馈重写，对接微信 iLink 通道。
+- **[个人微信后台回复](docs/agent-wechat.md)**（开发分支，需单独配置 Agent WeChat）支持指定好友和群聊 @ 本人的文字消息、只读在线观察、预演与暂停。默认关闭实发，桌面同号共存仍需实测。
 - **纯 Rust 三端原生桌面端 (`mosu-gui`)**
-  - 基于 **Iced 0.14**（Linux / Windows / macOS 同步编译），内置 11 个核心视图：总览首页、聊天浏览（微信/QQ 一次性加载 200 条，按 source 分页）、全文检索、数据分析、朋友圈、IM 管家、分身与通道、导出中心（HTML/JSON/CSV/TXT 增量续跑）、数据接入中心、MCP 接入与诊断、系统设置。
+  - [桌面使用说明与功能对照](docs/desktop-workbench.md)涵盖 Iced 0.14 原生桌面的 13 个页面。可从聊天直接检索、限定管家会话或转到导出，按日回顾和摘录原文。浅色与深色主题、左侧导航与底部 Dock 可切换。
+  - 聊天、朋友圈、分析、管家、分身、媒体与提醒支持独立窗口。Ctrl+K 切换页面，Ctrl+F 全局检索，Ctrl+L 临时遮住所有窗口。原始消息库只读，日记等个人记录另存于本机。
 
 ---
 
@@ -34,7 +38,7 @@ crates/
 ├── mosu-analytics      # 离线中文情感、统计、画像蒸馏、引文核验、多格式导出
 ├── mosu-agent          # IM 管家 Agent（分支树、数字审计、契约、9 家族模型检测）
 ├── mosu-bot            # 数字分身 Bot（语料 RAG、AI 腔硬校验、自动重写）
-├── mosu-channels       # 微信 iLink Bot 通道 & 本地 127.0.0.1 Dispatch 派活流
+├── mosu-channels       # 个人微信、iLink Bot 通道和本地 Dispatch 派活流
 ├── mosu-mcp            # 标准 MCP stdio JSON-RPC 2.0 Server
 ├── mosu-cli            # 全功能命令行工具 (clap)
 └── mosu-gui            # 纯 Rust 原生桌面应用 (Iced 0.14)

@@ -7,9 +7,13 @@
 //! - Async pluggable `AgentLlm` & ReAct `AgentEngine` (`engine`)
 
 pub mod audit;
+pub mod context;
 pub mod engine;
 pub mod models;
 pub mod runs;
+pub mod scope_update;
+pub mod summary;
+pub mod task;
 pub mod tools;
 pub mod tree;
 
@@ -20,6 +24,12 @@ pub use audit::{
     NumberAuditReport, NumberAuditStatus, PipelineStage, StageEvaluation, StageStatusCode,
     audit_numbers, classify_tool_stage, evaluate_contract, extract_inference_sentences,
     extract_numbers, has_number_source, is_structural_number,
+};
+pub use context::{
+    AssembledContext, ContextBudget, ContextInput, RequestBudgetFit, ToolCompaction,
+    assemble_context, compact_tool_results, estimate_message_tokens, estimate_messages_tokens,
+    estimate_text_tokens, estimate_tool_definitions_tokens, fit_request_budget,
+    prior_conclusions_stale,
 };
 pub use engine::{
     AgentEngine, AgentLlm, AskOptions, CancellationHandle, DEFAULT_SYSTEM_PROMPT,
@@ -34,6 +44,18 @@ pub use models::{
 pub use runs::{
     AgentEvent, AgentStep, MAX_RUNS, RunRecord, RunStatus, RunStore, RunSummary, default_runs_dir,
     make_run_id,
+};
+pub use scope_update::{
+    ScopeCorrection, ScopeUpdateOutcome, ScopeUpdateRequest, apply_scope_correction,
+    derive_scope_update,
+};
+pub use summary::{
+    build_summary, build_summary_with_revision, find_turn_reference, recall_turn, render_summary,
+};
+pub use task::{
+    PlannedStep, ResumeReport, StepContext, StepFailure, StepFailureKind, StepOutcome,
+    TaskExecutor, TaskPlan, TaskRunSummary, TaskSpec, build_task, execute_task, plan_task,
+    prepare_resume,
 };
 pub use tools::{
     AgentToolBox, ChatStatsPayload, DbHealthReport, EvidenceItem, EvidenceScope, EvidenceSource,

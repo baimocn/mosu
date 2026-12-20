@@ -1,5 +1,7 @@
 # CipherTalk-SafeFork × Mosu 前端功能差异文档
 
+> 以下对比记录的是 alpha.2 阶段。当前 Rust 桌面端请看[工作台与功能对照](desktop-workbench.md)。
+
 > 对比快照：
 > - CipherTalk-SafeFork：`80f9889`，`package.json` 版本 `2026.829.2`，Electron 39 + React 19 + TypeScript。
 > - Mosu：`ce3c154`，版本 `2.0.0-alpha.2`，Rust 2024 + Iced 0.13 原生桌面端。
