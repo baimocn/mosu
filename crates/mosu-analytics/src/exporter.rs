@@ -150,32 +150,7 @@ impl ExportState {
         let max_ts = new_msgs.iter().map(|m| m.timestamp_ms).max();
         let added = new_msgs.len();
 
-        match format {
-            ExportFormat::Txt => {
-                if out_path.exists() {
-                    append_txt(&new_msgs, out_path)?;
-                } else {
-                    export_messages(&new_msgs, session_name, ExportFormat::Txt, out_path)?;
-                }
-            }
-            ExportFormat::Csv => {
-                if out_path.exists() {
-                    append_csv(&new_msgs, out_path)?;
-                } else {
-                    export_messages(&new_msgs, session_name, ExportFormat::Csv, out_path)?;
-                }
-            }
-            ExportFormat::Json => {
-                if out_path.exists() {
-                    merge_json(&new_msgs, session_name, out_path)?;
-                } else {
-                    export_messages(&new_msgs, session_name, ExportFormat::Json, out_path)?;
-                }
-            }
-            ExportFormat::Html => {
-                export_messages(messages, session_name, ExportFormat::Html, out_path)?;
-            }
-        }
+        write_incremental_export(messages, &new_msgs, session_name, format, out_path)?;
 
         if let Some(ts) = max_ts {
             self.record_export(session_id, ts, added);
@@ -188,6 +163,31 @@ impl ExportState {
             last_ts_ms: max_ts,
         })
     }
+}
+
+/// Writes messages selected by the caller's checkpoint. The caller supplies the
+/// complete result for HTML, which is regenerated as a self-contained page.
+pub fn write_incremental_export(
+    messages: &[Message],
+    new_messages: &[Message],
+    session_name: &str,
+    format: ExportFormat,
+    out_path: &Path,
+) -> Result<()> {
+    match format {
+        ExportFormat::Txt if out_path.exists() => append_txt(new_messages, out_path)?,
+        ExportFormat::Csv if out_path.exists() => append_csv(new_messages, out_path)?,
+        ExportFormat::Json if out_path.exists() => {
+            merge_json(new_messages, session_name, out_path)?
+        }
+        ExportFormat::Html => {
+            export_messages(messages, session_name, format, out_path)?;
+        }
+        _ => {
+            export_messages(new_messages, session_name, format, out_path)?;
+        }
+    }
+    Ok(())
 }
 
 /// Exports `messages` for `session_name` into `out_path` using the requested [`ExportFormat`].
@@ -218,7 +218,8 @@ pub fn export_messages(
             fs::write(out_path, json)?;
         }
         ExportFormat::Csv => {
-            let mut buf = String::from("\u{FEFF}timestamp_ms,time,source,direction,sender,kind,content\n");
+            let mut buf =
+                String::from("\u{FEFF}timestamp_ms,time,source,direction,sender,kind,content\n");
             for m in &sorted {
                 write_csv_row(&mut buf, m);
             }
@@ -308,7 +309,11 @@ fn render_html(messages: &[&Message], session_name: &str) -> String {
     for m in messages {
         let day = fmt_day(m.timestamp_ms);
         if !day.is_empty() && day != last_day {
-            let _ = writeln!(body, "<div class=\"day\"><span>{}</span></div>", escape_html(&day));
+            let _ = writeln!(
+                body,
+                "<div class=\"day\"><span>{}</span></div>",
+                escape_html(&day)
+            );
             last_day = day;
         }
 
@@ -388,7 +393,10 @@ fn render_bubble_content(m: &Message) -> String {
 }
 
 fn append_txt(messages: &[Message], out_path: &Path) -> Result<()> {
-    let mut file = OpenOptions::new().create(true).append(true).open(out_path)?;
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(out_path)?;
     let mut buf = String::new();
     for m in messages {
         write_txt_line(&mut buf, m);
@@ -398,7 +406,10 @@ fn append_txt(messages: &[Message], out_path: &Path) -> Result<()> {
 }
 
 fn append_csv(messages: &[Message], out_path: &Path) -> Result<()> {
-    let mut file = OpenOptions::new().create(true).append(true).open(out_path)?;
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(out_path)?;
     let mut buf = String::new();
     for m in messages {
         write_csv_row(&mut buf, m);
@@ -491,7 +502,11 @@ fn message_kind_label(kind: MessageKind) -> &'static str {
 
 fn fmt_datetime(ts_ms: i64) -> String {
     DateTime::from_timestamp_millis(ts_ms)
-        .map(|dt| dt.with_timezone(&Local).format("%Y-%m-%d %H:%M:%S").to_string())
+        .map(|dt| {
+            dt.with_timezone(&Local)
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string()
+        })
         .unwrap_or_else(|| ts_ms.to_string())
 }
 

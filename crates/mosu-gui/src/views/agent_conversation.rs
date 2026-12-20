@@ -20,9 +20,34 @@ use crate::state::{
 };
 use crate::theme::{self, DesignTokens};
 
+fn scope_subject(app: &MosuApp, scope: &mosu_ai::Scope) -> Option<String> {
+    let id = scope.session_id.as_deref()?;
+    let source = source_filter_for_scope(scope).as_source_kind()?;
+    app.sessions
+        .iter()
+        .find(|s| s.source == source && s.id == id)
+        .map(|s| s.title.chars().take(30).collect())
+}
+
+fn conversation_label(app: &MosuApp, conversation: &mosu_ai::Conversation) -> String {
+    if conversation.title == "新会话" {
+        if let Some(name) = scope_subject(app, &conversation.scope) {
+            return name;
+        }
+        let day = scope_date(conversation.scope.start_at_ms);
+        if !day.is_empty() && day == scope_end_date(conversation.scope.end_at_ms) {
+            return format!("{day} 回顾");
+        }
+    }
+    conversation.title.clone()
+}
+
 /// One navigation item per durable conversation; legacy run JSON stays separate.
 #[must_use]
 pub fn context_view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
+    if app.demo_mode {
+        return super::library::hidden(t);
+    }
     let mut list = Column::new().spacing(4);
     for conversation in &app.agent_conversations {
         let active = conversation.id == app.agent_conversation_id;
@@ -30,7 +55,7 @@ pub fn context_view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
         let subtitle = if running {
             "正在生成".to_string()
         } else if conversation.draft.trim().is_empty() {
-            "已连续保存".to_string()
+            "已保存在本机".to_string()
         } else {
             format!(
                 "草稿：{}",
@@ -40,7 +65,7 @@ pub fn context_view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
         list = list.push(
             button(
                 column![
-                    text(&conversation.title)
+                    text(conversation_label(app, conversation))
                         .size(t.font_sm)
                         .color(t.text_primary),
                     text(subtitle).size(t.font_xs).color(t.text_muted),
@@ -56,7 +81,7 @@ pub fn context_view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
     column![
         row![
             text("管家会话").size(t.font_xs).color(t.text_muted),
-            Space::with_width(Length::Fill),
+            Space::new().width(Length::Fill),
             button(text("＋ 新建").size(t.font_xs))
                 .padding([5, 8])
                 .style(theme::button_secondary(t))
@@ -71,7 +96,7 @@ pub fn context_view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
         .align_y(Alignment::Center),
         scrollable(list).height(Length::Fill),
         container(
-            button(text("旧运行记录（独立入口）").size(t.font_sm))
+            button(text("历史运行记录").size(t.font_sm))
                 .width(Length::Fill)
                 .padding([9, 12])
                 .style(theme::button_tool(t, app.agent_legacy_runs_open))
@@ -85,6 +110,9 @@ pub fn context_view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
 
 #[must_use]
 pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
+    if app.demo_mode {
+        return super::library::hidden(t);
+    }
     let mut body = Column::new().spacing(t.space_md);
     body = body.push(scope_bar(app, t));
     if app.agent_legacy_runs_open {
@@ -94,7 +122,10 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
         let mut legacy = column![
             row![
                 text("旧运行记录").size(t.font_md).color(t.text_primary),
-                Space::with_width(Length::Fill),
+                Space::new().width(Length::Fill),
+                button(text("导出 Markdown").size(t.font_xs))
+                    .style(theme::button_secondary(t))
+                    .on_press(Message::ExportSelectedAgentRun),
                 button(text("关闭").size(t.font_xs))
                     .padding([4, 8])
                     .style(theme::button_secondary(t))
@@ -114,9 +145,113 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
         );
     }
     if app.agent_turns.is_empty() {
+        let subject = scope_subject(app, &app.agent_scope);
+        let heading = subject.as_ref().map_or_else(
+            || "想从聊天里找回什么？".to_owned(),
+            |name| format!("回顾「{name}」"),
+        );
+        let mut start = column![
+            text(heading)
+                .font(theme::display_cjk_font())
+                .size(25)
+                .color(t.text_primary),
+            text("在同一会话里继续追问，管家会保留前文和你选定的范围。")
+                .size(t.font_sm)
+                .color(t.text_secondary),
+        ]
+        .spacing(13);
+        if subject.is_some() {
+            let scope = &app.agent_scope;
+            let belongs = |m: &&mosu_model::Message| {
+                Some(m.session_id.as_str()) == scope.session_id.as_deref()
+                    && Some(m.source) == source_filter_for_scope(scope).as_source_kind()
+                    && scope.start_at_ms.is_none_or(|a| m.timestamp_ms >= a)
+                    && scope.end_at_ms.is_none_or(|b| m.timestamp_ms < b)
+                    && m.kind == mosu_model::MessageKind::Text
+                    && !m.content.trim().is_empty()
+            };
+            let mut excerpt: Vec<_> = app.session_messages.iter().filter(belongs).collect();
+            if excerpt.is_empty() {
+                excerpt = app.all_messages.iter().filter(belongs).collect();
+            }
+            excerpt.sort_by_key(|m| std::cmp::Reverse(m.timestamp_ms));
+            if !excerpt.is_empty() {
+                start = start.push(
+                    text("本机预览   ·   点击查看原文")
+                        .size(t.font_xs)
+                        .color(t.text_muted),
+                );
+            }
+            for m in excerpt.into_iter().take(3) {
+                let name = if m.is_self { "我" } else { &m.sender_name };
+                start = start.push(
+                    button(
+                        column![
+                            text(format!(
+                                "{}   {}",
+                                name,
+                                format_timestamp_ms(m.timestamp_ms)
+                            ))
+                            .size(t.font_xs)
+                            .color(t.text_muted),
+                            text(
+                                m.content
+                                    .chars()
+                                    .take(90)
+                                    .collect::<String>()
+                                    .replace('\n', " ")
+                            )
+                            .size(t.font_sm)
+                            .color(t.text_primary)
+                        ]
+                        .spacing(6),
+                    )
+                    .padding([10, 14])
+                    .width(Length::Fill)
+                    .style(theme::button_secondary(t))
+                    .on_press(crate::state::library::Clip::from_message(m).open()),
+                );
+            }
+        }
+        if app.agent_question.trim().is_empty() {
+            for (title, description, prompt) in [
+                (
+                    "跟进待办",
+                    "提取未完成的事项和负责人",
+                    "最近讨论了哪些还没有完成的事情？请列出负责人、时间和原文依据。",
+                ),
+                (
+                    "回顾决定",
+                    "按时间还原讨论经过",
+                    "按时间整理最近一次讨论，从最初提议到最后的决定，标出有分歧的地方并附上原文。",
+                ),
+                (
+                    "准备回复",
+                    "根据上下文拟一份草稿",
+                    "根据最近的对话总结对方的诉求，拟一段简短回复。只写草稿，无需发送。",
+                ),
+            ] {
+                start = start.push(
+                    button(
+                        row![
+                            text(title).size(t.font_sm).color(t.text_primary),
+                            text(description).size(t.font_xs).color(t.text_muted),
+                            Space::new().width(Length::Fill),
+                            theme::icon("link", t.accent_primary)
+                        ]
+                        .spacing(14)
+                        .align_y(Alignment::Center),
+                    )
+                    .width(Length::Fill)
+                    .padding([11, 14])
+                    .style(theme::button_secondary(t))
+                    .on_press(crate::state::library::Event::UsePrompt(prompt.into()).into()),
+                );
+            }
+        }
         body = body.push(
-            container(text("从一个问题开始；后续追问会携带本会话历史与固定范围。"))
-                .padding(24)
+            container(start)
+                .padding(22)
                 .width(Length::Fill)
                 .style(theme::container_card(t)),
         );
@@ -152,7 +287,7 @@ pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
             .padding([6, 10])
             .style(theme::button_tool(t, app.agent_run_details_open))
             .on_press(Message::ToggleAgentRunDetails),
-            Space::with_width(Length::Fill),
+            Space::new().width(Length::Fill),
             text(app.agent_stream_status.as_deref().unwrap_or("就绪"))
                 .size(t.font_xs)
                 .color(t.text_muted),
@@ -174,16 +309,23 @@ fn scope_bar<'a>(app: &'a MosuApp, t: DesignTokens) -> Element<'a, Message> {
     // The summary always describes the persisted scope, not unsubmitted form edits.
     let start = scope_date(app.agent_scope.start_at_ms);
     let end = scope_end_date(app.agent_scope.end_at_ms);
-    let summary = format!(
-        "范围：{} · {} · {} 至 {}（下一轮生效）",
-        source_filter_for_scope(&app.agent_scope).label(),
+    let dates = match (start.as_str(), end.as_str()) {
+        ("", "") => "全部日期".to_owned(),
+        (a, "") => format!("自 {a} 起"),
+        ("", b) => format!("截至 {b}"),
+        (a, b) if a == b => a.to_owned(),
+        (a, b) => format!("{a} 至 {b}"),
+    };
+    let subject = scope_subject(app, &app.agent_scope).unwrap_or_else(|| {
         if app.agent_scope.session_id.is_some() {
-            "指定会话"
+            "指定会话（当前索引未找到）".into()
         } else {
-            "全部会话"
-        },
-        if start.is_empty() { "不限" } else { &start },
-        if end.is_empty() { "不限" } else { &end },
+            "全部会话".into()
+        }
+    });
+    let summary = format!(
+        "下一轮范围   {}  ·  {subject}  ·  {dates}",
+        source_filter_for_scope(&app.agent_scope).label()
     );
     let mut card = column![
         row![
@@ -290,7 +432,7 @@ fn task_progress<'a>(
     let mut card = column![
         row![
             text("当前任务").size(t.font_sm).color(t.text_primary),
-            Space::with_width(Length::Fill),
+            Space::new().width(Length::Fill),
             text(format!("{done}/{total} 步"))
                 .size(t.font_xs)
                 .color(t.text_muted),
@@ -369,12 +511,20 @@ fn turn_view<'a>(app: &'a MosuApp, turn: &'a Turn, t: DesignTokens) -> Element<'
     let mut assistant_card = column![
         row![
             text("IM 管家").size(t.font_xs).color(t.text_muted),
-            Space::with_width(Length::Fill),
+            Space::new().width(Length::Fill),
             text(status).size(t.font_xs).color(color)
         ],
         text(assistant).size(t.font_sm).color(t.text_primary),
     ]
     .spacing(7);
+    if turn.status == TurnStatus::Completed && !turn.assistant_text.trim().is_empty() {
+        assistant_card = assistant_card.push(
+            button(text(format!("追加到 {} 日记草稿", app.library.date)).size(t.font_xs))
+                .padding([5, 10])
+                .style(theme::button_secondary(t))
+                .on_press(crate::state::library::Event::AddAnswer(turn.id.clone()).into()),
+        );
+    }
     if let Some(error) = &turn.error {
         assistant_card = assistant_card.push(text(error).size(t.font_xs).color(t.status_err));
     }
@@ -419,7 +569,7 @@ fn turn_view<'a>(app: &'a MosuApp, turn: &'a Turn, t: DesignTokens) -> Element<'
                     })
                     .size(t.font_xs)
                     .color(t.text_primary),
-                    Space::with_width(Length::Fill),
+                    Space::new().width(Length::Fill),
                     text(hint).size(t.font_xs).color(t.text_muted),
                 ]
                 .spacing(6)
@@ -562,7 +712,7 @@ fn turn_evidence<'a>(app: &'a MosuApp, turn: &'a Turn, t: DesignTokens) -> Eleme
                     ))
                     .size(t.font_xs)
                     .color(t.text_secondary),
-                    Space::with_width(Length::Fill),
+                    Space::new().width(Length::Fill),
                     text(format!("{}ms", step.elapsed_ms))
                         .size(t.font_xs)
                         .color(t.text_muted),
@@ -647,7 +797,7 @@ fn composer<'a>(app: &'a MosuApp, t: DesignTokens) -> Element<'a, Message> {
         column![
             row![
                 text_editor(&app.agent_draft_content)
-                    .placeholder("继续追问，支持中文与多行输入…")
+                    .placeholder("输入问题，或在这里继续追问…")
                     .on_action(Message::AgentDraftEdited)
                     .height(Length::Fixed(64.0)),
                 action,

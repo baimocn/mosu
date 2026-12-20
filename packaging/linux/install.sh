@@ -18,6 +18,12 @@ mv -f "$GUI_TEMP" "$BIN_DIR/mosu-gui"
 mv -f "$CLI_TEMP" "$BIN_DIR/mosu-cli"
 install -m 0644 "$ROOT/mosu.svg" "$ICON_DIR/mosu.svg"
 
+for size in 16 32 48 64 128 256 512; do
+    PNG_DIR="$PREFIX/share/icons/hicolor/${size}x${size}/apps"
+    install -d "$PNG_DIR"
+    install -m 0644 "$ROOT/mosu-${size}.png" "$PNG_DIR/mosu.png"
+done
+
 cat > "$APP_DIR/mosu.desktop" <<EOF
 [Desktop Entry]
 Type=Application
@@ -29,6 +35,7 @@ Icon=mosu
 Terminal=false
 Categories=Office;
 StartupNotify=true
+StartupWMClass=mosu
 EOF
 
 if command -v update-desktop-database >/dev/null 2>&1; then

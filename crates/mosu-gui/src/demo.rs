@@ -3,7 +3,7 @@
 //! When demo mode is active (via `MOSU_DEMO=1` or the in-app toggle), names,
 //! group titles, filesystem paths, and message contents are deterministically
 //! masked while preserving character count, script class, punctuation, and
-//! `[表情]` tags so screenshots stay visually authentic with zero data leakage.
+//! `[表情]` tags so screenshots retain the structure of a conversation.
 
 const CJK_SURNAMES: &[char] = &[
     '陈', '林', '周', '吴', '郑', '王', '冯', '沈', '韩', '杨', '朱', '秦', '许', '何', '吕', '施',
@@ -69,6 +69,18 @@ pub fn mask_path(raw: &str, enabled: bool) -> String {
             if is_last
                 && let Some((stem, ext)) = seg.rsplit_once('.')
                 && !stem.is_empty()
+                && matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "db" | "json"
+                        | "jpg"
+                        | "png"
+                        | "mp4"
+                        | "csv"
+                        | "md"
+                        | "html"
+                        | "txt"
+                        | "sqlite"
+                )
             {
                 let masked_stem = mask_segment_equal_len(stem, seed ^ (seg_idx as u64));
                 return format!("{masked_stem}.{ext}");
@@ -95,9 +107,28 @@ pub fn mask_content(raw: &str, enabled: bool) -> String {
         let ch = chars[i];
         // Preserve bracketed WeChat/QQ tags like [图片], [旺柴]
         if ch == '['
-            && let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == ']')
+            && let Some(rel_end) = chars[i + 1..].iter().take(9).position(|&c| c == ']')
             && rel_end > 0
             && rel_end <= 8
+            && matches!(
+                chars[i + 1..=i + rel_end]
+                    .iter()
+                    .collect::<String>()
+                    .as_str(),
+                "旺柴"
+                    | "礼物"
+                    | "图片"
+                    | "语音"
+                    | "表情"
+                    | "视频"
+                    | "文件"
+                    | "微笑"
+                    | "笑脸"
+                    | "捂脸"
+                    | "爱心"
+                    | "赞"
+                    | "偷笑"
+            )
         {
             for &tag_ch in &chars[i..=i + 1 + rel_end] {
                 out.push(tag_ch);
@@ -119,6 +150,8 @@ pub fn mask_content(raw: &str, enabled: bool) -> String {
         } else if ch.is_ascii_digit() {
             let offset = ((seed.wrapping_add((i as u64).wrapping_mul(7))) % 10) as u8;
             (b'0' + offset) as char
+        } else if ch.is_alphanumeric() {
+            '•'
         } else {
             ch
         };
@@ -147,6 +180,8 @@ fn mask_char_for_name(ch: char, seed: u64, idx: usize) -> char {
     } else if ch.is_ascii_digit() {
         let offset = ((seed.wrapping_add((idx as u64).wrapping_mul(3))) % 10) as u8;
         (b'0' + offset) as char
+    } else if ch.is_alphanumeric() {
+        '•'
     } else {
         ch
     }
@@ -164,6 +199,8 @@ fn mask_segment_equal_len(seg: &str, seed: u64) -> String {
                 (b'a' + ((seed.wrapping_add(i as u64)) % 26) as u8) as char
             } else if ch.is_ascii_digit() {
                 (b'0' + ((seed.wrapping_add(i as u64)) % 10) as u8) as char
+            } else if ch.is_alphanumeric() {
+                '•'
             } else {
                 ch
             }
@@ -185,4 +222,32 @@ fn fnv1a_hash(bytes: &[u8]) -> u64 {
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
     hash
+}
+
+/// A configuration must remain parseable JSON. Only its user-specific path
+/// is replaced. Free-form output always goes through the text redactor.
+pub(crate) enum Clipboard<'a> {
+    Text(&'a str),
+    McpConfig,
+}
+
+pub(crate) fn mcp_config(enabled: bool) -> String {
+    if enabled {
+        crate::backend::mcp_config_snippet("<本地归档目录>")
+    } else {
+        crate::backend::mcp_config_snippet(&crate::backend::mosu_home().display().to_string())
+    }
+}
+
+pub(crate) fn copy(payload: Clipboard<'_>, enabled: bool) -> iced::Task<crate::Message> {
+    let text = match payload {
+        Clipboard::Text(value) => mask_content(value, enabled),
+        Clipboard::McpConfig => mcp_config(enabled),
+    };
+    iced::clipboard::write(text)
+}
+
+/// Stable local label, used only to keep exported file and session names distinct.
+pub(crate) fn pseudonym(value: &str) -> u64 {
+    fnv1a_hash(value.as_bytes())
 }

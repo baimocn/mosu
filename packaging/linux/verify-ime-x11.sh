@@ -70,7 +70,7 @@ MOSU_APP_PID=$!
 MOSU_WINDOW=$(timeout 30 xdotool search --sync --onlyvisible --pid "$MOSU_APP_PID" --name Mosu | head -1)
 xdotool windowfocus --sync "$MOSU_WINDOW"
 sleep 1
-xdotool mousemove --window "$MOSU_WINDOW" 650 115 click 1
+xdotool key ctrl+f
 sleep 0.5
 fcitx5-remote -s pinyin
 fcitx5-remote -c
@@ -80,8 +80,8 @@ sleep 0.5
 
 assert_text() {
     local expected=$1 actual
-    xdotool key ctrl+a ctrl+c
-    sleep 0.3
+    xdotool key --delay 120 ctrl+a ctrl+c
+    sleep 0.5
     actual=$(timeout 5 xclip -selection clipboard -o)
     printf 'Expected <%s>, received <%s>\n' "$expected" "$actual"
     [[ $actual == "$expected" ]]

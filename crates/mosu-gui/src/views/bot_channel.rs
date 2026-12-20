@@ -6,27 +6,26 @@
 use iced::widget::{Column, button, column, container, row, scrollable, text, text_input};
 use iced::{Alignment, Color, Element, Length};
 
-use crate::demo;
+use super::components::sensitive_text;
 use crate::state::{Message, MosuApp};
 use crate::theme::{self, DesignTokens};
 
 /// Renders the Digital Twin Bot & Channel management view.
 #[must_use]
 pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
-    iced::widget::responsive(move |size| channel_body(app, t, size.width < 820.0)).into()
-}
-
-fn channel_body(app: &MosuApp, t: DesignTokens, compact: bool) -> Element<'_, Message> {
     let isolation_banner = container(
         row![
-            container(text("权限隔离").size(t.font_xs))
-                .padding([3, 10])
-                .style(theme::container_badge(
-                    Color { a: 0.16, ..t.brand_qq },
-                    t.brand_qq,
-                    t.radius_pill,
-                )),
-            text("个人微信仅将放行的消息和近期对话交给所选模型。分身不调用 IM 管家的全库检索或执行工具。")
+            container(
+                row![
+                    theme::icon("shield", t.brand_qq),
+                    text("本地调试").size(t.font_xs).color(t.brand_qq),
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center),
+            )
+            .padding([3, 10])
+            .style(theme::source_badge(t, t.brand_qq)),
+            text("沙盒不会给联系人发消息。生成回复和提炼画像会请求模型。")
                 .size(t.font_xs)
                 .color(t.text_secondary),
         ]
@@ -34,60 +33,155 @@ fn channel_body(app: &MosuApp, t: DesignTokens, compact: bool) -> Element<'_, Me
         .align_y(Alignment::Center),
     )
     .width(Length::Fill)
-    .padding(t.space_md)
-    .style(theme::container_card(t));
+    .padding([10.0, 16.0])
+    .style(theme::container_elevated(t));
 
-    let clone_button = if app.clone_loading {
-        button(text("正在分批提炼克隆画像...").size(t.font_xs))
+    let clone_button = if app.clone_request.is_running() {
+        button(text("正在提炼…").size(t.font_xs))
             .padding([7, 14])
             .style(theme::button_secondary(t))
     } else {
-        button(text("构建会话级自画像").size(t.font_xs))
+        button(text("提炼会话画像").size(t.font_xs))
             .padding([7, 14])
             .style(theme::button_primary(t))
-            .on_press(Message::BuildCloneProfile)
+            .on_press_maybe(
+                (!app.demo_mode && !app.using_demo_fallback).then_some(Message::BuildCloneProfile),
+            )
     };
-    let session = text_input("会话 ID", &app.clone_session_id)
-        .on_input(Message::CloneSessionChanged)
-        .padding(8)
-        .size(t.font_sm)
-        .style(theme::text_input_style(t))
-        .width(Length::Fill);
-    let start = text_input("开始 YYYY-MM-DD", &app.clone_start_date)
-        .on_input(Message::CloneStartChanged)
-        .padding(8)
-        .size(t.font_sm)
-        .style(theme::text_input_style(t));
-    let end = text_input("结束 YYYY-MM-DD", &app.clone_end_date)
-        .on_input(Message::CloneEndChanged)
-        .padding(8)
-        .size(t.font_sm)
-        .style(theme::text_input_style(t));
-    let fields: Element<'_, Message> = if compact {
-        column![session, row![start, end].spacing(t.space_sm), clone_button]
-            .spacing(t.space_sm)
-            .into()
+    let clone_session_field: Element<'_, Message> = if app.demo_mode {
+        super::readonly_sensitive_input(sensitive_text(&app.clone_session_id, true), "会话 ID", t)
     } else {
-        row![session, start, end, clone_button]
-            .spacing(t.space_sm)
-            .align_y(Alignment::Center)
+        text_input("会话名或 ID", &app.clone_session_id)
+            .on_input(Message::CloneSessionChanged)
+            .padding(8)
+            .size(t.font_sm)
+            .style(theme::text_input_style(t))
             .into()
     };
     let mut clone_col = column![
-        text("克隆自己 · 全局基础人设 + 会话级自画像")
-            .size(t.font_md)
-            .color(t.text_primary),
-        text("对所选会话与日期范围内的双方文本做分批提炼；开始前请确认隐私范围。图片、文件、语音不会被发送。")
+        row![
+            theme::icon("copy", t.accent_primary),
+            text("克隆会话画像")
+                .font(theme::display_cjk_font())
+                .size(21.0)
+                .color(t.text_primary),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+        text("选取会话与日期，分批提炼双方风格；图片、文件和语音不会被发送。")
             .size(t.font_xs)
             .color(t.text_muted),
-        fields,
+        row![
+            clone_session_field,
+            button(text("使用当前会话").size(t.font_xs))
+                .padding([7, 12])
+                .style(theme::button_secondary(t))
+                .on_press_maybe(
+                    app.selected_session
+                        .as_ref()
+                        .map(|_| Message::UseCurrentCloneSession)
+                ),
+            text_input("开始 YYYY-MM-DD", &app.clone_start_date)
+                .on_input(Message::CloneStartChanged)
+                .padding(8)
+                .size(t.font_sm)
+                .style(theme::text_input_style(t)),
+            text_input("结束 YYYY-MM-DD", &app.clone_end_date)
+                .on_input(Message::CloneEndChanged)
+                .padding(8)
+                .size(t.font_sm)
+                .style(theme::text_input_style(t)),
+            clone_button,
+        ]
+        .spacing(t.space_sm)
+        .align_y(Alignment::Center),
     ]
     .spacing(t.space_sm);
+    if !app.demo_mode {
+        if let Some(chosen) = app
+            .sessions
+            .iter()
+            .find(|s| s.id == app.clone_session_id && Some(s.source) == app.clone_session_source)
+        {
+            clone_col = clone_col.push(
+                text(format!("{}    {}", chosen.source.as_str(), chosen.title))
+                    .size(t.font_sm)
+                    .color(t.accent_primary),
+            );
+        } else {
+            let needle = app.clone_session_id.trim().to_lowercase();
+            let mut suggestions = row![].spacing(6);
+            for session in app
+                .sessions
+                .iter()
+                .filter(|s| {
+                    s.title.to_lowercase().contains(&needle)
+                        || s.id.to_lowercase().contains(&needle)
+                })
+                .take(5)
+            {
+                suggestions = suggestions.push(
+                    button(
+                        text(format!(
+                            "{}  {}",
+                            session.source.as_str(),
+                            session.title.chars().take(12).collect::<String>()
+                        ))
+                        .size(t.font_xs),
+                    )
+                    .padding([5, 8])
+                    .style(theme::button_tool(t, false))
+                    .on_press(Message::PickCloneSession(
+                        session.source,
+                        session.id.clone(),
+                    )),
+                );
+            }
+            clone_col = clone_col.push(suggestions.wrap());
+        }
+    }
+    if app.using_demo_fallback {
+        clone_col = clone_col.push(
+            text("接入本地聊天记录后可提炼画像。")
+                .size(t.font_xs)
+                .color(t.text_muted),
+        );
+    } else if app.selected_session.is_none() {
+        clone_col = clone_col.push(
+            text("尚未选择当前会话；可前往聊天选择，或手动输入会话 ID。 ")
+                .size(t.font_xs)
+                .color(t.text_muted),
+        );
+    }
+    if app.demo_mode {
+        clone_col = clone_col.push(
+            text("演示脱敏开启：画像提炼与真实生成已禁用，本地校验仍可使用。 ")
+                .size(t.font_xs)
+                .color(t.text_muted),
+        );
+    }
     if let Some(error) = &app.clone_error {
-        clone_col = clone_col.push(text(error).size(t.font_xs).color(t.status_err));
+        clone_col = clone_col.push(
+            text(sensitive_text(error, app.demo_mode))
+                .size(t.font_xs)
+                .color(t.status_err),
+        );
     }
     if let Some(profile) = &app.clone_profile {
         clone_col = clone_col
+            .push(
+                button(
+                    text(if app.use_clone_context {
+                        "停止在沙盒生成时附带画像并清空对话"
+                    } else {
+                        "在沙盒生成时附带画像并清空对话"
+                    })
+                    .size(t.font_xs),
+                )
+                .padding([7, 12])
+                .style(theme::button_chip(t, app.use_clone_context))
+                .on_press_maybe((!app.demo_mode).then_some(Message::ToggleCloneContext)),
+            )
             .push(
                 text(format!(
                     "已处理 {} 条消息，分 {} 批提炼",
@@ -98,7 +192,7 @@ fn channel_body(app: &MosuApp, t: DesignTokens, compact: bool) -> Element<'_, Me
             )
             .push(
                 container(
-                    text(profile.profile.clone())
+                    text(sensitive_text(&profile.profile, app.demo_mode))
                         .size(t.font_sm)
                         .color(t.text_secondary),
                 )
@@ -145,15 +239,29 @@ fn channel_body(app: &MosuApp, t: DesignTokens, compact: bool) -> Element<'_, Me
             );
         } else {
             for v in &res.violations {
-                violations_col =
-                    violations_col.push(text(format!("• {v}")).size(t.font_xs).color(t.status_err));
+                violations_col = violations_col.push(
+                    text(format!("• {}", sensitive_text(v, app.demo_mode)))
+                        .size(t.font_xs)
+                        .color(t.status_err),
+                );
             }
         }
-        container(column![text(title).size(t.font_sm).color(color), violations_col,].spacing(4))
-            .width(Length::Fill)
-            .padding(t.space_sm)
-            .style(theme::container_elevated(t))
-            .into()
+        container(
+            column![
+                row![
+                    theme::icon(if res.passed { "check" } else { "close" }, color),
+                    text(title).size(t.font_sm).color(color),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+                violations_col,
+            ]
+            .spacing(4),
+        )
+        .width(Length::Fill)
+        .padding(t.space_sm)
+        .style(theme::container_elevated(t))
+        .into()
     } else {
         text("输入候选回复以实时运行 AI 腔硬校验")
             .size(t.font_xs)
@@ -166,8 +274,10 @@ fn channel_body(app: &MosuApp, t: DesignTokens, compact: bool) -> Element<'_, Me
         let badge_col = if *passed { t.status_ok } else { t.status_err };
         log_col = log_col.push(
             row![
-                text(format!("{who}:")).size(t.font_xs).color(t.text_muted),
-                text(demo::mask_content(msg, app.demo_mode))
+                text(format!("{}:", sensitive_text(who, app.demo_mode)))
+                    .size(t.font_xs)
+                    .color(t.text_muted),
+                text(sensitive_text(msg, app.demo_mode))
                     .size(t.font_sm)
                     .color(t.text_primary)
                     .width(Length::Fill),
@@ -187,49 +297,85 @@ fn channel_body(app: &MosuApp, t: DesignTokens, compact: bool) -> Element<'_, Me
         );
     }
 
-    let live_btn = if app.bot_loading {
+    let live_btn = if app.bot_request.is_running() {
         button(text("AI 分身生成中...").size(t.font_xs))
             .padding([6, 12])
             .style(theme::button_secondary(t))
     } else {
-        button(text("AI 真实生成回复").size(t.font_xs))
+        button(text("生成回复").size(t.font_xs))
             .padding([6, 12])
             .style(theme::button_primary(t))
-            .on_press(Message::AskBotLive)
+            .on_press_maybe(
+                (!app.demo_mode && !app.bot_input.trim().is_empty()).then_some(Message::AskBotLive),
+            )
     };
 
-    let mut bot_col = column![
-        row![
-            text(format!(
-                "数字分身对话调试 & AI 腔硬校验（模型: {}）",
-                app.bot_model_input
-            ))
-            .size(t.font_md)
-            .color(t.text_primary)
-            .width(Length::Fill),
-            persona_row,
-        ]
-        .align_y(Alignment::Center),
+    let bot_input_field: Element<'_, Message> = if app.demo_mode {
+        super::readonly_sensitive_input(
+            sensitive_text(&app.bot_input, true),
+            "模拟对方发来的消息...",
+            t,
+        )
+    } else {
         text_input("模拟对方发来的消息...", &app.bot_input)
             .on_input(Message::BotInputChanged)
             .padding(8)
             .size(t.font_sm)
-            .style(theme::text_input_style(t)),
+            .style(theme::text_input_style(t))
+            .into()
+    };
+    let bot_draft_field: Element<'_, Message> = if app.demo_mode {
+        super::readonly_sensitive_input(
+            sensitive_text(&app.bot_draft_reply, true),
+            "候选分身回复（实时检测「很高兴为您」「总而言之」等禁用词）...",
+            t,
+        )
+    } else {
         text_input(
             "候选分身回复（实时检测「很高兴为您」「总而言之」等禁用词）...",
-            &app.bot_draft_reply
+            &app.bot_draft_reply,
         )
         .on_input(Message::BotDraftChanged)
         .padding(8)
         .size(t.font_sm)
-        .style(theme::text_input_style(t)),
+        .style(theme::text_input_style(t))
+        .into()
+    };
+    let mut bot_col = column![
+        row![
+            column![
+                text("对话沙盒")
+                    .font(theme::display_cjk_font())
+                    .size(21.0)
+                    .color(t.text_primary),
+                text(format!(
+                    "模型: {}",
+                    sensitive_text(&app.bot_model_input, app.demo_mode)
+                ))
+                .size(t.font_xs)
+                .color(t.text_muted),
+            ]
+            .spacing(2)
+            .width(Length::Fill),
+            persona_row,
+        ]
+        .align_y(Alignment::Center),
+        text(if app.use_clone_context {
+            "生成时将画像与最近 12 条模拟消息发给模型。切换角色会清空对话。"
+        } else {
+            "生成时将最近 12 条模拟消息发给模型。切换角色会清空对话。"
+        })
+        .size(t.font_xs)
+        .color(t.text_muted),
+        bot_input_field,
+        bot_draft_field,
         row![
             live_btn,
-            button(text("运行 AI 腔校验").size(t.font_xs))
+            button(text("检查语气").size(t.font_xs))
                 .padding([6, 12])
                 .style(theme::button_secondary(t))
                 .on_press(Message::RunBotStyleCheck),
-            button(text("写入模拟对话流").size(t.font_xs))
+            button(text("加入模拟对话").size(t.font_xs))
                 .padding([6, 12])
                 .style(theme::button_secondary(t))
                 .on_press(Message::SendBotTestMessage),
@@ -240,30 +386,57 @@ fn channel_body(app: &MosuApp, t: DesignTokens, compact: bool) -> Element<'_, Me
 
     if let Some(err) = &app.bot_error {
         bot_col = bot_col.push(
-            container(text(err).size(t.font_xs).color(t.status_warn))
-                .width(Length::Fill)
-                .padding(t.space_sm)
-                .style(theme::container_badge(
-                    Color {
-                        a: 0.14,
-                        ..t.status_warn
-                    },
-                    t.status_warn,
-                    t.radius_sm,
-                )),
+            container(
+                text(sensitive_text(err, app.demo_mode))
+                    .size(t.font_xs)
+                    .color(t.status_warn),
+            )
+            .width(Length::Fill)
+            .padding(t.space_sm)
+            .style(theme::container_badge(
+                Color {
+                    a: 0.14,
+                    ..t.status_warn
+                },
+                t.status_warn,
+                t.radius_sm,
+            )),
         );
     }
 
     bot_col = bot_col.push(check_panel).push(
-        container(log_col)
-            .width(Length::Fill)
-            .padding(t.space_sm)
-            .style(theme::container_elevated(t)),
+        container(
+            column![
+                row![
+                    text(format!("模拟对话记录 · {} 条", app.bot_chat_log.len()))
+                        .size(t.font_xs)
+                        .color(t.text_secondary)
+                        .width(Length::Fill),
+                    button(text("清空记录").size(t.font_xs))
+                        .padding([4, 9])
+                        .style(theme::button_secondary(t))
+                        .on_press(Message::ClearBotLog),
+                ]
+                .align_y(Alignment::Center),
+                log_col,
+            ]
+            .spacing(t.space_xs),
+        )
+        .width(Length::Fill)
+        .padding(t.space_sm)
+        .style(theme::container_elevated(t)),
     );
 
+    if app.bot_chat_log.is_empty() {
+        bot_col = bot_col.push(
+            text("尚无模拟记录；输入内容后可在本地校验并加入模拟对话。 ")
+                .size(t.font_xs)
+                .color(t.text_muted),
+        );
+    }
     let bot_card = container(bot_col)
         .width(Length::Fill)
-        .padding(t.space_md)
+        .padding([18.0, 20.0])
         .style(theme::container_card(t));
 
     // Right column: WeChat iLink heartbeat & Local Dispatch status
@@ -281,10 +454,14 @@ fn channel_body(app: &MosuApp, t: DesignTokens, compact: bool) -> Element<'_, Me
     let ilink_card = container(
         column![
             row![
-                text("微信 iLink 通道心跳")
-                    .size(t.font_md)
-                    .color(t.text_primary)
-                    .width(Length::Fill),
+                column![
+                    text("微信 iLink 通道")
+                        .size(t.font_sm)
+                        .color(t.text_primary),
+                    text("通道心跳").size(t.font_xs).color(t.text_muted),
+                ]
+                .spacing(1)
+                .width(Length::Fill),
                 container(text(ilink_status_text).size(t.font_xs))
                     .padding([3, 10])
                     .style(theme::container_badge(
@@ -299,7 +476,7 @@ fn channel_body(app: &MosuApp, t: DesignTokens, compact: bool) -> Element<'_, Me
             .align_y(Alignment::Center),
             text(format!(
                 "心跳文件: {}",
-                demo::mask_path(&app.ilink_heartbeat_path, app.demo_mode)
+                sensitive_text(&app.ilink_heartbeat_path, app.demo_mode)
             ))
             .size(t.font_xs)
             .color(t.text_muted),
@@ -311,22 +488,39 @@ fn channel_body(app: &MosuApp, t: DesignTokens, compact: bool) -> Element<'_, Me
         .spacing(t.space_sm),
     )
     .width(Length::Fill)
-    .padding(t.space_md)
+    .padding([16.0, 18.0])
     .style(theme::container_card(t));
 
     let mut dispatch_logs = Column::new().spacing(4);
+    if app.dispatch_recent_logs.is_empty() {
+        dispatch_logs = dispatch_logs.push(
+            text("暂无通道检查记录")
+                .size(t.font_xs)
+                .color(t.text_on_rail_muted),
+        );
+    }
     for line in &app.dispatch_recent_logs {
-        dispatch_logs = dispatch_logs.push(text(line).size(t.font_xs).color(t.text_secondary));
+        dispatch_logs = dispatch_logs.push(
+            text(sensitive_text(line, app.demo_mode))
+                .size(t.font_xs)
+                .color(t.text_on_rail),
+        );
     }
 
     let dispatch_card = container(
         column![
             row![
-                text("本地 Dispatch 派活服务")
-                    .size(t.font_md)
-                    .color(t.text_primary)
-                    .width(Length::Fill),
-                container(text(&app.dispatch_state).size(t.font_xs))
+                column![
+                    text("本地 Dispatch 派活服务")
+                        .size(t.font_sm)
+                        .color(t.text_primary),
+                    text("仅限 loopback 127.0.0.1")
+                        .size(t.font_xs)
+                        .color(t.text_muted),
+                ]
+                .spacing(1)
+                .width(Length::Fill),
+                container(text(sensitive_text(&app.dispatch_state, app.demo_mode)).size(t.font_xs))
                     .padding([3, 10])
                     .style(theme::container_badge(
                         Color {
@@ -338,47 +532,51 @@ fn channel_body(app: &MosuApp, t: DesignTokens, compact: bool) -> Element<'_, Me
                     )),
             ]
             .align_y(Alignment::Center),
-            text(format!(
-                "监听地址: {} (仅限 loopback 127.0.0.1)",
-                app.dispatch_endpoint
-            ))
-            .size(t.font_xs)
-            .color(t.text_muted),
-            container(dispatch_logs)
-                .width(Length::Fill)
-                .padding(t.space_sm)
-                .style(theme::container_elevated(t)),
+            container(
+                column![
+                    text(format!(
+                        "监听地址: {}",
+                        sensitive_text(&app.dispatch_endpoint, app.demo_mode)
+                    ))
+                    .size(t.font_xs)
+                    .color(t.text_muted),
+                    container(dispatch_logs)
+                        .width(Length::Fill)
+                        .padding([8.0, 10.0])
+                        .style(theme::container_badge(
+                            t.bg_rail,
+                            t.text_on_rail,
+                            t.radius_sm,
+                        )),
+                ]
+                .spacing(6),
+            )
+            .width(Length::Fill)
+            .padding(10)
+            .style(theme::container_elevated(t)),
         ]
         .spacing(t.space_sm),
     )
     .width(Length::Fill)
-    .padding(t.space_md)
+    .padding([16.0, 18.0])
     .style(theme::container_card(t));
 
-    let personal = personal_wechat_card(app, t);
-    let body = if compact {
-        column![
-            isolation_banner,
-            personal,
-            bot_card,
-            clone_card,
-            ilink_card,
-            dispatch_card
-        ]
+    let channels =
+        column![personal_wechat_card(app, t), ilink_card, dispatch_card].spacing(t.space_md);
+    let console: Element<'_, Message> = if app.layout.workspace_width() < 850.0 {
+        column![bot_card, channels].spacing(t.space_md).into()
     } else {
-        let channels = column![personal, ilink_card, dispatch_card]
+        row![bot_card, channels.width(Length::Fixed(340.0))]
             .spacing(t.space_md)
-            .width(Length::Fixed(360.0));
-        column![
-            isolation_banner,
-            clone_card,
-            row![bot_card, channels].spacing(t.space_md)
-        ]
-    }
-    .spacing(t.space_md)
-    .width(Length::Fill);
+            .into()
+    };
+    let body = column![isolation_banner, clone_card, console]
+        .spacing(t.space_md)
+        .width(Length::Fill);
 
-    scrollable(body).height(Length::Fill).into()
+    scrollable(container(body).padding([18.0, 24.0]))
+        .height(Length::Fill)
+        .into()
 }
 
 fn personal_wechat_card(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {

@@ -67,6 +67,16 @@ pub struct DesignTokens {
     // Surfaces
     pub bg_canvas: Color,
     pub bg_sidebar: Color,
+    pub bg_rail: Color,
+    pub rail_hover: Color,
+    pub rail_selected: Color,
+    pub text_on_rail: Color,
+    pub text_on_rail_muted: Color,
+    pub rail_accent: Color,
+    pub bg_hero: Color,
+    pub text_on_hero: Color,
+    pub text_on_hero_muted: Color,
+    pub hero_line: Color,
     pub bg_card: Color,
     pub bg_card_elevated: Color,
     pub bg_input: Color,
@@ -77,6 +87,7 @@ pub struct DesignTokens {
     pub brand_wechat: Color,
     pub brand_qq: Color,
     pub accent_primary: Color,
+    pub accent_action: Color,
 
     // Text hierarchy
     pub text_primary: Color,
@@ -106,6 +117,9 @@ pub struct DesignTokens {
     pub radius_lg: f32,
     pub radius_pill: f32,
 
+    /// Width of the primary navigation rail.
+    pub rail_width: f32,
+
     // Spacing
     pub space_xs: f32,
     pub space_sm: f32,
@@ -128,28 +142,39 @@ impl DesignTokens {
     pub fn light() -> Self {
         Self {
             mode: ThemeMode::Light,
-            bg_canvas: hex_color("#F9FAFC"),
-            bg_sidebar: hex_color("#F2F4F7"),
+            bg_canvas: hex_color("#F3F6F2"),
+            bg_sidebar: hex_color("#EBF0EB"),
+            bg_rail: hex_color("#102B22"),
+            rail_hover: hex_color("#1B3D31"),
+            rail_selected: hex_color("#22493B"),
+            text_on_rail: hex_color("#F1F5EC"),
+            text_on_rail_muted: hex_color("#9CB7AA"),
+            rail_accent: hex_color("#70DBAE"),
+            bg_hero: hex_color("#173C2F"),
+            text_on_hero: hex_color("#F7F3E8"),
+            text_on_hero_muted: hex_color("#B9D0C3"),
+            hero_line: hex_color("#2F5A4B"),
             bg_card: hex_color("#FFFFFF"),
-            bg_card_elevated: hex_color("#F0F3F6"),
-            bg_input: hex_color("#FFFFFF"),
-            surface_hover: hex_color("#E9EEEA"),
-            surface_selected: hex_color("#DDF3E5"),
+            bg_card_elevated: hex_color("#EFF3EF"),
+            bg_input: hex_color("#FCFDFB"),
+            surface_hover: hex_color("#E8EFEA"),
+            surface_selected: hex_color("#DCEEE3"),
 
-            brand_wechat: hex_color("#07C160"),
-            brand_qq: hex_color("#12B7F5"),
-            accent_primary: hex_color("#07C160"),
+            brand_wechat: hex_color("#087A50"),
+            brand_qq: hex_color("#0B6E99"),
+            accent_primary: hex_color("#087A50"),
+            accent_action: hex_color("#087A50"),
 
             text_primary: hex_color("#14231D"),
-            text_secondary: hex_color("#4E6359"),
-            text_muted: hex_color("#607469"),
+            text_secondary: hex_color("#465D52"),
+            text_muted: hex_color("#61756A"),
 
-            bubble_self_bg: hex_color("#D5F6DE"),
+            bubble_self_bg: hex_color("#D8F2E1"),
             bubble_self_text: hex_color("#123C24"),
             bubble_other_bg: hex_color("#FFFFFF"),
             bubble_other_text: hex_color("#1F2937"),
 
-            divider: hex_color("#DDE4E1"),
+            divider: hex_color("#D8E1DB"),
 
             status_ok: hex_color("#087A50"),
             status_warn: hex_color("#9A5809"),
@@ -157,23 +182,25 @@ impl DesignTokens {
 
             lane_palette: default_lane_palette(),
 
-            radius_sm: 6.0,
-            radius_md: 8.0,
-            radius_lg: 10.0,
+            radius_sm: 8.0,
+            radius_md: 10.0,
+            radius_lg: 14.0,
             radius_pill: 999.0,
+
+            rail_width: 64.0,
 
             space_xs: 4.0,
             space_sm: 8.0,
-            space_md: 12.0,
-            space_lg: 16.0,
+            space_md: 16.0,
+            space_lg: 20.0,
             space_xl: 24.0,
 
-            font_xs: 11.0,
-            font_sm: 13.0,
-            font_md: 15.0,
-            font_lg: 20.0,
-            font_xl: 24.0,
-            font_kpi: 30.0,
+            font_xs: 12.0,
+            font_sm: 14.0,
+            font_md: 16.0,
+            font_lg: 21.0,
+            font_xl: 28.0,
+            font_kpi: 34.0,
         }
     }
 
@@ -182,17 +209,28 @@ impl DesignTokens {
     pub fn dark() -> Self {
         Self {
             mode: ThemeMode::Dark,
-            bg_canvas: hex_color("#101612"),
-            bg_sidebar: hex_color("#151D18"),
-            bg_card: hex_color("#19231E"),
-            bg_card_elevated: hex_color("#223029"),
-            bg_input: hex_color("#1B2721"),
-            surface_hover: hex_color("#223029"),
-            surface_selected: hex_color("#1C3E2D"),
+            bg_canvas: hex_color("#0E1512"),
+            bg_sidebar: hex_color("#131D18"),
+            bg_rail: hex_color("#09100D"),
+            rail_hover: hex_color("#12231C"),
+            rail_selected: hex_color("#193329"),
+            text_on_rail: hex_color("#ECF5EF"),
+            text_on_rail_muted: hex_color("#8EAA9B"),
+            rail_accent: hex_color("#62D4A1"),
+            bg_hero: hex_color("#163D2E"),
+            text_on_hero: hex_color("#F5F1E6"),
+            text_on_hero_muted: hex_color("#AEC7BA"),
+            hero_line: hex_color("#2D5C4B"),
+            bg_card: hex_color("#17231D"),
+            bg_card_elevated: hex_color("#202F27"),
+            bg_input: hex_color("#1B2922"),
+            surface_hover: hex_color("#22362D"),
+            surface_selected: hex_color("#173D2D"),
 
-            brand_wechat: hex_color("#07C160"),
-            brand_qq: hex_color("#38BDF8"),
-            accent_primary: hex_color("#54C996"),
+            brand_wechat: hex_color("#57D3A0"),
+            brand_qq: hex_color("#55B8DF"),
+            accent_primary: hex_color("#62D4A1"),
+            accent_action: hex_color("#0C7B57"),
 
             text_primary: hex_color("#EAF3ED"),
             text_secondary: hex_color("#B9CFC2"),
@@ -211,23 +249,25 @@ impl DesignTokens {
 
             lane_palette: default_lane_palette(),
 
-            radius_sm: 6.0,
-            radius_md: 8.0,
-            radius_lg: 10.0,
+            radius_sm: 8.0,
+            radius_md: 10.0,
+            radius_lg: 14.0,
             radius_pill: 999.0,
+
+            rail_width: 64.0,
 
             space_xs: 4.0,
             space_sm: 8.0,
-            space_md: 12.0,
-            space_lg: 16.0,
+            space_md: 16.0,
+            space_lg: 20.0,
             space_xl: 24.0,
 
-            font_xs: 11.0,
-            font_sm: 13.0,
-            font_md: 15.0,
-            font_lg: 20.0,
-            font_xl: 24.0,
-            font_kpi: 30.0,
+            font_xs: 12.0,
+            font_sm: 14.0,
+            font_md: 16.0,
+            font_lg: 21.0,
+            font_xl: 28.0,
+            font_kpi: 34.0,
         }
     }
 
@@ -286,27 +326,58 @@ pub const fn default_cjk_font() -> Font {
     Font::with_name(FAMILY)
 }
 
-/// Loads available OS CJK font files (Regular + Bold) into memory so Iced's
-/// `cosmic-text` backend renders Chinese glyphs reliably without tofu boxes.
+/// Display companion used only for page titles, large figures and editorial
+/// moments. Keeping it out of dense body copy gives Mosu an archival,
+/// almanac-like voice without sacrificing scanability.
+#[must_use]
+pub const fn display_cjk_font() -> Font {
+    #[cfg(target_os = "windows")]
+    const FAMILY: &str = "SimSun";
+    #[cfg(target_os = "macos")]
+    const FAMILY: &str = "Songti SC";
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    const FAMILY: &str = "Noto Serif CJK SC";
+
+    Font::with_name(FAMILY)
+}
+
+/// Monospace companion reserved for code, SQL and protocol payloads.
+#[must_use]
+pub const fn mono_font() -> Font {
+    #[cfg(target_os = "windows")]
+    const FAMILY: &str = "Consolas";
+    #[cfg(target_os = "macos")]
+    const FAMILY: &str = "Menlo";
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    const FAMILY: &str = "DejaVu Sans Mono";
+
+    Font::with_name(FAMILY)
+}
+
+/// Loads available OS CJK font files (sans regular/bold + display serif) into
+/// memory so Iced's `cosmic-text` backend renders Chinese glyphs reliably.
 #[must_use]
 pub fn load_system_cjk_font_bytes() -> Vec<Vec<u8>> {
     #[cfg(target_os = "windows")]
     let candidates: &[&str] = &[
         r"C:\Windows\Fonts\msyh.ttc",
         r"C:\Windows\Fonts\msyhbd.ttc",
-        r"C:\Windows\Fonts\simhei.ttf",
+        r"C:\Windows\Fonts\simsun.ttc",
     ];
     #[cfg(target_os = "macos")]
     let candidates: &[&str] = &[
         "/System/Library/Fonts/PingFang.ttc",
         "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        "/System/Library/Fonts/Supplemental/Songti.ttc",
     ];
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let candidates: &[&str] = &[
         "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc",
+        "/usr/share/fonts/noto-cjk/NotoSerifCJK-Regular.ttc",
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc",
         "/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc",
     ];
 
@@ -314,7 +385,7 @@ pub fn load_system_cjk_font_bytes() -> Vec<Vec<u8>> {
     for path in candidates {
         if let Ok(bytes) = std::fs::read(path) {
             loaded.push(bytes);
-            if loaded.len() >= 2 {
+            if loaded.len() >= 3 {
                 break;
             }
         }
@@ -349,6 +420,41 @@ pub fn container_sidebar(t: DesignTokens) -> impl Fn(&Theme) -> container::Style
     }
 }
 
+/// Deep pine navigation rail that frames the paper-like work surface.
+pub fn container_rail(t: DesignTokens) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(t.bg_rail)),
+        text_color: Some(t.text_on_rail),
+        border: Border {
+            color: Color {
+                a: 0.55,
+                ..t.hero_line
+            },
+            width: 1.0,
+            radius: 0.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+/// The single dark editorial surface used for the Overview cover.
+pub fn container_hero(t: DesignTokens) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(t.bg_hero)),
+        text_color: Some(t.text_on_hero),
+        border: Border {
+            color: Color {
+                a: 0.82,
+                ..t.hero_line
+            },
+            width: 1.0,
+            radius: t.radius_lg.into(),
+        },
+        shadow: Shadow::default(),
+        ..Default::default()
+    }
+}
+
 /// Standard card surface container style.
 pub fn container_card(t: DesignTokens) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
@@ -356,7 +462,7 @@ pub fn container_card(t: DesignTokens) -> impl Fn(&Theme) -> container::Style {
         text_color: Some(t.text_primary),
         border: Border {
             color: Color {
-                a: 0.72,
+                a: 0.88,
                 ..t.divider
             },
             width: 1.0,
@@ -373,7 +479,10 @@ pub fn container_elevated(t: DesignTokens) -> impl Fn(&Theme) -> container::Styl
         background: Some(Background::Color(t.bg_card_elevated)),
         text_color: Some(t.text_primary),
         border: Border {
-            color: t.divider,
+            color: Color {
+                a: 0.68,
+                ..t.divider
+            },
             width: 1.0,
             radius: t.radius_sm.into(),
         },
@@ -426,6 +535,21 @@ pub fn container_quote(t: DesignTokens) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
+/// Read-only input-shaped surface used when demo redaction must not be fed
+/// back into editable state.
+pub fn container_input(t: DesignTokens) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(t.bg_input)),
+        text_color: Some(t.text_secondary),
+        border: Border {
+            color: t.divider,
+            width: 1.0,
+            radius: t.radius_sm.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
 /// Pill badge container style with explicit accent color.
 pub fn container_badge(bg: Color, text: Color, radius: f32) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
@@ -438,6 +562,21 @@ pub fn container_badge(bg: Color, text: Color, radius: f32) -> impl Fn(&Theme) -
         },
         ..container::Style::default()
     }
+}
+
+/// Accessible source marker: a tinted neutral surface with the source colour
+/// carried by text and a quiet hairline. Works in both themes without white
+/// text on bright brand colours.
+pub fn source_badge(t: DesignTokens, source: Color) -> impl Fn(&Theme) -> container::Style {
+    let bg = Color {
+        a: if t.mode == ThemeMode::Light {
+            0.12
+        } else {
+            0.18
+        },
+        ..source
+    };
+    container_badge(bg, source, t.radius_sm)
 }
 
 // ============================================================================
@@ -485,19 +624,54 @@ pub fn button_nav(
     }
 }
 
+/// Navigation-rail entry with a quiet selected plate and readable text on the
+/// dark pine ground.
+pub fn button_rail(
+    t: DesignTokens,
+    active: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let bg = if active {
+            t.rail_selected
+        } else if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+            t.rail_hover
+        } else {
+            Color::TRANSPARENT
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: if active {
+                t.text_on_rail
+            } else {
+                t.text_on_rail_muted
+            },
+            border: Border {
+                radius: t.radius_md.into(),
+                ..Border::default()
+            },
+            shadow: Shadow::default(),
+            ..Default::default()
+        }
+    }
+}
+
 /// Primary call-to-action button style.
 pub fn button_primary(t: DesignTokens) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
-        let mut bg = t.accent_primary;
+        let mut bg = t.accent_action;
         match status {
-            button::Status::Hovered => bg.a = 0.88,
-            button::Status::Pressed => bg.a = 0.75,
-            button::Status::Disabled => bg.a = 0.40,
+            button::Status::Hovered => bg = shade(bg, 0.86),
+            button::Status::Pressed => bg = shade(bg, 0.72),
+            button::Status::Disabled => bg = t.divider,
             button::Status::Active => {}
         }
         button::Style {
             background: Some(Background::Color(bg)),
-            text_color: Color::WHITE,
+            text_color: if status == button::Status::Disabled {
+                t.text_muted
+            } else {
+                Color::WHITE
+            },
             border: Border {
                 color: Color::TRANSPARENT,
                 width: 0.0,
@@ -519,7 +693,11 @@ pub fn button_secondary(t: DesignTokens) -> impl Fn(&Theme, button::Status) -> b
         };
         button::Style {
             background: Some(Background::Color(bg)),
-            text_color: t.text_primary,
+            text_color: if status == button::Status::Disabled {
+                t.text_muted
+            } else {
+                t.text_primary
+            },
             border: Border {
                 color: t.divider,
                 width: 1.0,
@@ -538,9 +716,9 @@ pub fn button_chip(
 ) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
         let bg = if active {
-            t.accent_primary
+            t.accent_action
         } else if matches!(status, button::Status::Hovered) {
-            t.bg_sidebar
+            t.surface_hover
         } else {
             t.bg_card_elevated
         };
@@ -552,13 +730,22 @@ pub fn button_chip(
                 t.text_secondary
             },
             border: Border {
-                color: if active { t.accent_primary } else { t.divider },
+                color: if active { t.accent_action } else { t.divider },
                 width: 1.0,
                 radius: t.radius_pill.into(),
             },
             shadow: Shadow::default(),
             ..Default::default()
         }
+    }
+}
+
+fn shade(color: Color, factor: f32) -> Color {
+    Color {
+        r: (color.r * factor).clamp(0.0, 1.0),
+        g: (color.g * factor).clamp(0.0, 1.0),
+        b: (color.b * factor).clamp(0.0, 1.0),
+        a: color.a,
     }
 }
 
@@ -587,6 +774,22 @@ pub fn text_input_style(
                 ..t.accent_primary
             },
         }
+    }
+}
+
+/// Highlight active filters. Redrawing the whole field when it changes from
+/// empty to filled also clears long CJK placeholders on software renderers.
+pub fn query_input_style(
+    t: DesignTokens,
+    has_query: bool,
+) -> impl Fn(&Theme, text_input::Status) -> text_input::Style {
+    let standard = text_input_style(t);
+    move |theme, status| {
+        let mut style = standard(theme, status);
+        if has_query {
+            style.background = Background::Color(t.bg_card_elevated);
+        }
+        style
     }
 }
 

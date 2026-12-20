@@ -1,257 +1,414 @@
-//! Home overview view: dual-source (WeChat + QQ NT) status cards,
-//! unified KPI metrics, quick navigation cards, and demo mode toggle.
+//! Home overview: a quiet personal-memory cover, one ledger strip of real
+//! metrics, workflow entry points and the most recently active conversations.
 
 use iced::widget::{button, column, container, row, scrollable, text};
 use iced::{Alignment, Color, Element, Length};
+use mosu_model::SourceKind;
 
 use crate::demo;
-use crate::state::{Message, MosuApp, NavTab};
+use crate::state::{Message, MosuApp, NavTab, format_timestamp_ms};
 use crate::theme::{self, DesignTokens};
 
 /// Renders the Home dashboard view.
 #[must_use]
 pub fn view(app: &MosuApp, t: DesignTokens) -> Element<'_, Message> {
-    let wc_card = source_status_card(
-        "微信 WeChat",
-        t.brand_wechat,
-        app.overview.by_source.wechat,
-        &demo::mask_path(&app.wechat_data_path, app.demo_mode),
-        t,
-    );
-    let qq_card = source_status_card(
-        "QQ NT",
-        t.brand_qq,
-        app.overview.by_source.qqnt,
-        &demo::mask_path(&app.qqnt_data_path, app.demo_mode),
-        t,
-    );
+    if let Some(error) = &app.archive_error {
+        let detail = if app.demo_mode {
+            "请检查索引文件或在数据接入页重新同步。"
+        } else {
+            error.as_str()
+        };
+        return container(
+            column![
+                text("无法读取本地归档")
+                    .font(theme::display_cjk_font())
+                    .size(24)
+                    .color(t.text_primary),
+                text(detail).size(t.font_sm).color(t.text_secondary),
+                row![
+                    button(text("重试"))
+                        .style(theme::button_primary(t))
+                        .on_press(Message::ReloadData),
+                    button(text("管理数据源"))
+                        .style(theme::button_secondary(t))
+                        .on_press(Message::SelectTab(NavTab::DataCenter)),
+                ]
+                .spacing(10)
+            ]
+            .spacing(14)
+            .max_width(480),
+        )
+        .center(Length::Fill)
+        .into();
+    }
+    let hero = memory_cover(app, t);
+    let metrics = metric_ledger(app, t);
+    let recent = recent_sessions(app, t);
+    let privacy = privacy_strip(app, t);
 
-    let source_row = row![wc_card, qq_card].spacing(t.space_md);
+    let content = column![hero, metrics, recent, privacy]
+        .spacing(t.space_lg)
+        .width(Length::Fill);
 
-    let kpi_primary = row![
-        kpi_card(
-            "总消息数",
-            app.overview.total_messages.to_string(),
-            t.accent_primary,
+    scrollable(container(content).width(Length::Fill).padding([20.0, 24.0]))
+        .height(Length::Fill)
+        .into()
+}
+
+fn memory_cover<'a>(app: &'a MosuApp, t: DesignTokens) -> Element<'a, Message> {
+    let wechat = app.overview.by_source.wechat;
+    let qqnt = app.overview.by_source.qqnt;
+    let total = app.overview.total_messages.max(1);
+    let updated = app
+        .overview
+        .last_ts_ms
+        .map(format_timestamp_ms)
+        .unwrap_or_else(|| "尚无消息".to_string());
+
+    let source_ledger = column![
+        text(format!(
+            "共 {} 条消息",
+            super::format_count(app.overview.total_messages)
+        ))
+        .size(t.font_xs)
+        .color(t.text_on_hero_muted),
+        source_share_row(
+            "微信",
+            wechat,
+            wechat as f32 / total as f32,
+            t.rail_accent,
             t
         ),
-        kpi_card(
-            "本人发出",
-            app.overview.my_messages.to_string(),
-            t.brand_wechat,
+        source_share_row(
+            "QQ NT",
+            qqnt,
+            qqnt as f32 / total as f32,
+            theme::hex_color("#5FC8EE"),
             t
+        ),
+        container(
+            row![
+                text("最近消息").size(t.font_xs).color(t.text_on_hero_muted),
+                text(updated).size(t.font_xs).color(t.text_on_hero),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
         ),
     ]
-    .spacing(t.space_md);
-    let kpi_secondary = row![
-        kpi_card(
-            "会话总数",
-            app.overview.total_sessions.to_string(),
-            t.brand_qq,
-            t
-        ),
-        kpi_card(
-            "联系人",
-            app.overview.total_contacts.to_string(),
-            t.status_warn,
-            t
-        ),
-    ]
-    .spacing(t.space_md);
+    .spacing(9);
 
-    let quick_actions = container(
-        column![
-            text("快速入口").size(t.font_md).color(t.text_primary),
-            row![
-                quick_entry_btn(
-                    "浏览双源聊天",
-                    "按微信 / QQ NT 筛选会话与气泡流",
-                    NavTab::Browse,
-                    t
-                ),
-                quick_entry_btn(
-                    "FTS5 全文检索",
-                    "跨平台毫秒级中文子串与精确计数",
-                    NavTab::Search,
-                    t
-                ),
-            ]
-            .spacing(t.space_md),
-            row![
-                quick_entry_btn(
-                    "离线数据分析",
-                    "24h 活跃度 / 情感分布 / 四格式导出",
-                    NavTab::Analytics,
-                    t
-                ),
-                quick_entry_btn(
-                    "IM 管家 Agent",
-                    "只读 SQL 沙箱 / 多代理分支树 / 审计",
-                    NavTab::Agent,
-                    t
-                ),
-            ]
-            .spacing(t.space_md),
-            row![
-                quick_entry_btn(
-                    "数字分身与通道",
-                    "AI 腔硬校验 / iLink 心跳 / Dispatch",
-                    NavTab::BotChannel,
-                    t
-                ),
-                quick_entry_btn(
-                    "模型与系统设置",
-                    "9 大家族目录 / 双模型交叉核验",
-                    NavTab::Settings,
-                    t
-                ),
-            ]
-            .spacing(t.space_md),
+    use crate::state::library::{Clip, Event};
+    let mut copy = column![].spacing(13).width(Length::Fill);
+    if let Some(m) = app.memory_message().filter(|_| !app.demo_mode) {
+        let passage = m.content.trim().replace('\n', " ");
+        let body = if passage.chars().count() > 64 {
+            format!("{}…", passage.chars().take(64).collect::<String>())
+        } else {
+            passage.clone()
+        };
+        let who = if m.is_self { "我" } else { &m.sender_name };
+        let saved = app.library.book.clips.iter().any(|c| c.matches(m));
+        let clip = Clip::from_message(m);
+        let action = |label: &'static str, msg: Message| {
+            button(text(label).size(t.font_xs))
+                .padding([7, 12])
+                .style(theme::button_secondary(t))
+                .on_press(msg)
+        };
+        let mut actions = row![
+            action("换一条", Event::NextMemory.into()),
+            action("回到原文", clip.open())
         ]
-        .spacing(t.space_md),
+        .spacing(7);
+        if saved {
+            actions = actions.push(action("已摘录", Event::ViewClips.into()));
+        } else {
+            actions = actions.push(action("摘录", Event::Clip(clip).into()));
+        }
+        copy = copy
+            .push(
+                text(format!(
+                    "聊天回忆   /   {}   ·   {}",
+                    format_timestamp_ms(m.timestamp_ms),
+                    who
+                ))
+                .size(t.font_xs)
+                .color(t.text_on_hero_muted),
+            )
+            .push(
+                text(format!("“{body}”"))
+                    .font(theme::display_cjk_font())
+                    .size(if passage.chars().count() > 30 { 21 } else { 26 })
+                    .color(t.text_on_hero),
+            )
+            .push(actions.wrap());
+    } else {
+        copy = copy
+            .push(text("聊天档案").size(22).color(t.text_on_hero))
+            .push(
+                text(super::format_count(app.overview.total_messages))
+                    .font(theme::display_cjk_font())
+                    .size(46)
+                    .color(t.text_on_hero),
+            )
+            .push(
+                text(if app.demo_mode {
+                    "演示脱敏已隐藏聊天原文"
+                } else {
+                    "接入微信或 QQ NT 后，在这里回顾聊天。"
+                })
+                .size(t.font_sm)
+                .color(t.text_on_hero_muted),
+            );
+    }
+    container(
+        row![
+            copy,
+            source_ledger.width(Length::Fixed(if app.layout.workspace_width() < 820.0 {
+                194.0
+            } else {
+                248.0
+            }))
+        ]
+        .spacing(28)
+        .align_y(Alignment::End),
     )
     .width(Length::Fill)
-    .padding(t.space_md)
-    .style(theme::container_card(t));
+    .padding([20.0, 24.0])
+    .style(theme::container_hero(t))
+    .into()
+}
 
-    let demo_banner = container(
+fn source_share_row<'a>(
+    name: &'a str,
+    count: u64,
+    ratio: f32,
+    color: Color,
+    t: DesignTokens,
+) -> Element<'a, Message> {
+    let filled = ((ratio * 1000.0).round() as u16).min(1000);
+    let rest = 1000 - filled;
+    column![
         row![
+            text(name).size(t.font_xs).color(t.text_on_hero),
+            text(super::format_count(count))
+                .size(t.font_xs)
+                .color(t.text_on_hero)
+                .width(Length::Fill)
+                .align_x(iced::alignment::Horizontal::Right),
+        ],
+        {
+            let mut bar = row![].spacing(2);
+            for (length, shade) in [
+                (filled, color),
+                (
+                    rest,
+                    Color {
+                        a: 0.32,
+                        ..t.hero_line
+                    },
+                ),
+            ] {
+                if length > 0 {
+                    bar = bar.push(
+                        container(iced::widget::Space::new().width(Length::Fill).height(5))
+                            .width(Length::FillPortion(length))
+                            .style(theme::container_badge(shade, shade, t.radius_pill)),
+                    );
+                }
+            }
+            bar.width(Length::Fill)
+        },
+    ]
+    .spacing(4)
+    .width(Length::Fill)
+    .into()
+}
+
+fn metric_ledger<'a>(app: &'a MosuApp, t: DesignTokens) -> Element<'a, Message> {
+    let my_share = if app.overview.total_messages > 0 {
+        app.overview.my_messages as f64 / app.overview.total_messages as f64 * 100.0
+    } else {
+        0.0
+    };
+    let mut ledger = row![].spacing(t.space_md).align_y(Alignment::Center);
+    ledger = ledger.push(metric_cell(
+        "本人发出",
+        super::format_count(app.overview.my_messages),
+        &format!("占全部消息 {my_share:.1}%"),
+        t.text_primary,
+        t,
+    ));
+    ledger = ledger.push(metric_divider(t));
+    ledger = ledger.push(metric_cell(
+        "会话总数",
+        super::format_count(app.overview.total_sessions),
+        "包含空会话",
+        t.text_primary,
+        t,
+    ));
+    ledger = ledger.push(metric_divider(t));
+    ledger = ledger.push(metric_cell(
+        "联系人",
+        super::format_count(app.overview.total_contacts),
+        if app.using_demo_fallback {
+            "样例中的发言人"
+        } else {
+            "来自本地通讯录"
+        },
+        t.text_primary,
+        t,
+    ));
+
+    container(ledger)
+        .width(Length::Fill)
+        .padding([14.0, 20.0])
+        .style(theme::container_card(t))
+        .into()
+}
+
+fn metric_cell<'a>(
+    label: &'a str,
+    value: String,
+    note: &str,
+    color: Color,
+    t: DesignTokens,
+) -> Element<'a, Message> {
+    column![
+        text(label).size(t.font_xs).color(t.text_muted),
+        text(value)
+            .font(theme::display_cjk_font())
+            .size(31.0)
+            .color(color),
+        text(note.to_string()).size(t.font_xs).color(t.text_muted),
+    ]
+    .spacing(1)
+    .width(Length::Fill)
+    .into()
+}
+
+fn metric_divider<'a>(t: DesignTokens) -> Element<'a, Message> {
+    container(iced::widget::Space::new().width(1).height(58))
+        .style(theme::container_badge(t.divider, t.divider, 0.0))
+        .into()
+}
+
+fn recent_sessions<'a>(app: &'a MosuApp, t: DesignTokens) -> Element<'a, Message> {
+    let mut rows = column![].spacing(3);
+    let mut recent: Vec<_> = app
+        .sessions
+        .iter()
+        .filter(|s| s.message_count > 0)
+        .collect();
+    recent.sort_by_key(|s| std::cmp::Reverse(s.last_message_ts_ms));
+    for session in recent.into_iter().take(6) {
+        let (source, color) = match session.source {
+            SourceKind::WeChat => ("微信", t.brand_wechat),
+            SourceKind::QqNt => ("QQ NT", t.brand_qq),
+        };
+        let updated = session
+            .last_message_ts_ms
+            .map(|ts| format_timestamp_ms(ts).get(5..16).unwrap_or("").to_string())
+            .unwrap_or_default();
+        rows = rows.push(
+            button(
+                row![
+                    container(text(source).size(11.0).color(color))
+                        .width(52)
+                        .align_x(Alignment::Center)
+                        .padding([2, 4])
+                        .style(theme::source_badge(t, color)),
+                    text(demo::mask_name(&session.title, app.demo_mode))
+                        .size(t.font_sm)
+                        .color(t.text_primary)
+                        .width(Length::Fill),
+                    text(format!("{} 条", super::format_count(session.message_count)))
+                        .size(t.font_xs)
+                        .color(t.text_secondary),
+                    text(updated)
+                        .size(t.font_xs)
+                        .color(t.text_muted)
+                        .width(Length::Fixed(86.0))
+                        .align_x(iced::alignment::Horizontal::Right),
+                ]
+                .spacing(t.space_sm)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding([8, 9])
+            .style(theme::button_tool(t, false))
+            .on_press(Message::OpenRecentSession {
+                session_id: session.id.clone(),
+                source: session.source,
+            }),
+        );
+    }
+    if app
+        .sessions
+        .iter()
+        .all(|session| session.message_count == 0)
+    {
+        rows = rows.push(
+            text("索引中还没有可浏览的会话")
+                .size(t.font_sm)
+                .color(t.text_muted),
+        );
+    }
+
+    let heading = row![
+        text("最近会话")
+            .font(theme::display_cjk_font())
+            .size(20.0)
+            .color(t.text_primary),
+        iced::widget::Space::new().width(Length::Fill),
+        button(text("打开聊天").size(t.font_xs))
+            .padding([5, 10])
+            .style(theme::button_secondary(t))
+            .on_press(Message::SelectTab(NavTab::Browse)),
+    ]
+    .spacing(9)
+    .align_y(Alignment::Center);
+
+    container(column![heading, rows].spacing(9))
+        .width(Length::Fill)
+        .padding([18.0, 18.0])
+        .style(theme::container_card(t))
+        .into()
+}
+
+fn privacy_strip<'a>(app: &'a MosuApp, t: DesignTokens) -> Element<'a, Message> {
+    container(
+        row![
+            theme::icon("shield", t.accent_primary),
             column![
-                text("隐私与演示模式 (MOSU_DEMO)")
-                    .size(t.font_md)
-                    .color(t.text_primary),
-                text(format!(
-                    "当前索引路径: {}",
-                    demo::mask_path(&app.db_path.display().to_string(), app.demo_mode)
-                ))
+                text("隐私与演示模式").size(t.font_sm).color(t.text_primary),
+                text(if app.demo_mode {
+                    "已隐藏媒体，复制和导出时会替换敏感内容。"
+                } else {
+                    "共享屏幕前可隐藏姓名、正文、路径和媒体。"
+                })
                 .size(t.font_xs)
                 .color(t.text_muted),
             ]
-            .spacing(4)
+            .spacing(2)
             .width(Length::Fill),
             button(
                 text(if app.demo_mode {
                     "关闭演示脱敏"
                 } else {
-                    "一键开启演示脱敏"
+                    "开启演示脱敏"
                 })
-                .size(t.font_sm)
+                .size(t.font_xs),
             )
-            .padding([8, 16])
+            .padding([7, 12])
             .style(theme::button_chip(t, app.demo_mode))
             .on_press(Message::ToggleDemoMode),
         ]
-        .align_y(Alignment::Center)
-        .spacing(t.space_md),
+        .spacing(12)
+        .align_y(Alignment::Center),
     )
     .width(Length::Fill)
-    .padding(t.space_md)
-    .style(theme::container_card(t));
-
-    let content = column![
-        column![
-            text("归档概览").size(t.font_xl).color(t.text_primary),
-            text("本地消息、会话与来源")
-                .size(t.font_sm)
-                .color(t.text_muted),
-        ]
-        .spacing(t.space_xs),
-        column![kpi_primary, kpi_secondary].spacing(t.space_sm),
-        source_row,
-        quick_actions,
-        demo_banner,
-    ]
-    .spacing(t.space_lg)
-    .width(Length::Fill);
-
-    scrollable(content).height(Length::Fill).into()
-}
-
-fn source_status_card<'a>(
-    name: &'a str,
-    accent: Color,
-    msg_count: u64,
-    path_display: &str,
-    t: DesignTokens,
-) -> Element<'a, Message> {
-    let status_text = if msg_count > 0 {
-        "已索引 · 只读"
-    } else {
-        "未检测到数据"
-    };
-    let status_color = if msg_count > 0 {
-        t.status_ok
-    } else {
-        t.status_warn
-    };
-
-    container(
-        column![
-            row![
-                text(name).size(t.font_lg).color(accent),
-                container(text(status_text).size(t.font_xs))
-                    .padding([3, 8])
-                    .style(theme::container_badge(
-                        Color {
-                            a: 0.16,
-                            ..status_color
-                        },
-                        status_color,
-                        t.radius_pill,
-                    )),
-            ]
-            .spacing(t.space_sm)
-            .align_y(Alignment::Center),
-            text(format!("{msg_count} 条消息"))
-                .size(t.font_kpi)
-                .color(t.text_primary),
-            text(format!("只读目录: {path_display}"))
-                .size(t.font_xs)
-                .color(t.text_muted),
-        ]
-        .spacing(t.space_sm),
-    )
-    .width(Length::Fill)
-    .padding(t.space_md)
-    .style(theme::container_card(t))
-    .into()
-}
-
-fn kpi_card<'a>(
-    label: &'a str,
-    value: String,
-    accent: Color,
-    t: DesignTokens,
-) -> Element<'a, Message> {
-    container(
-        column![
-            text(label).size(t.font_xs).color(t.text_muted),
-            text(value).size(t.font_kpi).color(accent),
-        ]
-        .spacing(4),
-    )
-    .width(Length::Fill)
-    .padding(t.space_md)
-    .style(theme::container_card(t))
-    .into()
-}
-
-fn quick_entry_btn<'a>(
-    title: &'a str,
-    subtitle: &'a str,
-    tab: NavTab,
-    t: DesignTokens,
-) -> Element<'a, Message> {
-    button(
-        column![
-            text(title).size(t.font_sm).color(t.text_primary),
-            text(subtitle).size(t.font_xs).color(t.text_muted),
-        ]
-        .spacing(4),
-    )
-    .width(Length::Fill)
-    .padding(t.space_md)
-    .style(theme::button_secondary(t))
-    .on_press(Message::SelectTab(tab))
+    .padding([12.0, 16.0])
+    .style(theme::container_elevated(t))
     .into()
 }

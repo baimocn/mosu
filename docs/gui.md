@@ -1,5 +1,7 @@
 # GUI 控制台（mosu gui）
 
+> 下文保留 Python v1 控制台的历史用法。当前 Rust 桌面端请看[工作台与功能对照](desktop-workbench.md)。
+
 本地 Web 控制台。一条命令起服务、自动开浏览器，**纯 Python 标准库 HTTP**——
 不需要 Node、不需要构建链、不依赖 CDN（Vue3 运行时随仓库分发在 `gui/vendor/`）。
 
