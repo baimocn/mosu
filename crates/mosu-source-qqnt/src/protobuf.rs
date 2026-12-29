@@ -291,17 +291,26 @@ impl WalkState {
 fn is_non_content_string_field(field_number: u32) -> bool {
     matches!(
         field_number,
-        40001 | 40002 | 40003 | 40020 | 40021 | 40027 | 40030 | 40033 | 40050 | 40058
-            | 45503 | 45504 | 47402 | 47403 | 47404 | 48601
+        40001
+            | 40002
+            | 40003
+            | 40020
+            | 40021
+            | 40027
+            | 40030
+            | 40033
+            | 40050
+            | 40058
+            | 45503
+            | 45504
+            | 47402
+            | 47403
+            | 47404
+            | 48601
     )
 }
 
-fn walk_fields(
-    fields: &[RawField<'_>],
-    depth: usize,
-    state: &mut WalkState,
-    in_quote: bool,
-) {
+fn walk_fields(fields: &[RawField<'_>], depth: usize, state: &mut WalkState, in_quote: bool) {
     if depth >= MAX_RECURSION_DEPTH {
         return;
     }
@@ -371,9 +380,9 @@ fn looks_like_media_token(s: &str) -> bool {
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
         return false;
     }
-    trimmed.bytes().all(|b| {
-        b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'_' | b'-' | b'=')
-    })
+    trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'_' | b'-' | b'='))
 }
 
 fn looks_like_media_payload(s: &str) -> bool {
@@ -504,10 +513,10 @@ pub fn parse_message_blob(data: &[u8]) -> ParsedMessageBody {
         if text.is_empty() {
             text = match primary_media_kind {
                 Some(MediaKind::Voice | MediaKind::Video | MediaKind::File | MediaKind::Other) => {
-                    state.local_path.as_deref().map_or_else(
-                        || label.to_owned(),
-                        |path| format!("{label} {path}"),
-                    )
+                    state
+                        .local_path
+                        .as_deref()
+                        .map_or_else(|| label.to_owned(), |path| format!("{label} {path}"))
                 }
                 _ => label.to_owned(),
             };

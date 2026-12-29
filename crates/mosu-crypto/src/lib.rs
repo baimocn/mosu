@@ -7,8 +7,9 @@ pub mod spec;
 pub const CRATE_NAME: &str = "mosu-crypto";
 
 pub use engine::{
-    DecryptStats, Key, MAGIC, VerifyReport, WAL_FRAME_HEADER_SIZE, WAL_HEADER_SIZE, decrypt_file,
-    decrypt_page, decrypt_wal, derive_keys, first_page, page_mac, parse_key, read_salt, verify_key,
+    DecryptStats, IncrementalDecryptStats, Key, MAGIC, VerifyReport, WAL_FRAME_HEADER_SIZE,
+    WAL_HEADER_SIZE, clone_file_cow, decrypt_file, decrypt_file_incremental, decrypt_page,
+    decrypt_wal, derive_keys, first_page, page_mac, parse_key, read_salt, verify_key,
     verify_key_with_options, verify_page,
 };
 pub use error::CryptoError;
@@ -90,7 +91,13 @@ mod tests {
             }
 
             enc_page[spec.iv_off()..spec.mac_off()].copy_from_slice(&iv);
-            let mac = page_mac(&mac_key, &enc_page[ct_start..spec.iv_off()], &iv, pgno, spec);
+            let mac = page_mac(
+                &mac_key,
+                &enc_page[ct_start..spec.iv_off()],
+                &iv,
+                pgno,
+                spec,
+            );
             enc_page[spec.mac_off()..spec.mac_off() + spec.mac_len()].copy_from_slice(&mac);
             out.extend_from_slice(&enc_page);
         }
@@ -368,7 +375,10 @@ mod tests {
         let (enc_key, _) = derive_keys(&pass_key, &salt, &WECHAT_PC).unwrap();
         let p1_plain = decrypt_page(&enc_bytes[0..4096], &enc_key, 1, &WECHAT_PC).unwrap();
         assert_eq!(&p1_plain[0..16], MAGIC);
-        assert_eq!(&p1_plain[0..WECHAT_PC.iv_off()], &plain[0..WECHAT_PC.iv_off()]);
+        assert_eq!(
+            &p1_plain[0..WECHAT_PC.iv_off()],
+            &plain[0..WECHAT_PC.iv_off()]
+        );
         let p2_plain = decrypt_page(&enc_bytes[4096..8192], &enc_key, 2, &WECHAT_PC).unwrap();
         assert_eq!(
             &p2_plain[0..WECHAT_PC.iv_off()],
@@ -402,5 +412,86 @@ mod tests {
         let stats = decrypt_file(&enc_path, &ok_out, &pass_key, &WECHAT_PC, 0).unwrap();
         assert_eq!(stats.pages, 3);
         assert_decrypted_matches(&plain, &ok_out, &WECHAT_PC);
+    }
+
+    #[test]
+    fn test_incremental_page_mac_diff_and_cow_clone() {
+        let dir = TempDir::new().unwrap();
+        let mut plain = make_synthetic_sqlite(QQ_NT.page_size(), 16);
+        let key = parse_key("Z68aUxXXabcd1234").unwrap();
+        let wrong_key = parse_key("WrongKey9999").unwrap();
+        let salt = [0x4Bu8; 16];
+
+        let enc_path = dir.path().join("nt_msg.db");
+        let base_path = dir.path().join("nt_msg_base.db");
+        let enc1 = encrypt_synthetic_db(&plain, &key, &QQ_NT, salt, None);
+        fs::write(&enc_path, &enc1).unwrap();
+
+        // 1. Cold incremental decrypt: decrypts all 16 pages and creates .macs
+        let st1 = decrypt_file_incremental(&enc_path, &base_path, &key, &QQ_NT, 0).unwrap();
+        assert_eq!(st1.total_pages, 16);
+        assert_eq!(st1.decrypted_pages, 16);
+        assert_eq!(st1.skipped_pages, 0);
+        assert_decrypted_matches(&plain, &base_path, &QQ_NT);
+
+        // 2. Unchanged file: skips all 16 pages (0 pages decrypted!)
+        let st2 = decrypt_file_incremental(&enc_path, &base_path, &key, &QQ_NT, 0).unwrap();
+        assert_eq!(st2.total_pages, 16);
+        assert_eq!(st2.decrypted_pages, 0);
+        assert_eq!(st2.skipped_pages, 16);
+        assert_decrypted_matches(&plain, &base_path, &QQ_NT);
+
+        // 3. Simulate passive checkpoint modifying only 2 pages (pages 4 and 11) + appending 1 page
+        let ps = QQ_NT.page_size();
+        plain[3 * ps + 128] ^= 0xAA;
+        plain[10 * ps + 256] ^= 0x55;
+        let mut page17 = vec![0x77u8; ps];
+        page17[QQ_NT.iv_off()..].fill(0);
+        plain.extend_from_slice(&page17);
+
+        let mut enc2 = encrypt_synthetic_db(&plain, &key, &QQ_NT, salt, None);
+        // Ensure modified pages get fresh IVs (as real SQLCipher does on every page rewrite)
+        let (enc_key, mac_key) = derive_keys(&key, &salt, &QQ_NT).unwrap();
+        for pg_idx in [3usize, 10usize] {
+            let pgno = (pg_idx + 1) as u32;
+            let iv: [u8; 16] = [0xEE; 16];
+            let pt_slice = &plain[pg_idx * ps..pg_idx * ps + QQ_NT.iv_off()];
+            let dst_off = QQ_NT.header_len() + pg_idx * ps;
+            let ct_dst = &mut enc2[dst_off..dst_off + QQ_NT.iv_off()];
+            Encryptor::<Aes256>::new_from_slices(&enc_key, &iv)
+                .unwrap()
+                .encrypt_padded_b2b_mut::<NoPadding>(pt_slice, ct_dst)
+                .unwrap();
+            enc2[dst_off + QQ_NT.iv_off()..dst_off + QQ_NT.mac_off()].copy_from_slice(&iv);
+            let mac = page_mac(
+                &mac_key,
+                &enc2[dst_off..dst_off + QQ_NT.iv_off()],
+                &iv,
+                pgno,
+                &QQ_NT,
+            );
+            enc2[dst_off + QQ_NT.mac_off()..dst_off + QQ_NT.mac_off() + QQ_NT.mac_len()]
+                .copy_from_slice(&mac);
+        }
+        fs::write(&enc_path, &enc2).unwrap();
+
+        let st3 = decrypt_file_incremental(&enc_path, &base_path, &key, &QQ_NT, 0).unwrap();
+        assert_eq!(st3.total_pages, 17);
+        assert_eq!(
+            st3.decrypted_pages, 3,
+            "only 2 dirty pages + 1 appended page should decrypt"
+        );
+        assert_eq!(st3.skipped_pages, 14);
+        assert_decrypted_matches(&plain, &base_path, &QQ_NT);
+
+        // 4. Wrong key MUST still fail immediately even with warm base cache
+        let err =
+            decrypt_file_incremental(&enc_path, &base_path, &wrong_key, &QQ_NT, 0).unwrap_err();
+        assert!(matches!(err, CryptoError::HmacMismatch { pgno: 1, .. }));
+
+        // 5. clone_file_cow produces an identical independent file
+        let cloned = dir.path().join("cloned.db");
+        let _ = clone_file_cow(&base_path, &cloned).unwrap();
+        assert_eq!(fs::read(&base_path).unwrap(), fs::read(&cloned).unwrap());
     }
 }

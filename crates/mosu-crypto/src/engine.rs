@@ -2,10 +2,12 @@
 //!
 //! Aligned with `core/sqlcipher/engine.py`.
 
+use std::collections::HashMap;
 use std::fmt;
-use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use aes::Aes256;
 use cbc::Decryptor;
@@ -15,7 +17,7 @@ use hmac::{Hmac, Mac};
 use pbkdf2::pbkdf2_hmac;
 use rayon::prelude::*;
 use sha1::Sha1;
-use sha2::{Sha256, Sha512};
+use sha2::{Digest, Sha256, Sha512};
 use subtle::ConstantTimeEq;
 
 use crate::error::CryptoError;
@@ -98,10 +100,7 @@ pub fn parse_key(text: &str) -> Result<Key, CryptoError> {
         return Err(CryptoError::EmptyKey);
     }
 
-    if s.len() >= 4
-        && (s.starts_with("x'") || s.starts_with("X'"))
-        && s.ends_with('\'')
-    {
+    if s.len() >= 4 && (s.starts_with("x'") || s.starts_with("X'")) && s.ends_with('\'') {
         let inner = &s[2..s.len() - 1];
         if inner.len() < 64 || !inner.is_char_boundary(64) {
             return Err(CryptoError::InvalidKey(
@@ -129,24 +128,46 @@ fn pbkdf2_hash(alg: HashAlg, password: &[u8], salt: &[u8], iterations: u32, out:
     }
 }
 
+type DerivedKeyCacheKey = (&'static str, bool, [u8; 32], [u8; 16]);
+type DerivedKeyPair = ([u8; 32], Vec<u8>);
+
+fn derived_key_cache() -> &'static Mutex<HashMap<DerivedKeyCacheKey, DerivedKeyPair>> {
+    static CACHE: OnceLock<Mutex<HashMap<DerivedKeyCacheKey, DerivedKeyPair>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 /// Derive `(enc_key, mac_key)` from a [`Key`], 16-byte `salt`, and [`CipherSpec`].
 ///
 /// - If `key.is_raw()`, `enc_key` equals `key.material()` (must be 32 bytes);
 ///   otherwise `enc_key` is derived via PBKDF2(`spec.kdf_hash()`, `spec.kdf_iter()`).
 /// - `mac_key` is derived via PBKDF2(`spec.kdf_hash()`, `enc_key`, `salt ^ 0x3A`, 2).
+///
+/// Results are cached in process memory keyed by `(spec, is_raw, sha256(key), salt)` so
+/// repeated live-sync passes do not re-run 256,000-iteration PBKDF2.
 pub fn derive_keys(
     key: &Key,
     salt: &[u8; 16],
     spec: &CipherSpec,
 ) -> Result<([u8; 32], Vec<u8>), CryptoError> {
+    if key.is_raw() && key.material().len() != 32 {
+        return Err(CryptoError::InvalidRawKeyLength {
+            expected: 32,
+            actual: key.material().len(),
+        });
+    }
+
+    let mut key_digest = [0u8; 32];
+    key_digest.copy_from_slice(&Sha256::digest(key.material()));
+    let cache_key: DerivedKeyCacheKey = (spec.name(), key.is_raw(), key_digest, *salt);
+
+    if let Ok(guard) = derived_key_cache().lock()
+        && let Some(cached) = guard.get(&cache_key)
+    {
+        return Ok(cached.clone());
+    }
+
     let mut enc_key = [0u8; 32];
     if key.is_raw() {
-        if key.material().len() != 32 {
-            return Err(CryptoError::InvalidRawKeyLength {
-                expected: 32,
-                actual: key.material().len(),
-            });
-        }
         enc_key.copy_from_slice(key.material());
     } else {
         pbkdf2_hash(
@@ -165,25 +186,27 @@ pub fn derive_keys(
 
     let mut mac_key = vec![0u8; spec.mac_key_len()];
     pbkdf2_hash(spec.kdf_hash(), &enc_key, &mac_salt, 2, &mut mac_key);
+
+    if let Ok(mut guard) = derived_key_cache().lock() {
+        if guard.len() >= 64 {
+            guard.clear();
+        }
+        guard.insert(cache_key, (enc_key, mac_key.clone()));
+    }
+
     Ok((enc_key, mac_key))
 }
 
 /// Compute SQLCipher 4 page HMAC over `ct || iv || pgno_le_u32`.
-pub fn page_mac(
-    mac_key: &[u8],
-    ct: &[u8],
-    iv: &[u8],
-    pgno: u32,
-    spec: &CipherSpec,
-) -> Vec<u8> {
+pub fn page_mac(mac_key: &[u8], ct: &[u8], iv: &[u8], pgno: u32, spec: &CipherSpec) -> Vec<u8> {
     fn compute<M: Mac + hmac::digest::KeyInit>(
         key: &[u8],
         ct: &[u8],
         iv: &[u8],
         pg_le: &[u8; 4],
     ) -> Vec<u8> {
-        let mut mac = <M as hmac::digest::KeyInit>::new_from_slice(key)
-            .expect("HMAC accepts any key length");
+        let mut mac =
+            <M as hmac::digest::KeyInit>::new_from_slice(key).expect("HMAC accepts any key length");
         mac.update(ct);
         mac.update(iv);
         mac.update(pg_le);
@@ -294,12 +317,7 @@ pub const WAL_HEADER_SIZE: usize = 32;
 /// SQLite WAL frame header length in bytes.
 pub const WAL_FRAME_HEADER_SIZE: usize = 24;
 
-fn wal_checksum(
-    seed: [u32; 2],
-    first: &[u8],
-    second: &[u8],
-    little_endian: bool,
-) -> [u32; 2] {
+fn wal_checksum(seed: [u32; 2], first: &[u8], second: &[u8], little_endian: bool) -> [u32; 2] {
     let word = |bytes: &[u8]| -> u32 {
         let arr: [u8; 4] = bytes
             .try_into()
@@ -661,6 +679,353 @@ pub fn decrypt_file(
 
     Ok(DecryptStats {
         pages: processed_pages,
+        mismatched,
+        bytes: (processed_pages * page_size) as u64,
+        spec: spec.name(),
+    })
+}
+
+/// Summary statistics returned by [`decrypt_file_incremental`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncrementalDecryptStats {
+    pub total_pages: usize,
+    pub decrypted_pages: usize,
+    pub skipped_pages: usize,
+    pub mismatched: usize,
+    pub bytes: u64,
+    pub spec: &'static str,
+}
+
+const MACS_MAGIC: &[u8; 8] = b"MOSUMAC1";
+const MACS_HEADER_LEN: usize = 24;
+const PAGE_FP_LEN: usize = 32;
+
+fn macs_path_for(base_dst: &Path) -> PathBuf {
+    let mut os = base_dst.as_os_str().to_os_string();
+    os.push(".macs");
+    PathBuf::from(os)
+}
+
+fn page_fingerprint(page: &[u8], spec: &CipherSpec) -> [u8; PAGE_FP_LEN] {
+    let mut fp = [0u8; PAGE_FP_LEN];
+    let iv_len = (spec.mac_off() - spec.iv_off()).min(16);
+    fp[..iv_len].copy_from_slice(&page[spec.iv_off()..spec.iv_off() + iv_len]);
+    let mac_copy = spec.mac_len().min(16);
+    fp[16..16 + mac_copy].copy_from_slice(&page[spec.mac_off()..spec.mac_off() + mac_copy]);
+    fp
+}
+
+fn load_page_macs(path: &Path, expected_salt: &[u8; 16]) -> Option<Vec<[u8; PAGE_FP_LEN]>> {
+    let bytes = fs::read(path).ok()?;
+    if bytes.len() < MACS_HEADER_LEN || &bytes[..8] != MACS_MAGIC {
+        return None;
+    }
+    if &bytes[8..24] != expected_salt {
+        return None;
+    }
+    let body = &bytes[MACS_HEADER_LEN..];
+    let (chunks, rem) = body.as_chunks::<PAGE_FP_LEN>();
+    if !rem.is_empty() {
+        return None;
+    }
+    Some(chunks.to_vec())
+}
+
+fn save_page_macs(path: &Path, salt: &[u8; 16], fps: &[[u8; PAGE_FP_LEN]]) -> io::Result<()> {
+    let part = part_path_for(path);
+    let mut guard = PartFileGuard::new(part.clone());
+    let file = File::create(&part)?;
+    let mut writer = BufWriter::new(file);
+    writer.write_all(MACS_MAGIC)?;
+    writer.write_all(salt)?;
+    for fp in fps {
+        writer.write_all(fp)?;
+    }
+    writer.flush()?;
+    drop(writer);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&part, fs::Permissions::from_mode(0o600));
+    }
+    if let Err(err) = fs::rename(&part, path) {
+        if path.exists() {
+            let _ = fs::remove_file(path);
+            fs::rename(&part, path)?;
+        } else {
+            return Err(err);
+        }
+    }
+    guard.disarm();
+    Ok(())
+}
+
+/// Copies `src` to `dst` using Linux copy-on-write `FICLONE` (Btrfs/XFS reflink) when
+/// supported, transparently falling back to a standard file copy on other filesystems/OSes.
+///
+/// Returns `Ok(true)` when zero-copy COW cloning succeeded and `Ok(false)` on fallback copy.
+pub fn clone_file_cow(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> io::Result<bool> {
+    let src = src.as_ref();
+    let dst = dst.as_ref();
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::io::AsRawFd;
+
+        // Linux `_IOW(0x94, 9, int)` = 0x40049409 across x86_64/aarch64/riscv64.
+        const FICLONE: usize = 0x4004_9409;
+        unsafe extern "C" {
+            fn ioctl(fd: i32, request: usize, ...) -> i32;
+        }
+
+        let src_file = File::open(src)?;
+        let dst_file = File::create(dst)?;
+        let _ = fs::set_permissions(dst, fs::Permissions::from_mode(0o600));
+        // SAFETY: Both descriptors are valid open files; FICLONE takes `src_fd` by value.
+        let rc = unsafe { ioctl(dst_file.as_raw_fd(), FICLONE, src_file.as_raw_fd()) };
+        if rc == 0 {
+            return Ok(true);
+        }
+        drop(dst_file);
+        drop(src_file);
+    }
+
+    fs::copy(src, dst)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dst, fs::Permissions::from_mode(0o600));
+    }
+    Ok(false)
+}
+
+/// Incrementally decrypts `src` into a persistent plaintext base file `base_dst`, using a
+/// companion `<base_dst>.macs` per-page `[IV || HMAC]` fingerprint sidecar.
+///
+/// - On a cold cache (or salt change), decrypts every page in parallel and writes `.macs`.
+/// - On subsequent checkpoints to `src`, clones `base_dst` via COW reflink (`clone_file_cow`),
+///   scans `src` page fingerprints, and **only** verifies + AES-decrypts pages whose `[IV|HMAC]`
+///   actually changed. Unchanged historical pages are skipped with zero crypto work.
+/// - Always verifies page 1 HMAC with `key` before trusting any cached plaintext, so a wrong
+///   key is rejected immediately and `base_dst` is never corrupted.
+pub fn decrypt_file_incremental(
+    src: impl AsRef<Path>,
+    base_dst: impl AsRef<Path>,
+    key: &Key,
+    spec: &CipherSpec,
+    allow_mismatch: usize,
+) -> Result<IncrementalDecryptStats, CryptoError> {
+    let src = src.as_ref();
+    let base_dst = base_dst.as_ref();
+
+    let mut fin_raw = File::open(src)?;
+    let file_len = fin_raw.metadata()?.len() as usize;
+    let page_size = spec.page_size();
+    let total_pages = file_len.saturating_sub(spec.header_len()) / page_size;
+    if total_pages == 0 {
+        return Err(CryptoError::EmptyOrTruncated);
+    }
+
+    fin_raw.seek(SeekFrom::Start(spec.header_len() as u64))?;
+    let mut page1 = vec![0u8; page_size];
+    fin_raw.read_exact(&mut page1)?;
+    let mut salt = [0u8; 16];
+    salt.copy_from_slice(&page1[..16]);
+    let (enc_key, mac_key) = derive_keys(key, &salt, spec)?;
+
+    // Always verify page 1 with the caller's key before trusting any cached base file.
+    let page1_mac_ok = verify_page_with_mac_key(&page1, &mac_key, 1, spec)?;
+    if !page1_mac_ok && allow_mismatch == 0 {
+        return Err(CryptoError::HmacMismatch {
+            pgno: 1,
+            mismatched: 1,
+            allow_mismatch,
+        });
+    }
+
+    let macs_path = macs_path_for(base_dst);
+    let existing_macs = load_page_macs(&macs_path, &salt).filter(|old| {
+        fs::metadata(base_dst)
+            .map(|m| m.len() == (old.len() * page_size) as u64)
+            .unwrap_or(false)
+    });
+
+    fin_raw.seek(SeekFrom::Start(spec.header_len() as u64))?;
+    let mut reader = BufReader::new(fin_raw);
+
+    let part_path = part_path_for(base_dst);
+    let mut guard = PartFileGuard::new(part_path.clone());
+
+    let mut new_macs = Vec::with_capacity(total_pages);
+    let mut mismatched = 0usize;
+    let mut decrypted_pages = 0usize;
+    let mut skipped_pages = 0usize;
+    let mut batch_buf = Vec::new();
+    let mut processed_pages = 0usize;
+
+    if let Some(old_macs) = existing_macs {
+        // Incremental path: COW-clone existing base into .part, only decrypt dirty pages.
+        clone_file_cow(base_dst, &part_path)?;
+        let mut out_file = OpenOptions::new().read(true).write(true).open(&part_path)?;
+        out_file.set_len((total_pages * page_size) as u64)?;
+
+        let mut first_page_checked = false;
+        while processed_pages < total_pages {
+            let batch_pages = (total_pages - processed_pages).min(STREAM_BATCH_PAGES);
+            batch_buf.resize(batch_pages * page_size, 0);
+            reader.read_exact(&mut batch_buf)?;
+
+            let mut dirty_indices: Vec<usize> = Vec::new();
+            for idx in 0..batch_pages {
+                let global_idx = processed_pages + idx;
+                let page = &batch_buf[idx * page_size..(idx + 1) * page_size];
+                let fp = page_fingerprint(page, spec);
+                new_macs.push(fp);
+                if old_macs.get(global_idx) == Some(&fp) {
+                    skipped_pages += 1;
+                } else {
+                    dirty_indices.push(idx);
+                }
+            }
+
+            if !dirty_indices.is_empty() {
+                type DirtyPageResult = Result<(usize, bool, Vec<u8>), CryptoError>;
+                let results: Vec<DirtyPageResult> = dirty_indices
+                    .par_iter()
+                    .map(|&idx| {
+                        let pgno = u32::try_from(processed_pages + idx + 1)
+                            .map_err(|_| CryptoError::InvalidPageNumber(u32::MAX))?;
+                        let page = &batch_buf[idx * page_size..(idx + 1) * page_size];
+                        let mac_ok = verify_page_with_mac_key(page, &mac_key, pgno, spec)?;
+                        let plain = decrypt_page(page, &enc_key, pgno, spec)?;
+                        Ok((idx, mac_ok, plain))
+                    })
+                    .collect();
+
+                for item in results {
+                    let (idx, mac_ok, plain) = item?;
+                    let global_idx = processed_pages + idx;
+                    let pgno = (global_idx + 1) as u32;
+                    if !mac_ok {
+                        mismatched += 1;
+                        if mismatched > allow_mismatch {
+                            drop(out_file);
+                            return Err(CryptoError::HmacMismatch {
+                                pgno,
+                                mismatched,
+                                allow_mismatch,
+                            });
+                        }
+                    }
+                    if pgno == 1 {
+                        if plain.get(..16) != Some(MAGIC.as_slice()) {
+                            drop(out_file);
+                            return Err(CryptoError::InvalidSqliteHeader);
+                        }
+                        first_page_checked = true;
+                    }
+                    out_file.seek(SeekFrom::Start((global_idx * page_size) as u64))?;
+                    out_file.write_all(&plain)?;
+                    decrypted_pages += 1;
+                }
+            }
+
+            processed_pages += batch_pages;
+        }
+
+        if !first_page_checked {
+            let mut hdr = [0u8; 16];
+            out_file.seek(SeekFrom::Start(0))?;
+            out_file.read_exact(&mut hdr)?;
+            if &hdr != MAGIC {
+                drop(out_file);
+                return Err(CryptoError::InvalidSqliteHeader);
+            }
+        }
+
+        out_file.flush()?;
+        drop(out_file);
+    } else {
+        // Cold path: full parallel decrypt + build .macs fingerprint table.
+        let part_file = File::create(&part_path)?;
+        let mut writer = BufWriter::new(part_file);
+        let mut first_page_magic_ok = false;
+
+        while processed_pages < total_pages {
+            let batch_pages = (total_pages - processed_pages).min(STREAM_BATCH_PAGES);
+            batch_buf.resize(batch_pages * page_size, 0);
+            reader.read_exact(&mut batch_buf)?;
+
+            let start_pgno = processed_pages + 1;
+            type ColdPageResult = Result<(bool, Vec<u8>, [u8; PAGE_FP_LEN]), CryptoError>;
+            let results: Vec<ColdPageResult> = batch_buf
+                .par_chunks_exact(page_size)
+                .enumerate()
+                .map(|(idx, page)| {
+                    let pgno = u32::try_from(start_pgno + idx)
+                        .map_err(|_| CryptoError::InvalidPageNumber(u32::MAX))?;
+                    let mac_ok = verify_page_with_mac_key(page, &mac_key, pgno, spec)?;
+                    let plain = decrypt_page(page, &enc_key, pgno, spec)?;
+                    let fp = page_fingerprint(page, spec);
+                    Ok((mac_ok, plain, fp))
+                })
+                .collect();
+
+            for (idx, item) in results.into_iter().enumerate() {
+                let (mac_ok, plain, fp) = item?;
+                let pgno = (start_pgno + idx) as u32;
+                if !mac_ok {
+                    mismatched += 1;
+                    if mismatched > allow_mismatch {
+                        drop(writer);
+                        return Err(CryptoError::HmacMismatch {
+                            pgno,
+                            mismatched,
+                            allow_mismatch,
+                        });
+                    }
+                }
+                if pgno == 1 {
+                    first_page_magic_ok = plain.get(..16) == Some(MAGIC.as_slice());
+                }
+                writer.write_all(&plain)?;
+                new_macs.push(fp);
+                decrypted_pages += 1;
+            }
+
+            processed_pages += batch_pages;
+        }
+
+        if !first_page_magic_ok {
+            drop(writer);
+            return Err(CryptoError::InvalidSqliteHeader);
+        }
+
+        writer.flush()?;
+        drop(writer);
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&part_path, fs::Permissions::from_mode(0o600));
+    }
+    if let Err(err) = fs::rename(&part_path, base_dst) {
+        if base_dst.exists() {
+            let _ = fs::remove_file(base_dst);
+            fs::rename(&part_path, base_dst)?;
+        } else {
+            return Err(err.into());
+        }
+    }
+    guard.disarm();
+    save_page_macs(&macs_path, &salt, &new_macs)?;
+
+    Ok(IncrementalDecryptStats {
+        total_pages: processed_pages,
+        decrypted_pages,
+        skipped_pages,
         mismatched,
         bytes: (processed_pages * page_size) as u64,
         spec: spec.name(),

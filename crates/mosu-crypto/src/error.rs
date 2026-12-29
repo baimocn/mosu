@@ -32,7 +32,9 @@ pub enum CryptoError {
     #[error("no complete pages found (header or file length mismatch)")]
     EmptyOrTruncated,
 
-    #[error("page {pgno} HMAC verification failed ({mismatched} mismatched, allow_mismatch={allow_mismatch})")]
+    #[error(
+        "page {pgno} HMAC verification failed ({mismatched} mismatched, allow_mismatch={allow_mismatch})"
+    )]
     HmacMismatch {
         pgno: u32,
         mismatched: usize,

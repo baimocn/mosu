@@ -56,14 +56,8 @@ pub enum OneBotTarget {
 /// One outbound media payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OneBotMedia {
-    Image {
-        file_name: String,
-        bytes: Vec<u8>,
-    },
-    File {
-        file_name: String,
-        bytes: Vec<u8>,
-    },
+    Image { file_name: String, bytes: Vec<u8> },
+    File { file_name: String, bytes: Vec<u8> },
 }
 
 /// Serialized OneBot request/response client with echo correlation.
@@ -95,10 +89,13 @@ impl OneBotClient {
     /// Sends text to a private or group target.
     pub async fn send_text(&self, target: OneBotTarget, text: &str) -> Result<Value> {
         let action = action_for_target(target, false);
-        self.call(action, json!({
-            target_key(target): target_id(target),
-            "message": [{ "type": "text", "data": { "text": text } }],
-        }))
+        self.call(
+            action,
+            json!({
+                target_key(target): target_id(target),
+                "message": [{ "type": "text", "data": { "text": text } }],
+            }),
+        )
         .await
     }
 
@@ -114,7 +111,9 @@ impl OneBotClient {
             OneBotMedia::File { file_name, bytes } => (file_name, bytes, "file"),
         };
         if bytes.is_empty() {
-            return Err(MosuError::InvalidArgument("empty media payload".to_string()));
+            return Err(MosuError::InvalidArgument(
+                "empty media payload".to_string(),
+            ));
         }
         if media_type == "file" {
             return self.upload_file(target, &file_name, &bytes).await;
@@ -149,7 +148,12 @@ impl OneBotClient {
         self.call("get_version_info", json!({})).await
     }
 
-    async fn upload_file(&self, target: OneBotTarget, file_name: &str, bytes: &[u8]) -> Result<Value> {
+    async fn upload_file(
+        &self,
+        target: OneBotTarget,
+        file_name: &str,
+        bytes: &[u8],
+    ) -> Result<Value> {
         let encoded = format!(
             "base64://{}",
             base64::engine::general_purpose::STANDARD.encode(bytes)
@@ -292,10 +296,9 @@ mod tests {
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
-            let request: Value = serde_json::from_str(
-                &socket.next().await.unwrap().unwrap().into_text().unwrap(),
-            )
-            .unwrap();
+            let request: Value =
+                serde_json::from_str(&socket.next().await.unwrap().unwrap().into_text().unwrap())
+                    .unwrap();
             assert_eq!(request["action"], "send_private_msg");
             let echo = request["echo"].as_str().unwrap();
             socket

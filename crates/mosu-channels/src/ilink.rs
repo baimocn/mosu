@@ -12,8 +12,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use async_trait::async_trait;
 use aes::Aes128;
+use async_trait::async_trait;
 use base64::Engine;
 use chrono::Utc;
 use ecb::cipher::{BlockEncryptMut, KeyInit, block_padding::Pkcs7};
@@ -301,7 +301,9 @@ impl HttpILinkTransport {
         media_type: u32,
     ) -> Result<()> {
         if plain.is_empty() {
-            return Err(MosuError::InvalidArgument("empty media payload".to_string()));
+            return Err(MosuError::InvalidArgument(
+                "empty media payload".to_string(),
+            ));
         }
         let filekey = uuid::Uuid::new_v4().simple().to_string();
         let aes_key = uuid::Uuid::new_v4().into_bytes();
@@ -343,7 +345,9 @@ impl HttpILinkTransport {
             .get("upload_param")
             .and_then(Value::as_str)
             .filter(|value| !value.is_empty())
-            .ok_or_else(|| MosuError::Parse("iLink getuploadurl missing upload_param".to_string()))?;
+            .ok_or_else(|| {
+                MosuError::Parse("iLink getuploadurl missing upload_param".to_string())
+            })?;
 
         let cdn_url = format!(
             "{}/upload?encrypted_query_param={}&filekey={filekey}",
@@ -486,7 +490,9 @@ impl ILinkTransport for HttpILinkTransport {
                 });
             }
             Err(err) => {
-                return Err(MosuError::Other(format!("iLink getupdates network error: {err}")));
+                return Err(MosuError::Other(format!(
+                    "iLink getupdates network error: {err}"
+                )));
             }
         };
 

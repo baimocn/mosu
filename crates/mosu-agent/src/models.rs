@@ -797,10 +797,19 @@ pub async fn detect_models_from_endpoint(
         ApiProtocol::GeminiNative => {}
     }
 
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("请求模型列表失败 ({url}): {e}"))?;
+    let safe_url = if api_key.trim().is_empty() {
+        url.clone()
+    } else {
+        url.replace(api_key.trim(), "[REDACTED]")
+    };
+    let resp = req.send().await.map_err(|e| {
+        let msg = if api_key.trim().is_empty() {
+            e.to_string()
+        } else {
+            e.to_string().replace(api_key.trim(), "[REDACTED]")
+        };
+        format!("请求模型列表失败 ({safe_url}): {msg}")
+    })?;
     let status = resp.status();
     let text = resp
         .text()
@@ -808,6 +817,11 @@ pub async fn detect_models_from_endpoint(
         .map_err(|e| format!("读取响应失败: {e}"))?;
     if !status.is_success() {
         let preview: String = text.chars().take(180).collect();
+        let preview = if api_key.trim().is_empty() {
+            preview
+        } else {
+            preview.replace(api_key.trim(), "[REDACTED]")
+        };
         return Err(format!("HTTP {status}: {preview}"));
     }
     let models = parse_detected_models_json(&text);

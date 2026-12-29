@@ -4,14 +4,17 @@
 //! decryption via [`mosu_crypto::decrypt_file`] into a cache directory.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
 use md5::{Digest, Md5};
-use mosu_crypto::{Key, MAGIC as SQLITE_MAGIC, WECHAT_PC, decrypt_file, parse_key, verify_key};
+use mosu_crypto::{
+    Key, MAGIC as SQLITE_MAGIC, WAL_HEADER_SIZE, WECHAT_PC, clone_file_cow,
+    decrypt_file_incremental, decrypt_wal, first_page, parse_key, verify_key,
+};
 use mosu_model::{
     Account, ChatDataSource, Contact, MediaKind, MediaRef, MediaResolver, Message, MessageKind,
     MessageQuery, Moment, MomentComment, MosuError, ResolvedMedia, Result, Session, SessionKind,
@@ -232,11 +235,20 @@ impl WeChatDataSource {
                 .get(&tid)
                 .or_else(|| interactions.get(&moment.id))
             {
-                if moment.likes.is_empty() {
-                    moment.likes.clone_from(&inter.likes);
+                for like in &inter.likes {
+                    if !moment.likes.contains(like) {
+                        moment.likes.push(like.clone());
+                    }
                 }
-                if moment.comments.is_empty() {
-                    moment.comments.clone_from(&inter.comments);
+                for comment in &inter.comments {
+                    let dup = moment.comments.iter().any(|existing| {
+                        (existing.comment_id.is_some() && existing.comment_id == comment.comment_id)
+                            || (existing.author_id == comment.author_id
+                                && existing.content == comment.content)
+                    });
+                    if !dup {
+                        moment.comments.push(comment.clone());
+                    }
                 }
             }
             moments.push(moment);
@@ -254,6 +266,101 @@ impl WeChatDataSource {
             .skip(offset)
             .take(end - offset)
             .collect())
+    }
+
+    /// Computes a lightweight metadata fingerprint (`size + mtime`) across WeChat's active
+    /// ingested SQLite databases (`message_*.db`, `sns.db`, `contact.db`, `session.db`) and
+    /// their `-wal` sidecars without decrypting any file.
+    ///
+    /// Ignores non-ingested noisy databases (`biz_message*`, `message_resource*`, `head_image*`,
+    /// `*_fts*`, `*.kvdb`) so background live sync never wakes up needlessly.
+    #[must_use]
+    pub fn db_fingerprint(data_dir: &Path) -> String {
+        let (user_dir, db_root) = resolve_dirs(data_dir);
+        let mut entries: Vec<String> = Vec::new();
+        let scan_dirs = [
+            db_root.join("message"),
+            db_root.join("sns"),
+            db_root.join("contact"),
+            db_root.join("session"),
+            db_root.clone(),
+            user_dir.clone(),
+        ];
+        let mut seen = HashSet::new();
+        for dir in scan_dirs {
+            let Ok(rd) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in rd.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let lower = name.to_ascii_lowercase();
+                let base_db_name = if let Some(b) = lower.strip_suffix("-wal") {
+                    b
+                } else {
+                    lower.as_str()
+                };
+                let interesting = is_message_shard_name(base_db_name)
+                    || matches!(base_db_name, "sns.db" | "contact.db" | "session.db");
+                if !interesting {
+                    continue;
+                }
+                let canonical = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                if !seen.insert(canonical.clone()) {
+                    continue;
+                }
+                if let Ok(meta) = fs::metadata(&path) {
+                    let mtime_ns = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map_or(0u128, |d| d.as_nanos());
+                    entries.push(format!("{name}:{}:{mtime_ns}", meta.len()));
+                }
+            }
+        }
+        entries.sort();
+        let mut hasher = Md5::new();
+        for item in entries {
+            hasher.update(item.as_bytes());
+            hasher.update(b"\n");
+        }
+        hex::encode(hasher.finalize())
+    }
+
+    /// Reads an offline cached avatar image for `username` from `head_image/head_image.db`
+    /// (with live `-wal` replay). Returns `Ok(None)` if not present locally.
+    pub fn read_head_image(&self, username: &str) -> Result<Option<Vec<u8>>> {
+        let trimmed = username.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let Some(head_db) = self.locate_db(&["head_image/head_image.db", "head_image.db"]) else {
+            return Ok(None);
+        };
+        let conn = self.open_readonly_db(&head_db)?;
+        let queries = [
+            "SELECT image_buffer FROM head_image WHERE username = ?1 LIMIT 1",
+            "SELECT small_head_buf FROM head_image WHERE username = ?1 LIMIT 1",
+            "SELECT head_img FROM head_image WHERE username = ?1 LIMIT 1",
+        ];
+        for sql in queries {
+            if let Ok(mut stmt) = conn.prepare(sql)
+                && let Ok(mut rows) = stmt.query([trimmed])
+                && let Ok(Some(row)) = rows.next()
+            {
+                let bytes = read_bytes_col(row, 0);
+                if bytes.len() >= 12 {
+                    return Ok(Some(bytes));
+                }
+            }
+        }
+        Ok(None)
     }
 
     fn locate_db(&self, candidates: &[&str]) -> Option<PathBuf> {
@@ -306,7 +413,21 @@ impl WeChatDataSource {
     }
 
     fn resolve_plain_db(&self, src: &Path) -> Result<PathBuf> {
-        if is_plaintext_sqlite(src)? {
+        let wal_src = sidecar_path(src, "-wal");
+        let (wal_len, wal_mtime_ns) = match fs::metadata(&wal_src) {
+            Ok(meta) if meta.len() > WAL_HEADER_SIZE as u64 => {
+                let mtime_ns = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map_or(0u128, |d| d.as_nanos());
+                (meta.len(), mtime_ns)
+            }
+            _ => (0, 0),
+        };
+
+        let is_plain = is_plaintext_sqlite(src)?;
+        if is_plain && wal_len == 0 {
             return Ok(src.to_path_buf());
         }
 
@@ -322,43 +443,130 @@ impl WeChatDataSource {
             }
         }
 
-        let key_str = self.config.db_key.as_deref().ok_or_else(|| {
-            MosuError::Crypto(format!(
-                "database {} is encrypted but WeChatConfig.db_key is not set",
-                src.display()
-            ))
-        })?;
-        let mut key = parse_key(key_str).map_err(|e| MosuError::Crypto(e.to_string()))?;
-
         fs::create_dir_all(&self.cache_dir)?;
         let meta = fs::metadata(src)?;
-        let mtime = meta
+        let db_mtime_ns = meta
             .modified()
             .ok()
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_secs());
+            .map_or(0u128, |d| d.as_nanos());
+        let db_sig = format!("{}:{db_mtime_ns}", meta.len());
         let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("wechat");
-        let dst = self
-            .cache_dir
-            .join(format!("{stem}_plain_{}_{}.db", meta.len(), mtime));
+        let dst = self.cache_dir.join(format!(
+            "{stem}_active_{}_{}_{}_{}.db",
+            meta.len(),
+            db_mtime_ns,
+            wal_len,
+            wal_mtime_ns
+        ));
 
         if !dst.is_file() {
-            if key.is_raw() {
-                let raw_ok = verify_key(src, &key, &WECHAT_PC)
-                    .map(|r| r.valid)
-                    .unwrap_or(false);
-                if !raw_ok {
-                    let pass_key = Key::passphrase(key.material());
-                    if verify_key(src, &pass_key, &WECHAT_PC)
+            let part_path = sidecar_path(&dst, ".part");
+            for stale in [
+                part_path.clone(),
+                sidecar_path(&part_path, "-wal"),
+                sidecar_path(&part_path, "-shm"),
+            ] {
+                let _ = fs::remove_file(stale);
+            }
+
+            if is_plain {
+                // Plaintext SQLite with an active -wal sidecar: COW-clone to cache and
+                // checkpoint cleanly so the original WeChat directory stays untouched.
+                let _ = clone_file_cow(src, &part_path)?;
+                if let Ok(wal_bytes) = fs::read(&wal_src)
+                    && wal_bytes.len() > WAL_HEADER_SIZE
+                {
+                    if replay_plain_wal(&part_path, &wal_bytes).is_err() {
+                        let _ = normalize_rollback_header(&part_path);
+                    }
+                } else {
+                    let _ = normalize_rollback_header(&part_path);
+                }
+            } else {
+                let key_str = self.config.db_key.as_deref().ok_or_else(|| {
+                    MosuError::Crypto(format!(
+                        "database {} is encrypted but WeChatConfig.db_key is not set",
+                        src.display()
+                    ))
+                })?;
+                let mut key = parse_key(key_str).map_err(|e| MosuError::Crypto(e.to_string()))?;
+                if key.is_raw() {
+                    let raw_ok = verify_key(src, &key, &WECHAT_PC)
                         .map(|r| r.valid)
-                        .unwrap_or(false)
-                    {
-                        key = pass_key;
+                        .unwrap_or(false);
+                    if !raw_ok {
+                        let pass_key = Key::passphrase(key.material());
+                        if verify_key(src, &pass_key, &WECHAT_PC)
+                            .map(|r| r.valid)
+                            .unwrap_or(false)
+                        {
+                            key = pass_key;
+                        }
                     }
                 }
+
+                // Read WAL snapshot BEFORE/ALONGSIDE updating the base cache so committed
+                // live frames written while WeChat is running are replayed into the snapshot.
+                let encrypted_wal = if wal_len > 0 {
+                    fs::read(&wal_src)
+                        .ok()
+                        .filter(|b| b.len() > WAL_HEADER_SIZE)
+                } else {
+                    None
+                };
+
+                // Two-layer incremental base cache:
+                // 1) If main .db (size + mtime) is unchanged, skip main DB decryption completely (0 bytes touched).
+                // 2) If main .db was checkpointed, page-level MAC diff only decrypts the dirty pages.
+                let base_path = self.cache_dir.join(format!("{stem}_base.db"));
+                let base_meta_path = self.cache_dir.join(format!("{stem}_base.meta"));
+                let base_hit = base_path.is_file()
+                    && fs::read_to_string(&base_meta_path)
+                        .map(|s| s.trim() == db_sig)
+                        .unwrap_or(false);
+                if !base_hit {
+                    decrypt_file_incremental(
+                        src,
+                        &base_path,
+                        &key,
+                        &WECHAT_PC,
+                        self.config.allow_mismatch,
+                    )
+                    .map_err(|e| MosuError::Crypto(e.to_string()))?;
+                    let _ = fs::write(&base_meta_path, &db_sig);
+                }
+
+                // Zero-copy COW clone (Btrfs/XFS FICLONE, <1ms) from persistent base, then replay only WAL.
+                let _ = clone_file_cow(&base_path, &part_path)?;
+
+                let mut wal_replayed = false;
+                if let Some(wal_bytes) = encrypted_wal
+                    && let Ok(page1) = first_page(src, &WECHAT_PC)
+                    && let Ok(Some(plain_wal)) = decrypt_wal(&wal_bytes, &page1, &key, &WECHAT_PC)
+                    && replay_plain_wal(&part_path, &plain_wal).is_ok()
+                {
+                    wal_replayed = true;
+                }
+                if !wal_replayed {
+                    let _ = normalize_rollback_header(&part_path);
+                }
             }
-            decrypt_file(src, &dst, &key, &WECHAT_PC, self.config.allow_mismatch)
-                .map_err(|e| MosuError::Crypto(e.to_string()))?;
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&part_path, fs::Permissions::from_mode(0o600));
+            }
+            if let Err(first_err) = fs::rename(&part_path, &dst) {
+                if dst.exists() {
+                    let _ = fs::remove_file(&dst);
+                    fs::rename(&part_path, &dst)?;
+                } else {
+                    return Err(first_err.into());
+                }
+            }
+            cleanup_stale_cache_files(&self.cache_dir, stem, &dst);
         }
 
         let mut guard = self
@@ -562,7 +770,10 @@ impl WeChatDataSource {
         let mut rows = stmt
             .query(rusqlite::params![create_time, local_id])
             .map_err(|e| MosuError::Database(e.to_string()))?;
-        let Some(row) = rows.next().map_err(|e| MosuError::Database(e.to_string()))? else {
+        let Some(row) = rows
+            .next()
+            .map_err(|e| MosuError::Database(e.to_string()))?
+        else {
             return Err(MosuError::NotFound(format!(
                 "voice not found for create_time={create_time}"
             )));
@@ -711,9 +922,10 @@ impl MediaResolver for WeChatDataSource {
             }
             MediaKind::File => {
                 if let Some(ref name) = media.local_path
-                    && let Some(path) = store.get_file(name)
+                    && let crate::media::FileMatchResult::Verified(path) =
+                        store.match_file(name, media.size_bytes, media.md5.as_deref(), None)
                 {
-                    let bytes = fs::read(path)?;
+                    let bytes = fs::read(&path)?;
                     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("bin");
                     return Ok(ResolvedMedia {
                         kind: MediaKind::File,
@@ -1310,6 +1522,80 @@ fn iter_xml_blocks<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
     blocks
 }
 
+fn sidecar_path(base: &Path, suffix: &str) -> PathBuf {
+    let mut os = base.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn normalize_rollback_header(path: &Path) -> Result<()> {
+    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+    file.seek(SeekFrom::Start(18))?;
+    let mut versions = [0u8; 2];
+    file.read_exact(&mut versions)?;
+    if versions == [2, 2] {
+        file.seek(SeekFrom::Start(18))?;
+        file.write_all(&[1, 1])?;
+        file.sync_all()?;
+    }
+    Ok(())
+}
+
+fn replay_plain_wal(db_path: &Path, plain_wal: &[u8]) -> Result<()> {
+    let wal_path = sidecar_path(db_path, "-wal");
+    fs::write(&wal_path, plain_wal)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&wal_path, fs::Permissions::from_mode(0o600));
+    }
+
+    let conn =
+        Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(db_err)?;
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+        .map_err(db_err)?;
+    let _mode: String = conn
+        .query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))
+        .map_err(db_err)?;
+    drop(conn);
+
+    for sidecar in [wal_path, sidecar_path(db_path, "-shm")] {
+        let _ = fs::remove_file(sidecar);
+    }
+    Ok(())
+}
+
+fn cleanup_stale_cache_files(cache_dir: &Path, stem: &str, keep: &Path) {
+    let active_prefix = format!("{stem}_active_");
+    let legacy_prefix = format!("{stem}_plain_");
+    let Ok(rd) = fs::read_dir(cache_dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p == keep {
+            continue;
+        }
+        if let Some(name) = p.file_name().and_then(|n| n.to_str())
+            && (name.starts_with(&active_prefix) || name.starts_with(&legacy_prefix))
+            && (name.ends_with(".db") || name.ends_with(".db-wal") || name.ends_with(".db-shm"))
+        {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+fn unescape_xml_entities(raw: &str) -> String {
+    if !raw.contains('&') {
+        return raw.to_string();
+    }
+    raw.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+}
+
 fn parse_sns_xml(
     tid: &str,
     row_user: &str,
@@ -1323,66 +1609,281 @@ fn parse_sns_xml(
         return None;
     }
 
-    let id = xml_tag_text(xml, "id")
+    // Isolate the `<TimelineObject>` subtree when wrapped inside WeChat 4.x `<SnsDataItem>`
+    // so tags inside `<comment_user_list>` never shadow feed-level metadata.
+    let timeline_xml = iter_xml_blocks(xml, "TimelineObject")
+        .into_iter()
+        .next()
+        .unwrap_or(xml);
+
+    let id = xml_tag_text(timeline_xml, "id")
         .filter(|s| !s.is_empty())
+        .or_else(|| xml_tag_text(xml, "tid").filter(|s| !s.is_empty()))
         .unwrap_or_else(|| tid.to_string());
-    let author_id = xml_tag_text(xml, "username")
+    let author_id = xml_tag_text(timeline_xml, "username")
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| row_user.to_string());
-    let author_name = contacts
-        .get(&author_id)
+    let contact = contacts.get(&author_id);
+    let author_name = contact
         .map(|c| c.display_name().to_string())
         .unwrap_or_else(|| author_id.clone());
-    let create_time = xml_tag_text(xml, "createTime")
+    let author_avatar = contact.and_then(|c| c.avatar.clone());
+    let create_time = xml_tag_text(timeline_xml, "createTime")
+        .or_else(|| xml_tag_text(xml, "create_time"))
         .and_then(|s| s.trim().parse::<i64>().ok())
         .unwrap_or(0);
-    let content = xml_tag_text(xml, "contentDesc").unwrap_or_default();
+    let content = xml_tag_text(timeline_xml, "contentDesc")
+        .map(|s| unescape_xml_entities(&s))
+        .unwrap_or_default();
 
+    // Location tag: `<location city="上海" poiName="外滩" poiAddress="..." />`
+    let location = {
+        let city = xml_attr(timeline_xml, "location", "city")
+            .map(|s| unescape_xml_entities(s.trim()))
+            .filter(|s| !s.is_empty());
+        let poi = xml_attr(timeline_xml, "location", "poiName")
+            .or_else(|| xml_attr(timeline_xml, "location", "poiAddressName"))
+            .map(|s| unescape_xml_entities(s.trim()))
+            .filter(|s| !s.is_empty());
+        match (city, poi) {
+            (Some(c), Some(p)) if p.contains(&c) => Some(p),
+            (Some(c), Some(p)) => Some(format!("{c} · {p}")),
+            (None, Some(p)) => Some(p),
+            (Some(c), None) => Some(c),
+            (None, None) => None,
+        }
+    };
+
+    // ContentObject: shared article / music / web link / Finder (视频号) cards
+    let content_obj_xml = iter_xml_blocks(timeline_xml, "ContentObject")
+        .into_iter()
+        .next();
+    let content_style = content_obj_xml.and_then(|co| {
+        xml_tag_text(co, "contentStyle")
+            .or_else(|| xml_tag_text(co, "type"))
+            .and_then(|s| s.trim().parse::<i32>().ok())
+    });
+    let mut link_title = content_obj_xml
+        .and_then(|co| xml_tag_text(co, "title"))
+        .map(|s| unescape_xml_entities(s.trim()))
+        .filter(|s| !s.is_empty());
+    let mut link_url = content_obj_xml
+        .and_then(|co| xml_tag_text(co, "contentUrl"))
+        .map(|s| unescape_xml_entities(s.trim()))
+        .filter(|s| !s.is_empty());
+    let mut link_thumb: Option<String> = None;
+
+    if let Some(co) = content_obj_xml
+        && let Some(finder) = iter_xml_blocks(co, "finderFeed").into_iter().next()
+    {
+        if link_title.is_none() {
+            let f_nick = xml_tag_text(finder, "nickname")
+                .map(|s| unescape_xml_entities(s.trim()))
+                .filter(|s| !s.is_empty());
+            let f_desc = xml_tag_text(finder, "desc")
+                .map(|s| unescape_xml_entities(s.trim()))
+                .filter(|s| !s.is_empty());
+            link_title = match (f_nick, f_desc) {
+                (Some(n), Some(d)) => Some(format!("视频号 · {n}：{d}")),
+                (Some(n), None) => Some(format!("视频号 · {n}")),
+                (None, Some(d)) => Some(format!("视频号：{d}")),
+                (None, None) => None,
+            };
+        }
+        if link_thumb.is_none() {
+            link_thumb = xml_tag_text(finder, "coverUrl")
+                .or_else(|| xml_tag_text(finder, "thumbUrl"))
+                .map(|s| unescape_xml_entities(s.trim()))
+                .filter(|s| !s.is_empty());
+        }
+    }
+
+    // Parse media entries (supports both classic `<media>` and `<finderFeed><mediaList><media>`)
     let mut media = Vec::new();
-    for mblock in iter_xml_blocks(xml, "media") {
-        let mtype = xml_tag_text(mblock, "type").unwrap_or_default();
+    for mblock in iter_xml_blocks(timeline_xml, "media") {
+        let mtype = xml_tag_text(mblock, "type")
+            .or_else(|| xml_tag_text(mblock, "mediaType"))
+            .unwrap_or_default();
         let kind = match mtype.trim() {
-            "6" => MediaKind::Video,
+            "6" | "4" => MediaKind::Video,
             _ => MediaKind::Image,
         };
         let md5 = xml_attr(mblock, "url", "md5")
+            .or_else(|| xml_attr(mblock, "url", "videomd5"))
+            .or_else(|| xml_tag_text(mblock, "md5"))
             .filter(|s| !s.is_empty())
             .map(|s| s.to_ascii_lowercase());
+        let url = xml_tag_text(mblock, "url")
+            .map(|s| unescape_xml_entities(s.trim()))
+            .filter(|s| s.starts_with("http://") || s.starts_with("https://"));
+        let thumb_url = xml_tag_text(mblock, "thumb")
+            .or_else(|| xml_tag_text(mblock, "thumbUrl"))
+            .or_else(|| xml_tag_text(mblock, "coverUrl"))
+            .map(|s| unescape_xml_entities(s.trim()))
+            .filter(|s| s.starts_with("http://") || s.starts_with("https://"));
+        let enc_idx = xml_attr(mblock, "url", "enc_idx")
+            .or_else(|| xml_attr(mblock, "thumb", "enc_idx"))
+            .filter(|s| !s.is_empty());
+        let enc_key = xml_attr(mblock, "url", "key")
+            .or_else(|| xml_attr(mblock, "thumb", "key"))
+            .or_else(|| xml_attr(mblock, "enc", "key"))
+            .filter(|s| !s.is_empty());
+        let token = xml_attr(mblock, "url", "token")
+            .or_else(|| xml_attr(mblock, "thumb", "token"))
+            .filter(|s| !s.is_empty());
         let size_bytes =
             xml_attr(mblock, "size", "totalSize").and_then(|s| s.trim().parse::<u64>().ok());
+        let width = xml_attr(mblock, "size", "width")
+            .or_else(|| xml_tag_text(mblock, "width"))
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .map(|v| v.round().max(0.0) as u32)
+            .filter(|&v| v > 0);
+        let height = xml_attr(mblock, "size", "height")
+            .or_else(|| xml_tag_text(mblock, "height"))
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .map(|v| v.round().max(0.0) as u32)
+            .filter(|&v| v > 0);
+        let duration_secs = xml_tag_text(mblock, "videoDuration")
+            .or_else(|| xml_tag_text(mblock, "videoPlayDuration"))
+            .or_else(|| xml_tag_text(mblock, "duration"))
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .map(|v| v.round().max(0.0) as u32)
+            .filter(|&v| v > 0);
+
+        if link_thumb.is_none() && link_url.is_some() {
+            link_thumb = thumb_url.clone().or_else(|| url.clone());
+        }
+
+        // For link cards (contentStyle == 3/4/5/etc.) the single `<media>` is usually the
+        // card thumbnail; still keep it in `media` unless it has no usable url/md5.
+        if url.is_none() && thumb_url.is_none() && md5.is_none() {
+            continue;
+        }
         let mut mref = MediaRef::new(kind);
-        if let Some(m) = md5 {
-            mref = mref.with_md5(m);
-        }
-        if let Some(sz) = size_bytes {
-            mref = mref.with_size_bytes(sz);
-        }
+        mref.md5 = md5;
+        mref.size_bytes = size_bytes;
+        mref.url = url;
+        mref.thumb_url = thumb_url;
+        mref.enc_key = enc_key;
+        mref.enc_idx = enc_idx;
+        mref.token = token;
+        mref.width = width;
+        mref.height = height;
+        mref.duration_secs = duration_secs;
         media.push(mref);
     }
 
+    // Likes: WeChat 4.x `<like_user_list><user_comment>` + legacy `<like>`
     let mut likes = Vec::new();
+    let mut push_like = |u: String, nick: Option<String>| {
+        let display = contacts
+            .get(&u)
+            .map(|c| c.display_name().to_string())
+            .or_else(|| nick.filter(|s| !s.is_empty()))
+            .unwrap_or(u);
+        if !display.is_empty() && !likes.contains(&display) {
+            likes.push(display);
+        }
+    };
+    for list_block in iter_xml_blocks(xml, "like_user_list") {
+        for uc in iter_xml_blocks(list_block, "user_comment") {
+            if xml_tag_text(uc, "b_deleted").as_deref() == Some("1") {
+                continue;
+            }
+            if let Some(u) = xml_tag_text(uc, "username").filter(|s| !s.is_empty()) {
+                let nick = xml_tag_text(uc, "nickname").map(|s| unescape_xml_entities(s.trim()));
+                push_like(u, nick);
+            }
+        }
+    }
     for lblock in iter_xml_blocks(xml, "like") {
         if let Some(u) = xml_tag_text(lblock, "username").filter(|s| !s.is_empty()) {
-            likes.push(u);
+            let nick = xml_tag_text(lblock, "nickname").map(|s| unescape_xml_entities(s.trim()));
+            push_like(u, nick);
         }
     }
 
+    // Comments: WeChat 4.x `<comment_user_list><user_comment>` (with reply chain!) + legacy `<comment>`
     let mut comments = Vec::new();
+    let mut comment_authors: HashMap<String, String> = HashMap::new();
+    for list_block in iter_xml_blocks(xml, "comment_user_list") {
+        let mut parsed_raw = Vec::new();
+        for uc in iter_xml_blocks(list_block, "user_comment") {
+            if xml_tag_text(uc, "b_deleted").as_deref() == Some("1") {
+                continue;
+            }
+            let c_text = xml_tag_text(uc, "content")
+                .map(|s| unescape_xml_entities(s.trim()))
+                .unwrap_or_default();
+            if c_text.is_empty() {
+                continue;
+            }
+            let c_id = xml_tag_text(uc, "comment_64id")
+                .or_else(|| xml_tag_text(uc, "comment_id"))
+                .filter(|s| !s.is_empty() && s != "0");
+            let c_user = xml_tag_text(uc, "username").unwrap_or_default();
+            let c_nick = xml_tag_text(uc, "nickname")
+                .map(|s| unescape_xml_entities(s.trim()))
+                .filter(|s| !s.is_empty());
+            let c_name = contacts
+                .get(&c_user)
+                .map(|c| c.display_name().to_string())
+                .or(c_nick)
+                .or_else(|| (!c_user.is_empty()).then(|| c_user.clone()));
+            let ref_id = xml_tag_text(uc, "ref_comment_64id")
+                .or_else(|| xml_tag_text(uc, "ref_comment_id"))
+                .filter(|s| !s.is_empty() && s != "0");
+            let c_ts = xml_tag_text(uc, "create_time")
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .filter(|&v| v > 0)
+                .map(to_ts_ms);
+            if let (Some(cid), Some(name)) = (&c_id, &c_name) {
+                comment_authors.insert(cid.clone(), name.clone());
+            }
+            parsed_raw.push((c_id, c_user, c_name, ref_id, c_text, c_ts));
+        }
+        for (c_id, c_user, c_name, ref_id, c_text, c_ts) in parsed_raw {
+            let reply_to_name = ref_id
+                .as_ref()
+                .and_then(|rid| comment_authors.get(rid).cloned());
+            comments.push(MomentComment {
+                comment_id: c_id,
+                author_id: c_user,
+                author_name: c_name,
+                reply_to_id: ref_id,
+                reply_to_name,
+                content: c_text,
+                timestamp_ms: c_ts,
+            });
+        }
+    }
     for cblock in iter_xml_blocks(xml, "comment") {
         let c_user = xml_tag_text(cblock, "username").unwrap_or_default();
-        let c_text = xml_tag_text(cblock, "content").unwrap_or_default();
+        let c_text = xml_tag_text(cblock, "content")
+            .map(|s| unescape_xml_entities(s.trim()))
+            .unwrap_or_default();
         if !c_text.is_empty() {
             let c_name = contacts
                 .get(&c_user)
                 .map(|c| c.display_name().to_string())
                 .or_else(|| (!c_user.is_empty()).then(|| c_user.clone()));
-            comments.push(MomentComment {
-                author_id: c_user,
-                author_name: c_name,
-                content: c_text,
-                timestamp_ms: None,
-            });
+            let dup = comments
+                .iter()
+                .any(|c| c.author_id == c_user && c.content == c_text);
+            if !dup {
+                comments.push(MomentComment {
+                    author_id: c_user,
+                    author_name: c_name,
+                    content: c_text,
+                    ..MomentComment::default()
+                });
+            }
         }
+    }
+
+    // Drop duplicate `link_url` when it's identical to a media URL on pure photo/video posts
+    if matches!(content_style, Some(1) | Some(2) | Some(15)) && link_title.is_none() {
+        link_url = None;
     }
 
     Some(Moment {
@@ -1390,8 +1891,14 @@ fn parse_sns_xml(
         source: SourceKind::WeChat,
         author_id,
         author_name,
+        author_avatar,
         timestamp_ms: to_ts_ms(create_time),
         content,
+        location,
+        link_title,
+        link_url,
+        link_thumb,
+        content_style,
         media,
         likes,
         comments,
@@ -1403,6 +1910,73 @@ fn load_sns_interactions(
     contacts: &HashMap<String, Contact>,
 ) -> HashMap<String, SnsInteractions> {
     let mut map: HashMap<String, SnsInteractions> = HashMap::new();
+    let rich_sql = "SELECT feed_id, from_username, from_nickname, to_username, to_nickname, content, create_time, comment_id FROM SnsMessage_tmp3 WHERE COALESCE(del_status, 0) = 0";
+    if let Ok(mut stmt) = conn.prepare(rich_sql)
+        && let Ok(mut rows) = stmt.query([])
+    {
+        while let Ok(Some(row)) = rows.next() {
+            let Some(feed_id) = read_string_or_int(row, 0) else {
+                continue;
+            };
+            let from_user = row
+                .get::<_, Option<String>>(1)
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            let from_nick = row
+                .get::<_, Option<String>>(2)
+                .ok()
+                .flatten()
+                .filter(|s| !s.is_empty());
+            let to_user = row
+                .get::<_, Option<String>>(3)
+                .ok()
+                .flatten()
+                .filter(|s| !s.is_empty());
+            let to_nick = row
+                .get::<_, Option<String>>(4)
+                .ok()
+                .flatten()
+                .filter(|s| !s.is_empty());
+            let content = row
+                .get::<_, Option<String>>(5)
+                .ok()
+                .flatten()
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            let create_time = row.get::<_, Option<i64>>(6).ok().flatten();
+            let comment_id = read_string_or_int(row, 7).filter(|s| !s.is_empty() && s != "0");
+
+            let author_name = contacts
+                .get(&from_user)
+                .map(|c| c.display_name().to_string())
+                .or(from_nick);
+            let entry = map.entry(feed_id).or_default();
+            if content.is_empty() {
+                let display = author_name.unwrap_or(from_user);
+                if !display.is_empty() && !entry.likes.contains(&display) {
+                    entry.likes.push(display);
+                }
+            } else {
+                let reply_to_name = to_user
+                    .as_deref()
+                    .and_then(|u| contacts.get(u).map(|c| c.display_name().to_string()))
+                    .or(to_nick);
+                entry.comments.push(MomentComment {
+                    comment_id,
+                    author_id: from_user,
+                    author_name,
+                    reply_to_id: to_user,
+                    reply_to_name,
+                    content,
+                    timestamp_ms: create_time.map(to_ts_ms),
+                });
+            }
+        }
+        return map;
+    }
+
+    // Legacy fallback schema without to_username / comment_id columns
     let Ok(mut stmt) = conn.prepare(
         "SELECT feed_id, from_username, from_nickname, content, create_time FROM SnsMessage_tmp3",
     ) else {
@@ -1433,21 +2007,23 @@ fn load_sns_interactions(
             .unwrap_or_default();
         let create_time = row.get::<_, Option<i64>>(4).ok().flatten();
 
+        let author_name = contacts
+            .get(&from_user)
+            .map(|c| c.display_name().to_string())
+            .or(from_nick);
         let entry = map.entry(feed_id).or_default();
         if content.is_empty() {
-            if !from_user.is_empty() {
-                entry.likes.push(from_user);
+            let display = author_name.unwrap_or(from_user);
+            if !display.is_empty() && !entry.likes.contains(&display) {
+                entry.likes.push(display);
             }
         } else {
-            let author_name = contacts
-                .get(&from_user)
-                .map(|c| c.display_name().to_string())
-                .or(from_nick);
             entry.comments.push(MomentComment {
                 author_id: from_user,
                 author_name,
                 content,
                 timestamp_ms: create_time.map(to_ts_ms),
+                ..MomentComment::default()
             });
         }
     }
@@ -1772,7 +2348,7 @@ mod tests {
         assert_eq!(m.author_name, "Alice (Work)");
         assert_eq!(m.content, "Hello WeChat Moments!");
         assert_eq!(m.media.len(), 1);
-        assert_eq!(m.likes, vec!["wxid_bob".to_string()]);
+        assert_eq!(m.likes, vec!["Bob".to_string()]);
         assert_eq!(m.comments.len(), 1);
         assert_eq!(m.comments[0].content, "Awesome!");
         assert_eq!(m.comments[0].author_name.as_deref(), Some("Bob"));

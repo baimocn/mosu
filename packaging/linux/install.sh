@@ -24,7 +24,8 @@ for size in 16 32 48 64 128 256 512; do
     install -m 0644 "$ROOT/mosu-${size}.png" "$PNG_DIR/mosu.png"
 done
 
-cat > "$APP_DIR/mosu.desktop" <<EOF
+rm -f "$APP_DIR/mosu.desktop"
+cat > "$APP_DIR/mosu-gui.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=Mosu
@@ -35,7 +36,7 @@ Icon=mosu
 Terminal=false
 Categories=Office;
 StartupNotify=true
-StartupWMClass=mosu
+StartupWMClass=mosu-gui
 EOF
 
 if command -v update-desktop-database >/dev/null 2>&1; then

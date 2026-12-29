@@ -1,0 +1,37 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "墨溯 Mosu",
+  "version": "2.0.0-alpha.8",
+  "identifier": "io.baimocn.mosu",
+  "build": {
+    "frontendDist": "web/dist",
+    "devUrl": "http://localhost:1420"
+  },
+  "app": {
+    "withGlobalTauri": false,
+    "windows": [
+      {
+        "label": "main",
+        "title": "墨溯 Mosu",
+        "width": 1340,
+        "height": 850,
+        "minWidth": 720,
+        "minHeight": 520,
+        "center": true,
+        "resizable": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self' ipc: http://ipc.localhost; img-src 'self' data: blob: mosu-media: http://mosu-media.localhost https://mosu-media.localhost; media-src 'self' data: blob: mosu-media: http://mosu-media.localhost https://mosu-media.localhost; style-src 'self' 'unsafe-inline'; font-src 'self' data:;"
+    }
+  },
+  "bundle": {
+    "active": false,
+    "icon": [
+      "assets/mosu-32.png",
+      "assets/mosu-128.png",
+      "assets/mosu-256.png",
+      "assets/mosu-512.png"
+    ]
+  }
+}

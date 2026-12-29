@@ -2,7 +2,9 @@
 
 use crate::error::Result;
 use crate::query::MessageQuery;
-use crate::types::{Account, Contact, MediaRef, Message, Moment, ResolvedMedia, Session, SourceKind};
+use crate::types::{
+    Account, Contact, MediaRef, Message, Moment, ResolvedMedia, Session, SourceKind,
+};
 
 /// Capability trait for resolving media references into bytes or local paths.
 pub trait MediaResolver: Send + Sync {

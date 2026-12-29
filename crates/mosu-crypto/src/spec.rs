@@ -62,7 +62,10 @@ impl CipherSpec {
     ) -> Self {
         assert!(page_size > 16, "page_size must exceed 16 bytes");
         assert!(reserve >= 16, "reserve must hold at least 16-byte IV");
-        assert!(page_size > reserve, "page_size must be greater than reserve");
+        assert!(
+            page_size > reserve,
+            "page_size must be greater than reserve"
+        );
         assert!(
             (page_size - reserve).is_multiple_of(16),
             "ciphertext region must align to 16-byte AES block size"

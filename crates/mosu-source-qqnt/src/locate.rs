@@ -9,8 +9,8 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use mosu_crypto::{
-    QQ_NT, VerifyReport, WAL_FRAME_HEADER_SIZE, WAL_HEADER_SIZE, decrypt_file, decrypt_wal,
-    first_page, parse_key, verify_key,
+    QQ_NT, VerifyReport, WAL_FRAME_HEADER_SIZE, WAL_HEADER_SIZE, clone_file_cow, decrypt_file,
+    decrypt_file_incremental, decrypt_wal, first_page, parse_key, verify_key,
 };
 use mosu_model::{MosuError, Result};
 use rusqlite::{Connection, OpenFlags, types::ValueRef};
@@ -382,11 +382,9 @@ fn replay_plain_wal(db_path: &Path, plain_wal: &[u8]) -> Result<()> {
     fs::write(&wal_path, plain_wal)?;
     set_private_permissions(&wal_path);
 
-    let conn = rusqlite::Connection::open_with_flags(
-        db_path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
-    )
-    .map_err(|e| MosuError::Database(format!("打开 WAL 回放临时库失败: {e}")))?;
+    let conn =
+        rusqlite::Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .map_err(|e| MosuError::Database(format!("打开 WAL 回放临时库失败: {e}")))?;
     conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
         .map_err(|e| MosuError::Database(format!("回放 QQ NT WAL 失败: {e}")))?;
     let mode: String = conn
@@ -399,10 +397,7 @@ fn replay_plain_wal(db_path: &Path, plain_wal: &[u8]) -> Result<()> {
         )));
     }
 
-    for path in [
-        wal_path,
-        sidecar_path(db_path, "-shm"),
-    ] {
+    for path in [wal_path, sidecar_path(db_path, "-shm")] {
         let _ = fs::remove_file(path);
     }
     Ok(())
@@ -424,6 +419,178 @@ fn install_part(part_path: &Path, out_path: &Path) -> Result<()> {
             }
         }
     }
+}
+
+/// Incrementally decrypts an encrypted QQ NT database into `out_path` using a persistent
+/// base plaintext cache + page-level MAC diff + zero-copy COW WAL replay.
+///
+/// - When both `.db` and `-wal` `(len, mtime)` match the cached snapshot, returns immediately
+///   in <1 ms without reading or decrypting any pages.
+/// - When only `-wal` changed, skips touching the main `.db` (e.g. 497 MB `nt_msg.db`),
+///   COW-clones the cached base (`FICLONE`, <1 ms on Btrfs/XFS), and only decrypts + replays
+///   the WAL sidecar.
+/// - When the main `.db` was passively checkpointed, uses [`mosu_crypto::decrypt_file_incremental`]
+///   so only the handful of dirty 4 KB pages are verified and decrypted.
+pub fn unlock_cached(
+    path: impl AsRef<Path>,
+    key_text: &str,
+    out_path: impl AsRef<Path>,
+    allow_mismatch: usize,
+) -> Result<UnlockReport> {
+    use std::time::UNIX_EPOCH;
+
+    let src = path.as_ref();
+    let dst = out_path.as_ref();
+
+    let header = sniff(src)?;
+    if is_same_path(src, dst) {
+        return Err(MosuError::InvalidArgument(
+            "输出路径不能与输入相同——解密产物必须是独立文件".to_owned(),
+        ));
+    }
+    if let Some(parent) = dst.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+
+    let key = parse_key(key_text).map_err(|e| MosuError::Crypto(e.to_string()))?;
+    // Always verify the caller-provided key (fast via in-memory derived key cache).
+    let report = verify_key(src, &key, &QQ_NT).map_err(|e| MosuError::Crypto(e.to_string()))?;
+    if !report.valid {
+        return Err(MosuError::Crypto(
+            report
+                .error
+                .unwrap_or_else(|| "QQ NT 数据库密钥校验失败".to_owned()),
+        ));
+    }
+
+    let db_meta = fs::metadata(src)?;
+    let db_mtime_ns = db_meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0u128, |d| d.as_nanos());
+    let db_sig = format!("{}:{db_mtime_ns}", db_meta.len());
+
+    let wal_path = sidecar_path(src, "-wal");
+    let (wal_len, wal_mtime_ns) = match fs::metadata(&wal_path) {
+        Ok(m) if m.len() > WAL_HEADER_SIZE as u64 => {
+            let mt = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0u128, |d| d.as_nanos());
+            (m.len(), mt)
+        }
+        _ => (0, 0),
+    };
+    let full_sig = format!("{db_sig}|{wal_len}:{wal_mtime_ns}");
+    let full_meta_path = sidecar_path(dst, ".sig");
+
+    if dst.is_file()
+        && fs::read_to_string(&full_meta_path)
+            .map(|s| s.trim() == full_sig)
+            .unwrap_or(false)
+    {
+        let bytes = fs::metadata(dst)?.len();
+        return Ok(UnlockReport {
+            out: dst.to_path_buf(),
+            pages: usize::try_from(bytes / QQ_NT.page_size() as u64).unwrap_or(0),
+            mismatched: 0,
+            bytes,
+            spec: QQ_NT.name().to_owned(),
+            header_len: header.header_len,
+            salt: header.salt_hex(),
+            wal_frames: 0,
+            wal_warning: None,
+        });
+    }
+
+    // Read WAL snapshot BEFORE updating base so committed live frames remain consistent.
+    let encrypted_wal = if wal_len > 0 {
+        match fs::read(&wal_path) {
+            Ok(bytes) if bytes.len() > WAL_HEADER_SIZE => Some(bytes),
+            Ok(_) => None,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(MosuError::Crypto(format!(
+                    "读取 QQ NT WAL 失败 {}: {error}",
+                    wal_path.display()
+                )));
+            }
+        }
+    } else {
+        None
+    };
+
+    let base_path = sidecar_path(dst, ".base");
+    let base_meta_path = sidecar_path(dst, ".base.sig");
+    let base_hit = base_path.is_file()
+        && fs::read_to_string(&base_meta_path)
+            .map(|s| s.trim() == db_sig)
+            .unwrap_or(false);
+
+    let mut mismatched = 0usize;
+    let mut base_pages = 0usize;
+    if !base_hit {
+        let stats = decrypt_file_incremental(src, &base_path, &key, &QQ_NT, allow_mismatch)
+            .map_err(|e| MosuError::Crypto(e.to_string()))?;
+        mismatched = stats.mismatched;
+        base_pages = stats.total_pages;
+        let _ = fs::write(&base_meta_path, &db_sig);
+    }
+
+    let part_path = sidecar_path(dst, ".part");
+    let mut guard = UnlockPartGuard::new(part_path.clone());
+    guard.cleanup();
+
+    // Zero-copy COW clone on Btrfs/XFS (<1ms for 497 MB), fallback copy elsewhere.
+    let _ = clone_file_cow(&base_path, &part_path)?;
+
+    let mut wal_frames = 0usize;
+    let mut wal_warning = None;
+    if let Some(wal_bytes) = encrypted_wal {
+        let page1 = first_page(src, &QQ_NT).map_err(|e| MosuError::Crypto(e.to_string()))?;
+        match decrypt_wal(&wal_bytes, &page1, &key, &QQ_NT) {
+            Ok(Some(plain_wal)) => {
+                wal_frames = (plain_wal.len().saturating_sub(WAL_HEADER_SIZE))
+                    / (WAL_FRAME_HEADER_SIZE + QQ_NT.page_size());
+                if wal_frames > 0 {
+                    replay_plain_wal(&part_path, &plain_wal)?;
+                } else {
+                    normalize_rollback_header(&part_path)?;
+                }
+            }
+            Ok(None) => {
+                normalize_rollback_header(&part_path)?;
+                wal_warning = Some("WAL 头部或帧校验未通过，已使用主库最后一次检查点".to_owned());
+            }
+            Err(error) => {
+                normalize_rollback_header(&part_path)?;
+                wal_warning = Some(format!("WAL 无法回放（{error}），已使用主库最后一次检查点"));
+            }
+        }
+    } else {
+        normalize_rollback_header(&part_path)?;
+    }
+
+    let bytes = fs::metadata(&part_path)?.len();
+    install_part(&part_path, dst)?;
+    guard.disarm();
+    let _ = fs::write(&full_meta_path, &full_sig);
+
+    Ok(UnlockReport {
+        out: dst.to_path_buf(),
+        pages: usize::try_from(bytes / QQ_NT.page_size() as u64).unwrap_or(base_pages),
+        mismatched,
+        bytes,
+        spec: QQ_NT.name().to_owned(),
+        header_len: header.header_len,
+        salt: header.salt_hex(),
+        wal_frames,
+        wal_warning,
+    })
 }
 
 /// Decrypts an encrypted QQ NT database to `out_path` as a standard plaintext SQLite file.
@@ -490,15 +657,11 @@ pub fn unlock(
             }
             Ok(None) => {
                 normalize_rollback_header(&part_path)?;
-                wal_warning = Some(
-                    "WAL 头部或帧校验未通过，已使用主库最后一次检查点".to_owned(),
-                );
+                wal_warning = Some("WAL 头部或帧校验未通过，已使用主库最后一次检查点".to_owned());
             }
             Err(error) => {
                 normalize_rollback_header(&part_path)?;
-                wal_warning = Some(format!(
-                    "WAL 无法回放（{error}），已使用主库最后一次检查点"
-                ));
+                wal_warning = Some(format!("WAL 无法回放（{error}），已使用主库最后一次检查点"));
             }
         }
     } else {
@@ -569,9 +732,10 @@ mod tests {
             !account.uin.is_empty() && !account.uid.is_empty() && !account.nick.is_empty()
         }));
         assert!(
-            accounts
-                .iter()
-                .any(|account| account.instance.as_deref().is_some_and(|s| s.starts_with("nt_qq_"))),
+            accounts.iter().any(|account| account
+                .instance
+                .as_deref()
+                .is_some_and(|s| s.starts_with("nt_qq_"))),
             "at least one account should map to an nt_qq_* instance"
         );
     }

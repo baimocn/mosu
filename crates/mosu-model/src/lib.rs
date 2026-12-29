@@ -146,6 +146,7 @@ mod tests {
             author_name: "Alice".to_string(),
             timestamp_ms: 1_734_100_000_000,
             content: "Hello Moments".to_string(),
+            location: Some("上海 · 外滩".to_string()),
             media: vec![
                 MediaRef::new(MediaKind::Image)
                     .with_md5("0123456789abcdef0123456789abcdef")
@@ -157,7 +158,9 @@ mod tests {
                 author_name: Some("Bob".to_string()),
                 content: "Nice!".to_string(),
                 timestamp_ms: Some(1_734_100_060_000),
+                ..MomentComment::default()
             }],
+            ..Moment::default()
         };
 
         let json = serde_json::to_string(&moment).unwrap();
@@ -278,7 +281,10 @@ mod tests {
         assert_eq!(ds.source_kind(), SourceKind::QqNt);
         assert_eq!(ds.list_sessions().unwrap().len(), 1);
         assert!(ds.list_contacts().unwrap().is_empty());
-        assert_eq!(ds.query_messages(&MessageQuery::default()).unwrap().len(), 1);
+        assert_eq!(
+            ds.query_messages(&MessageQuery::default()).unwrap().len(),
+            1
+        );
         let media = ds.resolve_media(&MediaRef::new(MediaKind::Image)).unwrap();
         assert_eq!(media.mime_type.as_deref(), Some("image/png"));
         assert!(ds.account().unwrap().is_none());

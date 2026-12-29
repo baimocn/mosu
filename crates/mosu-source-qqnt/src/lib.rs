@@ -10,7 +10,8 @@ pub const CRATE_NAME: &str = "mosu-source-qqnt";
 pub use dataset::{QqNtConfig, QqNtDataSource};
 pub use locate::{
     DB_NAME, DEFAULT_ALLOW_MISMATCH, DbInfo, LoginAccount, QQNT_LOGIN_DB_KEY, UnlockReport,
-    default_db_dirs, find_login_db_for_account, info, locate, login_accounts, unlock, verify,
+    default_db_dirs, find_login_db_for_account, info, locate, login_accounts, unlock,
+    unlock_cached, verify,
 };
 pub use protobuf::{FieldValue, ParsedMessageBody, RawField, decode_fields, parse_message_blob};
 pub use wrapper::{HEADER_LEN, QQ_MAGIC, QQ_TAG, QQHeader, SQLITE_MAGIC, is_qqnt, sniff};
@@ -125,7 +126,13 @@ mod tests {
             }
 
             enc_page[QQ_NT.iv_off()..QQ_NT.mac_off()].copy_from_slice(&iv);
-            let mac = page_mac(&mac_key, &enc_page[ct_start..QQ_NT.iv_off()], &iv, pgno, &QQ_NT);
+            let mac = page_mac(
+                &mac_key,
+                &enc_page[ct_start..QQ_NT.iv_off()],
+                &iv,
+                pgno,
+                &QQ_NT,
+            );
             enc_page[QQ_NT.mac_off()..QQ_NT.mac_off() + QQ_NT.mac_len()].copy_from_slice(&mac);
             out.extend_from_slice(&enc_page);
         }
@@ -427,7 +434,9 @@ mod tests {
         // 4. Malformed / truncated / garbage bytes must never panic
         for garbage in [
             &[][..],
-            &[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF][..],
+            &[
+                0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            ][..],
             &[0x0A, 0x7F, 0x01, 0x02][..], // truncated length-delimited
             &[0x03, 0x04, 0x06, 0x07][..], // invalid wire types
             &[0x00, 0x01, 0x80, 0xFE, 0xED][..],
@@ -472,9 +481,17 @@ mod tests {
 
         // list_contacts (profile_info + discovered Bob)
         let contacts = ds.list_contacts().unwrap();
-        assert!(contacts.iter().any(|c| c.id == "u_alice" && c.display_name() == "Alice (Work)"));
+        assert!(
+            contacts
+                .iter()
+                .any(|c| c.id == "u_alice" && c.display_name() == "Alice (Work)")
+        );
         assert!(contacts.iter().any(|c| c.id == "90001" && c.is_group));
-        assert!(contacts.iter().any(|c| c.id == "u_bob" && c.nickname == "Bob"));
+        assert!(
+            contacts
+                .iter()
+                .any(|c| c.id == "u_bob" && c.nickname == "Bob")
+        );
 
         // query_messages (all)
         let all_msgs = ds.query_messages(&MessageQuery::default()).unwrap();
@@ -520,8 +537,10 @@ mod tests {
         assert_eq!(resolved.mime_type.as_deref(), Some("image/png"));
         assert_eq!(resolved.bytes, png_bytes);
 
-        let resolved_missing =
-            ChatDataSource::resolve_media(&ds, &MediaRef::new(MediaKind::File).with_local_path("nope.pdf"));
+        let resolved_missing = ChatDataSource::resolve_media(
+            &ds,
+            &MediaRef::new(MediaKind::File).with_local_path("nope.pdf"),
+        );
         assert!(matches!(resolved_missing, Err(MosuError::NotFound(_))));
     }
 

@@ -268,29 +268,116 @@ struct JsonExportPayload {
     messages: Vec<Message>,
 }
 
-const WECHAT_CSS: &str = r#":root{--bg:#ededed;--self:#95ec69;--other:#fff;--line:#d9d9d9;--time:#9e9e9e;--name:#8c8c8c}
+const WECHAT_CSS: &str = r#":root{--bg:#f4f2ea;--panel:#ffffff;--side:#ebf0eb;--self:#d5f6de;--self-text:#10281e;--other:#ffffff;--line:#d8e1db;--time:#6b7d73;--name:#5a6e63;--text:#14231d;--pine:#102b22;--accent:#087a50}
+html.dark{--bg:#0e1512;--panel:#17231d;--side:#131d18;--self:#1b6e43;--self-text:#f2faf5;--other:#1f2d27;--line:#2a3b32;--time:#8ea799;--name:#9db6a8;--text:#eaf3ed;--pine:#62d4a1;--accent:#62d4a1}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);font:15px/1.6 -apple-system,"PingFang SC","Microsoft YaHei",Segoe UI,sans-serif;color:#191919}
-.wrap{max-width:820px;margin:0 auto;padding:24px 16px 80px}
-header{text-align:center;padding:18px 0 24px;border-bottom:1px solid var(--line);margin-bottom:20px}
-header h1{margin:0 0 6px;font-size:20px;font-weight:600}
-header .meta{color:#8c8c8c;font-size:12.5px}
+body{margin:0;background:var(--bg);font:14.5px/1.65 "Noto Sans CJK SC",-apple-system,"PingFang SC","Microsoft YaHei",Segoe UI,sans-serif;color:var(--text)}
+.shell{display:flex;min-height:100vh}
+.sidebar{width:280px;flex:0 0 280px;position:sticky;top:0;height:100vh;overflow-y:auto;background:var(--side);border-right:1px solid var(--line);padding:18px 16px;display:flex;flex-direction:column;gap:12px;transition:margin-left .2s ease}
+.shell.collapsed .sidebar{margin-left:-280px}
+.brand{font-family:"Noto Serif CJK SC",Georgia,serif;font-size:17px;font-weight:600;color:var(--pine);display:flex;align-items:center;justify-content:space-between}
+.meta{color:var(--time);font-size:12px}
+.ctl label{display:block;font-size:11.5px;color:var(--name);margin-bottom:4px}
+.ctl input,.ctl select{width:100%;height:34px;border-radius:8px;border:1px solid var(--line);background:var(--panel);color:var(--text);padding:0 10px;font-size:13px;outline:none}
+.ctl input:focus,.ctl select:focus{border-color:var(--accent)}
+.btn-row{display:flex;gap:6px;flex-wrap:wrap}
+.btn{height:30px;padding:0 10px;border-radius:8px;border:1px solid var(--line);background:var(--panel);color:var(--text);font-size:12px;cursor:pointer}
+.btn:hover{border-color:var(--accent);color:var(--accent)}
+.main{flex:1;min-width:0;display:flex;flex-direction:column}
+.topbar{position:sticky;top:0;z-index:20;height:50px;background:var(--panel);border-bottom:1px solid var(--line);padding:0 18px;display:flex;align-items:center;justify-content:space-between;gap:12px}
+.topbar-title{font-weight:600;font-size:15px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.wrap{max-width:860px;width:100%;margin:0 auto;padding:22px 20px 80px}
+header{text-align:center;padding:12px 0 20px;border-bottom:1px solid var(--line);margin-bottom:20px}
+header h1{margin:0 0 6px;font-family:"Noto Serif CJK SC",Georgia,serif;font-size:21px;font-weight:600}
 .day{text-align:center;margin:22px 0 12px}
-.day span{display:inline-block;background:rgba(0,0,0,.06);color:#8c8c8c;font-size:12px;padding:2px 10px;border-radius:4px}
+.day span{display:inline-block;background:rgba(16,43,34,.08);color:var(--time);font-size:12px;padding:2px 12px;border-radius:999px}
+html.dark .day span{background:rgba(255,255,255,.08)}
 .row{display:flex;margin-bottom:14px;align-items:flex-start;gap:10px}
 .row.me{flex-direction:row-reverse}
-.avatar{width:38px;height:38px;border-radius:4px;background:#07c160;flex:0 0 38px;display:flex;align-items:center;justify-content:center;color:#fff;font-size:14px;font-weight:600}
-.row.other .avatar{background:#576b95}
-.col{max-width:72%;min-width:0}
-.name{font-size:12px;color:var(--name);margin:0 0 4px 2px}
+.avatar{width:36px;height:36px;border-radius:10px;background:#087a50;flex:0 0 36px;display:flex;align-items:center;justify-content:center;color:#fff;font-size:13.5px;font-weight:600}
+.row.other .avatar{background:#48697c}
+.col{max-width:74%;min-width:0}
+.name{font-size:11.5px;color:var(--name);margin:0 0 4px 2px}
 .row.me .name{text-align:right;margin:0 2px 4px 0}
-.bubble{position:relative;background:var(--other);border-radius:6px;padding:9px 12px;word-break:break-word;white-space:pre-wrap;box-shadow:0 1px 1px rgba(0,0,0,.04)}
-.row.me .bubble{background:var(--self)}
-.bubble::after{content:"";position:absolute;top:12px;left:-5px;border:5px solid transparent;border-right-color:var(--other)}
-.row.me .bubble::after{left:auto;right:-5px;border-right-color:transparent;border-left-color:var(--self)}
-.badge{display:inline-block;font-size:12px;color:#555;background:rgba(0,0,0,.06);padding:2px 6px;border-radius:4px;margin-right:6px}
+.bubble{position:relative;background:var(--other);border:1px solid var(--line);border-radius:12px;padding:9px 13px;word-break:break-word;white-space:pre-wrap;box-shadow:0 1px 2px rgba(0,0,0,.04)}
+.row.me .bubble{background:var(--self);color:var(--self-text);border-color:transparent}
+.badge{display:inline-block;font-size:11.5px;color:var(--accent);background:rgba(8,122,80,.1);padding:1px 6px;border-radius:5px;margin-right:6px}
 .sys{text-align:center;font-size:12px;color:var(--time);margin:14px 0}
-footer{text-align:center;color:#aaa;font-size:12px;margin-top:40px;padding-top:18px;border-top:1px solid var(--line)}"#;
+.hidden{display:none!important}
+.pager{display:flex;align-items:center;justify-content:center;gap:10px;margin-top:26px}
+footer{text-align:center;color:var(--time);font-size:12px;margin-top:40px;padding-top:18px;border-top:1px solid var(--line)}
+@media (max-width:860px){.shell{flex-direction:column}.sidebar{width:100%;height:auto;position:static;border-right:none;border-bottom:1px solid var(--line)}.shell.collapsed .sidebar{display:none;margin-left:0}}"#;
+
+const OFFLINE_READER_JS: &str = r#"(function(){
+  const shell=document.getElementById('shell');
+  const qEl=document.getElementById('f-q');
+  const senderEl=document.getElementById('f-sender');
+  const kindEl=document.getElementById('f-kind');
+  const startEl=document.getElementById('f-start');
+  const endEl=document.getElementById('f-end');
+  const countEl=document.getElementById('f-count');
+  const pageInfo=document.getElementById('p-info');
+  const prevBtn=document.getElementById('p-prev');
+  const nextBtn=document.getElementById('p-next');
+  const rows=Array.from(document.querySelectorAll('.msg-item'));
+  const days=Array.from(document.querySelectorAll('.day'));
+  const PAGE=200;
+  let matched=rows.slice();
+  let page=0;
+
+  function apply(){
+    const q=(qEl.value||'').trim().toLowerCase();
+    const s=senderEl.value||'';
+    const k=kindEl.value||'';
+    const d0=startEl.value||'';
+    const d1=endEl.value||'';
+    matched=[];
+    for(const el of rows){
+      let ok=true;
+      if(s && el.dataset.sender!==s) ok=false;
+      if(ok && k && el.dataset.kind!==k) ok=false;
+      if(ok && d0 && (el.dataset.day||'')<d0) ok=false;
+      if(ok && d1 && (el.dataset.day||'')>d1) ok=false;
+      if(ok && q && !(el.textContent||'').toLowerCase().includes(q)) ok=false;
+      if(ok) matched.push(el);
+    }
+    page=0;
+    renderPage();
+  }
+
+  function renderPage(){
+    const totalPages=Math.max(1,Math.ceil(matched.length/PAGE));
+    page=Math.max(0,Math.min(page,totalPages-1));
+    const lo=page*PAGE, hi=lo+PAGE;
+    const visibleSet=new Set(matched.slice(lo,hi));
+    const activeDays=new Set();
+    for(const el of rows){
+      if(visibleSet.has(el)){
+        el.classList.remove('hidden');
+        if(el.dataset.day) activeDays.add(el.dataset.day);
+      }else{
+        el.classList.add('hidden');
+      }
+    }
+    for(const d of days){
+      d.classList.toggle('hidden',!activeDays.has(d.dataset.day||''));
+    }
+    countEl.textContent='命中 '+matched.length+' / '+rows.length+' 条';
+    pageInfo.textContent='第 '+(page+1)+' / '+totalPages+' 页';
+    prevBtn.disabled=page<=0;
+    nextBtn.disabled=page>=totalPages-1;
+  }
+
+  document.getElementById('btn-toggle-side').onclick=()=>shell.classList.toggle('collapsed');
+  document.getElementById('btn-theme').onclick=()=>document.documentElement.classList.toggle('dark');
+  document.getElementById('btn-reset').onclick=()=>{qEl.value='';senderEl.value='';kindEl.value='';startEl.value='';endEl.value='';apply();};
+  document.getElementById('btn-top').onclick=()=>window.scrollTo({top:0,behavior:'smooth'});
+  document.getElementById('btn-bottom').onclick=()=>window.scrollTo({top:document.body.scrollHeight,behavior:'smooth'});
+  prevBtn.onclick=()=>{page--;renderPage();window.scrollTo({top:0});};
+  nextBtn.onclick=()=>{page++;renderPage();window.scrollTo({top:0});};
+  [qEl,senderEl,kindEl,startEl,endEl].forEach(el=>el.addEventListener('input',apply));
+  renderPage();
+})();"#;
 
 fn render_html(messages: &[&Message], session_name: &str) -> String {
     let escaped_title = escape_html(session_name);
@@ -303,7 +390,8 @@ fn render_html(messages: &[&Message], session_name: &str) -> String {
         _ => "无消息".to_string(),
     };
 
-    let mut body = String::with_capacity(messages.len().saturating_mul(256) + 1024);
+    let mut senders = std::collections::BTreeSet::new();
+    let mut body = String::with_capacity(messages.len().saturating_mul(280) + 1024);
     let mut last_day = String::new();
 
     for m in messages {
@@ -311,14 +399,32 @@ fn render_html(messages: &[&Message], session_name: &str) -> String {
         if !day.is_empty() && day != last_day {
             let _ = writeln!(
                 body,
-                "<div class=\"day\"><span>{}</span></div>",
+                "<div class=\"day\" data-day=\"{}\"><span>{}</span></div>",
+                escape_html(&day),
                 escape_html(&day)
             );
-            last_day = day;
+            last_day = day.clone();
         }
 
+        let kind_key = match m.kind {
+            MessageKind::Text => "text",
+            MessageKind::Image => "image",
+            MessageKind::Voice => "voice",
+            MessageKind::Video => "video",
+            MessageKind::File => "file",
+            MessageKind::Emoticon => "emoticon",
+            MessageKind::Quote => "quote",
+            MessageKind::Forward => "forward",
+            MessageKind::System => "system",
+            MessageKind::Unknown => "unknown",
+        };
         if m.kind == MessageKind::System {
-            let _ = writeln!(body, "<div class=\"sys\">{}</div>", escape_html(&m.content));
+            let _ = writeln!(
+                body,
+                "<div class=\"sys msg-item\" data-day=\"{}\" data-kind=\"system\" data-sender=\"\">{}</div>",
+                escape_html(&day),
+                escape_html(&m.content)
+            );
             continue;
         }
 
@@ -328,24 +434,36 @@ fn render_html(messages: &[&Message], session_name: &str) -> String {
         } else {
             &m.sender_name
         };
+        senders.insert(sender.to_string());
         let avatar_char: String = sender.chars().take(1).collect();
         let time_str = fmt_time(m.timestamp_ms);
         let bubble_html = render_bubble_content(m);
 
         let _ = writeln!(
             body,
-            "<div class=\"{row_cls}\">\
+            "<div class=\"{row_cls} msg-item\" data-day=\"{}\" data-kind=\"{kind_key}\" data-sender=\"{}\">\
                <div class=\"avatar\">{}</div>\
                <div class=\"col\">\
                  <div class=\"name\">{} · {}</div>\
                  <div class=\"bubble\">{bubble_html}</div>\
                </div>\
              </div>",
+            escape_html(&day),
+            escape_html(sender),
             escape_html(&avatar_char),
             escape_html(sender),
             escape_html(&time_str),
         );
     }
+
+    let sender_opts: String = senders
+        .into_iter()
+        .map(|s| {
+            let e = escape_html(&s);
+            format!("<option value=\"{e}\">{e}</option>")
+        })
+        .collect::<Vec<_>>()
+        .join("");
 
     format!(
         "<!DOCTYPE html>\n\
@@ -353,20 +471,52 @@ fn render_html(messages: &[&Message], session_name: &str) -> String {
          <head>\n\
            <meta charset=\"UTF-8\">\n\
            <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n\
-           <title>{escaped_title} - 聊天记录导出</title>\n\
+           <title>{escaped_title} - 墨溯离线聊天归档</title>\n\
            <style>{WECHAT_CSS}</style>\n\
          </head>\n\
          <body>\n\
-           <div class=\"wrap\">\n\
-             <header>\n\
-               <h1>{escaped_title}</h1>\n\
-               <div class=\"meta\">共 {} 条消息 · {}</div>\n\
-             </header>\n\
-             {body}\
-             <footer>由 Mosu 离线导出生成</footer>\n\
+           <div class=\"shell\" id=\"shell\">\n\
+             <aside class=\"sidebar\">\n\
+               <div class=\"brand\"><span>墨溯 · 离线阅读器</span></div>\n\
+               <div class=\"meta\" id=\"f-count\">共 {} 条消息</div>\n\
+               <div class=\"ctl\"><label>关键词搜索</label><input id=\"f-q\" type=\"search\" placeholder=\"搜索聊天正文…\" /></div>\n\
+               <div class=\"ctl\"><label>发送者</label><select id=\"f-sender\"><option value=\"\">全部成员</option>{sender_opts}</select></div>\n\
+               <div class=\"ctl\"><label>消息类型</label><select id=\"f-kind\"><option value=\"\">全部类型</option><option value=\"text\">文字</option><option value=\"quote\">引用</option><option value=\"image\">图片</option><option value=\"file\">文件</option><option value=\"voice\">语音</option><option value=\"video\">视频</option><option value=\"emoticon\">表情</option><option value=\"forward\">合并转发</option></select></div>\n\
+               <div class=\"ctl\"><label>开始日期</label><input id=\"f-start\" type=\"date\" /></div>\n\
+               <div class=\"ctl\"><label>结束日期</label><input id=\"f-end\" type=\"date\" /></div>\n\
+               <div class=\"btn-row\">\n\
+                 <button class=\"btn\" id=\"btn-reset\" type=\"button\">重置筛选</button>\n\
+                 <button class=\"btn\" id=\"btn-theme\" type=\"button\">亮暗切换</button>\n\
+                 <button class=\"btn\" id=\"btn-top\" type=\"button\">顶部</button>\n\
+                 <button class=\"btn\" id=\"btn-bottom\" type=\"button\">底部</button>\n\
+               </div>\n\
+             </aside>\n\
+             <div class=\"main\">\n\
+               <div class=\"topbar\">\n\
+                 <button class=\"btn\" id=\"btn-toggle-side\" type=\"button\">☰ 筛选侧栏</button>\n\
+                 <div class=\"topbar-title\">{escaped_title}</div>\n\
+                 <div class=\"meta\">{}</div>\n\
+               </div>\n\
+               <div class=\"wrap\">\n\
+                 <header>\n\
+                   <h1>{escaped_title}</h1>\n\
+                   <div class=\"meta\">共 {} 条消息 · {}</div>\n\
+                 </header>\n\
+                 {body}\n\
+                 <div class=\"pager\">\n\
+                   <button class=\"btn\" id=\"p-prev\" type=\"button\">上一页</button>\n\
+                   <span class=\"meta\" id=\"p-info\"></span>\n\
+                   <button class=\"btn\" id=\"p-next\" type=\"button\">下一页</button>\n\
+                 </div>\n\
+                 <footer>由 墨溯 Mosu 离线归档生成 · 完全本地浏览</footer>\n\
+               </div>\n\
+             </div>\n\
            </div>\n\
+           <script>{OFFLINE_READER_JS}</script>\n\
          </body>\n\
          </html>\n",
+        messages.len(),
+        escape_html(&span_text),
         messages.len(),
         escape_html(&span_text),
     )

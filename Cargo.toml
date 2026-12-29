@@ -13,12 +13,12 @@ members = [
     "crates/mosu-channels",
     "crates/mosu-mcp",
     "crates/mosu-cli",
+    "crates/mosu-desktop-core",
     "crates/mosu-gui",
-    "crates/mosu-gui/iced-compat",
 ]
 
 [workspace.package]
-version = "2.0.0-alpha.7"
+version = "2.0.0-alpha.8"
 edition = "2024"
 license = "MIT"
 
@@ -34,3 +34,4 @@ mosu-agent = { path = "crates/mosu-agent" }
 mosu-bot = { path = "crates/mosu-bot" }
 mosu-channels = { path = "crates/mosu-channels" }
 mosu-mcp = { path = "crates/mosu-mcp" }
+mosu-desktop-core = { path = "crates/mosu-desktop-core" }

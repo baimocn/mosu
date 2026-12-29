@@ -194,6 +194,8 @@ pub enum StreamEvent {
 pub enum AiError {
     #[error("HTTP request failed: {0}")]
     Http(#[from] reqwest::Error),
+    #[error("HTTP request failed: {0}")]
+    Transport(String),
     #[error("LLM endpoint returned HTTP {status}: {body}")]
     Status { status: u16, body: String },
     #[error("invalid LLM response: {0}")]
@@ -224,13 +226,26 @@ impl AiClient {
         if base_url.is_empty() {
             return Err(AiError::Unsupported("base URL is empty".to_string()));
         }
-        let client = Client::builder().user_agent("Mosu/2").build()?;
+        let client = Client::builder()
+            .user_agent("Mosu/2")
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .read_timeout(std::time::Duration::from_secs(120))
+            .build()?;
         Ok(Self {
             client,
             base_url,
             api_key: api_key.into(),
             protocol,
         })
+    }
+
+    fn redact(&self, text: &str) -> String {
+        let key = self.api_key.trim();
+        if key.is_empty() {
+            text.to_string()
+        } else {
+            text.replace(key, "[REDACTED]")
+        }
     }
 
     #[must_use]
@@ -242,9 +257,14 @@ impl AiClient {
     pub async fn complete(&self, request: CompletionRequest) -> Result<CompletionResponse> {
         let body = self.request_body(&request, false)?;
         let response = self.send(&request.model, body, false).await?;
-        let raw = response.text().await?;
-        let value: Value = serde_json::from_str(&raw)
-            .map_err(|error| AiError::Parse(format!("{error}; body={raw}")))?;
+        let raw = response
+            .text()
+            .await
+            .map_err(|error| AiError::Transport(self.redact(&error.to_string())))?;
+        let value: Value = serde_json::from_str(&raw).map_err(|error| {
+            let preview: String = raw.chars().take(1_000).collect();
+            AiError::Parse(self.redact(&format!("{error}; body={preview}")))
+        })?;
         self.parse_response(&value)
     }
 
@@ -260,19 +280,23 @@ impl AiClient {
         let body = self.request_body(&request, true)?;
         let response = self.send(&request.model, body, true).await?;
         let mut bytes = response.bytes_stream();
-        let mut buffer = String::new();
+        let mut buffer = Vec::<u8>::new();
         let mut aggregated = CompletionResponse::default();
         while let Some(chunk) = bytes.next().await {
-            let chunk = chunk?;
-            buffer.push_str(&String::from_utf8_lossy(&chunk));
-            while let Some(boundary) = sse_boundary(&buffer) {
-                let event = buffer[..boundary.0].to_string();
-                buffer.drain(..boundary.1);
+            let chunk =
+                chunk.map_err(|error| AiError::Transport(self.redact(&error.to_string())))?;
+            buffer.extend_from_slice(&chunk);
+            while let Some((event_end, next_start)) = sse_byte_boundary(&buffer) {
+                let event = String::from_utf8_lossy(&buffer[..event_end]).into_owned();
+                buffer.drain(..next_start);
                 self.process_sse_event(&event, &mut aggregated, &mut on_event)?;
             }
         }
-        if !buffer.trim().is_empty() {
-            self.process_sse_event(&buffer, &mut aggregated, &mut on_event)?;
+        if !buffer.is_empty() {
+            let tail = String::from_utf8_lossy(&buffer);
+            if !tail.trim().is_empty() {
+                self.process_sse_event(&tail, &mut aggregated, &mut on_event)?;
+            }
         }
         finalize_stream_tool_calls(&mut aggregated);
         on_event(StreamEvent::Done);
@@ -322,11 +346,15 @@ impl AiClient {
             }
             Protocol::GeminiNative => builder,
         };
-        let response = builder.json(&body).send().await?;
+        let response = builder
+            .json(&body)
+            .send()
+            .await
+            .map_err(|error| AiError::Transport(self.redact(&error.to_string())))?;
         let status = response.status();
         if !status.is_success() {
             let body = response.text().await.unwrap_or_default();
-            let body: String = body.chars().take(2_000).collect();
+            let body: String = self.redact(&body).chars().take(2_000).collect();
             return Err(AiError::Status {
                 status: status.as_u16(),
                 body,
@@ -378,9 +406,20 @@ impl AiClient {
     }
 }
 
+#[cfg(test)]
 fn sse_boundary(buffer: &str) -> Option<(usize, usize)> {
-    let lf = buffer.find("\n\n").map(|index| (index, index + 2));
-    let crlf = buffer.find("\r\n\r\n").map(|index| (index, index + 4));
+    sse_byte_boundary(buffer.as_bytes())
+}
+
+fn sse_byte_boundary(buffer: &[u8]) -> Option<(usize, usize)> {
+    let lf = buffer
+        .windows(2)
+        .position(|w| w == b"\n\n")
+        .map(|index| (index, index + 2));
+    let crlf = buffer
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|index| (index, index + 4));
     match (lf, crlf) {
         (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
         (Some(a), None) => Some(a),
@@ -819,9 +858,9 @@ fn parse_openai_responses_response(value: &Value) -> Result<CompletionResponse> 
             }
         }
     }
-    if response.content.is_empty() {
+    if response.content.is_empty() && response.tool_calls.is_empty() {
         return Err(AiError::Parse(
-            "Responses payload has no text output".to_string(),
+            "Responses payload has no text or tool output".to_string(),
         ));
     }
     Ok(response)
@@ -902,7 +941,11 @@ fn parse_gemini_response(value: &Value) -> Result<CompletionResponse> {
     };
     for part in candidate {
         if let Some(text) = part.get("text").and_then(Value::as_str) {
-            response.content.push_str(text);
+            if part.get("thought").and_then(Value::as_bool) == Some(true) {
+                response.reasoning.push_str(text);
+            } else {
+                response.content.push_str(text);
+            }
         }
         if let Some(call) = part.get("functionCall") {
             response.tool_calls.push(ToolCall {
@@ -1023,14 +1066,13 @@ fn merge_stream_tool_call(
 fn finalize_stream_tool_calls(aggregated: &mut CompletionResponse) {
     aggregated.tool_calls.retain(|call| !call.name.is_empty());
     for call in &mut aggregated.tool_calls {
-        let Value::String(raw) = std::mem::replace(&mut call.arguments, Value::Null) else {
-            continue;
-        };
-        call.arguments = if raw.trim().is_empty() {
-            json!({})
-        } else {
-            serde_json::from_str(&raw).unwrap_or_else(|_| json!({}))
-        };
+        if let Value::String(raw) = &call.arguments {
+            call.arguments = if raw.trim().is_empty() {
+                json!({})
+            } else {
+                serde_json::from_str(raw).unwrap_or_else(|_| json!({}))
+            };
+        }
     }
 }
 
@@ -1109,6 +1151,27 @@ where
         .and_then(Value::as_str)
         .unwrap_or_default()
     {
+        "content_block_start" => {
+            if let Some(block) = value.get("content_block")
+                && block.get("type").and_then(Value::as_str) == Some("tool_use")
+            {
+                let index = value.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let id = block.get("id").and_then(Value::as_str);
+                let name = block.get("name").and_then(Value::as_str);
+                let initial_args = block
+                    .get("input")
+                    .filter(|v| v.as_object().is_some_and(|map| !map.is_empty()))
+                    .and_then(|v| serde_json::to_string(v).ok())
+                    .unwrap_or_default();
+                merge_stream_tool_call(aggregated, index, id, name, &initial_args);
+                on_event(StreamEvent::ToolCallDelta {
+                    index,
+                    id: id.map(ToString::to_string),
+                    name: name.map(ToString::to_string),
+                    arguments_delta: initial_args,
+                });
+            }
+        }
         "content_block_delta" => {
             let delta = value.get("delta").unwrap_or(&Value::Null);
             match delta
@@ -1130,8 +1193,11 @@ where
                 }
                 "input_json_delta" => {
                     if let Some(text) = delta.get("partial_json").and_then(Value::as_str) {
+                        let index =
+                            value.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                        merge_stream_tool_call(aggregated, index, None, None, text);
                         on_event(StreamEvent::ToolCallDelta {
-                            index: value.get("index").and_then(Value::as_u64).unwrap_or(0) as usize,
+                            index,
                             id: None,
                             name: None,
                             arguments_delta: text.to_string(),
@@ -1186,8 +1252,38 @@ where
             if let Some(text) = part.get("text").and_then(Value::as_str)
                 && !text.is_empty()
             {
-                aggregated.content.push_str(text);
-                on_event(StreamEvent::TextDelta(text.to_string()));
+                if part.get("thought").and_then(Value::as_bool) == Some(true) {
+                    aggregated.reasoning.push_str(text);
+                    on_event(StreamEvent::ReasoningDelta(text.to_string()));
+                } else {
+                    aggregated.content.push_str(text);
+                    on_event(StreamEvent::TextDelta(text.to_string()));
+                }
+            }
+            if let Some(call) = part.get("functionCall") {
+                let name = call
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                if !name.is_empty() {
+                    let index = aggregated.tool_calls.len();
+                    let id = format!("gemini_{index}");
+                    let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
+                    let args_str =
+                        serde_json::to_string(&args).unwrap_or_else(|_| "{}".to_string());
+                    aggregated.tool_calls.push(ToolCall {
+                        id: id.clone(),
+                        name: name.clone(),
+                        arguments: args,
+                    });
+                    on_event(StreamEvent::ToolCallDelta {
+                        index,
+                        id: Some(id),
+                        name: Some(name),
+                        arguments_delta: args_str,
+                    });
+                }
             }
         }
     }
@@ -1438,5 +1534,188 @@ mod tests {
             assert!(body.is_object(), "{protocol:?} request body");
             assert!(!result.content.is_empty(), "{protocol:?} response");
         }
+    }
+
+    #[test]
+    fn openai_responses_accepts_function_call_without_text() {
+        let parsed = parse_openai_responses_response(&json!({
+            "output": [{
+                "type": "function_call",
+                "call_id": "call_resp_1",
+                "name": "search_messages",
+                "arguments": "{\"keyword\":\"课件\"}"
+            }]
+        }))
+        .unwrap();
+        assert!(parsed.content.is_empty());
+        assert_eq!(parsed.tool_calls.len(), 1);
+        assert_eq!(parsed.tool_calls[0].id, "call_resp_1");
+        assert_eq!(parsed.tool_calls[0].name, "search_messages");
+        assert_eq!(parsed.tool_calls[0].arguments, json!({"keyword": "课件"}));
+    }
+
+    #[tokio::test]
+    async fn four_protocols_stream_tool_calls_and_reasoning_end_to_end() {
+        async fn sse_server(chunks: Vec<Vec<u8>>) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut req = [0u8; 4096];
+                let _ = socket.read(&mut req).await;
+                let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                socket.write_all(header.as_bytes()).await.unwrap();
+                for chunk in chunks {
+                    socket.write_all(&chunk).await.unwrap();
+                    socket.flush().await.unwrap();
+                }
+            });
+            format!("http://{addr}")
+        }
+
+        // 1. OpenAI Chat SSE with multi-byte UTF-8 split across TCP chunks + reasoning + tool call
+        let raw_utf8_event = b"data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"\xe6\x80\x9d\xe8\x80\x83\",\"content\":\"\xe5\xa2\xa8\xe6\xba\xaf\xe6\xa1\xa3\xe6\xa1\x88\"}}]}\n\n".to_vec();
+        // Deliberately slice right in the middle of the 3-byte UTF-8 char '墨' (0xE5 0xA2 0xA8)
+        let split_at = raw_utf8_event
+            .windows(3)
+            .position(|w| w == "墨".as_bytes())
+            .unwrap()
+            + 1;
+        let base_oai = sse_server(vec![
+            raw_utf8_event[..split_at].to_vec(),
+            raw_utf8_event[split_at..].to_vec(),
+            b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"list_attachments\",\"arguments\":\"{\\\"limit\\\":5}\"}}]}}]}\n\ndata: [DONE]\n\n".to_vec(),
+        ])
+        .await;
+        let client = AiClient::new(&base_oai, "k", Protocol::OpenAiChat).unwrap();
+        let mut saw_reasoning = String::new();
+        let resp = client
+            .stream(
+                CompletionRequest::new("m", vec![Message::user("hi")]),
+                |ev| {
+                    if let StreamEvent::ReasoningDelta(d) = ev {
+                        saw_reasoning.push_str(&d);
+                    }
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.content, "墨溯档案");
+        assert!(!resp.content.contains('\u{FFFD}'));
+        assert_eq!(saw_reasoning, "思考");
+        assert_eq!(resp.tool_calls.len(), 1);
+        assert_eq!(resp.tool_calls[0].name, "list_attachments");
+        assert_eq!(resp.tool_calls[0].arguments, json!({"limit": 5}));
+
+        // 2. OpenAI Responses SSE keeps Object arguments intact after finalize_stream_tool_calls
+        let base_resp = sse_server(vec![
+            b"data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"plan\"}\n\n".to_vec(),
+            b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"done\"}\n\n".to_vec(),
+            b"data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"call_id\":\"fc_1\",\"name\":\"chat_stats\",\"arguments\":\"{\\\"limit\\\":10}\"}}\n\n".to_vec(),
+        ])
+        .await;
+        let client = AiClient::new(&base_resp, "k", Protocol::OpenAiResponses).unwrap();
+        let resp = client
+            .stream(
+                CompletionRequest::new("m", vec![Message::user("hi")]),
+                |_| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.reasoning, "plan");
+        assert_eq!(resp.content, "done");
+        assert_eq!(resp.tool_calls.len(), 1);
+        assert_eq!(resp.tool_calls[0].id, "fc_1");
+        assert_eq!(resp.tool_calls[0].arguments, json!({"limit": 10}));
+
+        // 3. Anthropic Messages SSE tool_use + thinking + partial input_json_delta
+        let base_ant = sse_server(vec![
+            b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"ant-think\"}}\n\n".to_vec(),
+            b"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"search_messages\",\"input\":{}}}\n\n".to_vec(),
+            b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"keyword\\\":\"}}\n\n".to_vec(),
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"预算\\\"}\"}}\n\n".as_bytes().to_vec(),
+        ])
+        .await;
+        let client = AiClient::new(&base_ant, "k", Protocol::AnthropicMessages).unwrap();
+        let resp = client
+            .stream(
+                CompletionRequest::new("m", vec![Message::user("hi")]),
+                |_| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.reasoning, "ant-think");
+        assert_eq!(resp.tool_calls.len(), 1);
+        assert_eq!(resp.tool_calls[0].id, "toolu_1");
+        assert_eq!(resp.tool_calls[0].name, "search_messages");
+        assert_eq!(resp.tool_calls[0].arguments, json!({"keyword": "预算"}));
+
+        // 4. Gemini Native SSE thought + functionCall + text
+        let base_gem = sse_server(vec![
+            b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"gem-think\"},{\"functionCall\":{\"name\":\"list_attachments\",\"args\":{\"category\":\"file\"}}}]}}]}\n\n".to_vec(),
+            b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"gem-ok\"}]}}]}\n\n".to_vec(),
+        ])
+        .await;
+        let client = AiClient::new(&base_gem, "k", Protocol::GeminiNative).unwrap();
+        let resp = client
+            .stream(
+                CompletionRequest::new("m", vec![Message::user("hi")]),
+                |_| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.reasoning, "gem-think");
+        assert_eq!(resp.content, "gem-ok");
+        assert_eq!(resp.tool_calls.len(), 1);
+        assert_eq!(resp.tool_calls[0].name, "list_attachments");
+        assert_eq!(resp.tool_calls[0].arguments, json!({"category": "file"}));
+    }
+
+    #[tokio::test]
+    async fn api_key_is_redacted_from_transport_and_status_errors() {
+        let secret = "sk-canary-never-leak-778899";
+        // Unreachable port with Gemini Native (puts key in URL query string)
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = listener.local_addr().unwrap();
+        drop(listener);
+        let client = AiClient::new(
+            format!("http://{dead_addr}"),
+            secret,
+            Protocol::GeminiNative,
+        )
+        .unwrap();
+        let err = client
+            .complete(CompletionRequest::new(
+                "gemini-2.5",
+                vec![Message::user("hi")],
+            ))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains(secret), "transport error leaked key: {err}");
+
+        // HTTP 401 echoing key in response body
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = socket.read(&mut buf).await;
+            let body = format!("{{\"error\":\"invalid key {secret}\"}}");
+            let resp = format!(
+                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket.write_all(resp.as_bytes()).await.unwrap();
+        });
+        let client = AiClient::new(format!("http://{addr}"), secret, Protocol::OpenAiChat).unwrap();
+        let err = client
+            .complete(CompletionRequest::new("gpt-4o", vec![Message::user("hi")]))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains(secret), "status error leaked key: {err}");
+        assert!(err.contains("[REDACTED]"));
     }
 }

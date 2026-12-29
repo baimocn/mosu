@@ -14,4 +14,6 @@ pub use corpus::{
 };
 pub use llm::{ChatMessage, LlmClient, OpenAiCompatClient};
 pub use persona::{Persona, load_personas_from_json_file};
-pub use service::{BotReply, BotService, DEFAULT_HISTORY_TURNS, DEFAULT_MAX_RETRIES, DEFAULT_TOP_K};
+pub use service::{
+    BotReply, BotService, DEFAULT_HISTORY_TURNS, DEFAULT_MAX_RETRIES, DEFAULT_TOP_K,
+};

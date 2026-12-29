@@ -10,9 +10,9 @@ pub mod server;
 pub const CRATE_NAME: &str = "mosu-mcp";
 
 pub use protocol::{
-    INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, JSONRPC_VERSION, JsonRpcError,
-    JsonRpcRequest, JsonRpcResponse, MCP_PROTOCOL_VERSION, METHOD_NOT_FOUND, McpContentBlock,
-    McpToolCallResult, McpToolDef, PARSE_ERROR, SERVER_NAME, SERVER_VERSION,
+    INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, JSONRPC_VERSION, JsonRpcError, JsonRpcRequest,
+    JsonRpcResponse, MCP_PROTOCOL_VERSION, METHOD_NOT_FOUND, McpContentBlock, McpToolCallResult,
+    McpToolDef, PARSE_ERROR, SERVER_NAME, SERVER_VERSION,
 };
 pub use server::{EXPOSED_TOOLS, McpServer};
 
@@ -80,7 +80,12 @@ mod tests {
                 .messages
                 .iter()
                 .filter(|m| query.source.is_none_or(|s| m.source == s))
-                .filter(|m| query.session_id.as_deref().is_none_or(|s| m.session_id == s))
+                .filter(|m| {
+                    query
+                        .session_id
+                        .as_deref()
+                        .is_none_or(|s| m.session_id == s)
+                })
                 .skip(query.offset)
                 .take(query.limit)
                 .cloned()
@@ -338,7 +343,10 @@ mod tests {
 
         // 1. initialize
         assert_eq!(responses[0]["id"], 1);
-        assert_eq!(responses[0]["result"]["protocolVersion"], MCP_PROTOCOL_VERSION);
+        assert_eq!(
+            responses[0]["result"]["protocolVersion"],
+            MCP_PROTOCOL_VERSION
+        );
         assert_eq!(responses[0]["result"]["serverInfo"]["name"], SERVER_NAME);
 
         // 2. ping

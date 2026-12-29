@@ -1,0 +1,300 @@
+@import "tailwindcss";
+
+:root {
+  --bg-canvas: #F3F6F2;
+  --bg-sidebar: #EBF0EB;
+  --bg-rail: #102B22;
+  --rail-hover: #1B3D31;
+  --rail-selected: #22493B;
+  --text-on-rail: #F1F5EC;
+  --text-on-rail-muted: #9CB7AA;
+  --rail-accent: #70DBAE;
+  --bg-hero: #173C2F;
+  --text-on-hero: #F7F3E8;
+  --bg-card: #FFFFFF;
+  --bg-card-elevated: #EFF3EF;
+  --bg-input: #FCFDFB;
+  --surface-hover: #E8EFEA;
+  --surface-selected: #DCEEE3;
+  --text-primary: #14231D;
+  --text-secondary: #465D52;
+  --text-muted: #61756A;
+  --accent-primary: #087A50;
+  --accent-action: #087A50;
+  --accent-action-hover: #066341;
+  --brand-wechat: #087A50;
+  --brand-qq: #0B6E99;
+  --status-ok: #087A50;
+  --status-warn: #9A5809;
+  --status-err: #B63747;
+  --divider: #D8E1DB;
+  --bubble-self: #D5F6DE;
+  --bubble-self-text: #10281E;
+  --bubble-other: #FFFFFF;
+  --bubble-other-text: #14231D;
+  --shadow-subtle: 0 1px 2px rgba(16, 43, 34, 0.05), 0 4px 12px rgba(16, 43, 34, 0.04);
+  --shadow-popover: 0 10px 30px rgba(16, 43, 34, 0.14), 0 2px 6px rgba(16, 43, 34, 0.06);
+}
+
+.dark {
+  --bg-canvas: #0E1512;
+  --bg-sidebar: #131D18;
+  --bg-rail: #09100D;
+  --rail-hover: #15251E;
+  --rail-selected: #1C352B;
+  --text-on-rail: #EAF3ED;
+  --text-on-rail-muted: #84A394;
+  --rail-accent: #62D4A1;
+  --bg-hero: #163D2E;
+  --text-on-hero: #F7F3E8;
+  --bg-card: #17231D;
+  --bg-card-elevated: #202F27;
+  --bg-input: #1B2922;
+  --surface-hover: #22362D;
+  --surface-selected: #173D2D;
+  --text-primary: #EAF3ED;
+  --text-secondary: #B9CFC2;
+  --text-muted: #91AEA0;
+  --accent-primary: #62D4A1;
+  --accent-action: #0C7B57;
+  --accent-action-hover: #0E8E64;
+  --brand-wechat: #57D3A0;
+  --brand-qq: #55B8DF;
+  --status-ok: #57D3A0;
+  --status-warn: #E8A24A;
+  --status-err: #E66B7A;
+  --divider: #2A3B32;
+  --bubble-self: #1B6E43;
+  --bubble-self-text: #F2FAF5;
+  --bubble-other: #1F2D27;
+  --bubble-other-text: #EAF3ED;
+  --shadow-subtle: 0 1px 3px rgba(0, 0, 0, 0.25);
+  --shadow-popover: 0 12px 34px rgba(0, 0, 0, 0.45);
+}
+
+* {
+  box-sizing: border-box;
+  border-color: var(--divider);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: "Noto Sans CJK SC", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+  font-size: 14px;
+  line-height: 1.55;
+}
+
+.font-serif-cjk {
+  font-family: "Noto Serif CJK SC", "Source Han Serif SC", "Songti SC", "SimSun", Georgia, serif;
+}
+
+.font-mono-code {
+  font-family: "JetBrains Mono", "Fira Code", "Cascadia Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+/* Custom restrained scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--text-muted) 28%, transparent);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--text-muted) 48%, transparent);
+}
+
+/* Markdown typography for IM Butler & Notes */
+.mosu-prose {
+  color: var(--text-primary);
+  font-size: 14px;
+  line-height: 1.68;
+  word-break: break-word;
+}
+.mosu-prose h1,
+.mosu-prose h2,
+.mosu-prose h3,
+.mosu-prose h4 {
+  font-family: "Noto Serif CJK SC", "Songti SC", serif;
+  font-weight: 600;
+  color: var(--text-primary);
+  margin: 0.9em 0 0.4em;
+  line-height: 1.35;
+}
+.mosu-prose h1 { font-size: 1.25rem; }
+.mosu-prose h2 { font-size: 1.12rem; }
+.mosu-prose h3 { font-size: 1rem; }
+.mosu-prose p {
+  margin: 0.45em 0;
+}
+.mosu-prose ul,
+.mosu-prose ol {
+  margin: 0.45em 0;
+  padding-left: 1.4em;
+}
+.mosu-prose ul { list-style-type: disc; }
+.mosu-prose ol { list-style-type: decimal; }
+.mosu-prose li { margin: 0.2em 0; }
+.mosu-prose blockquote {
+  margin: 0.6em 0;
+  padding: 0.4em 0.9em;
+  border-left: 3px solid var(--accent-primary);
+  background: var(--bg-card-elevated);
+  border-radius: 0 8px 8px 0;
+  color: var(--text-secondary);
+}
+.mosu-prose code {
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  font-size: 0.86em;
+  background: var(--bg-card-elevated);
+  padding: 0.12em 0.38em;
+  border-radius: 5px;
+}
+.mosu-prose pre {
+  margin: 0.65em 0;
+  padding: 0.85em 1em;
+  background: var(--bg-card-elevated);
+  border: 1px solid var(--divider);
+  border-radius: 8px;
+  overflow-x: auto;
+}
+.mosu-prose pre code {
+  background: transparent;
+  padding: 0;
+}
+.mosu-prose table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.7em 0;
+  font-size: 13px;
+}
+.mosu-prose th,
+.mosu-prose td {
+  border: 1px solid var(--divider);
+  padding: 6px 10px;
+  text-align: left;
+}
+.mosu-prose th {
+  background: var(--bg-card-elevated);
+  font-weight: 600;
+}
+.mosu-prose a {
+  color: var(--accent-primary);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.mosu-prose hr {
+  border: 0;
+  border-top: 1px solid var(--divider);
+  margin: 0.9em 0;
+}
+
+@keyframes msgPulse {
+  0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent-primary) 55%, transparent); }
+  50% { box-shadow: 0 0 0 6px color-mix(in srgb, var(--accent-primary) 18%, transparent); }
+  100% { box-shadow: 0 0 0 0 transparent; }
+}
+
+.msg-highlight-pulse {
+  animation: msgPulse 1.6s ease-out 2;
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 2px;
+}
+
+/* Ink-wash launch splash animations ("砚池云起 · 飞鸿入卷") */
+@keyframes mosuCloudDriftSlow {
+  0% { transform: translate3d(-18px, 6px, 0) scale(1); opacity: 0.72; }
+  50% { transform: translate3d(18px, -10px, 0) scale(1.045); opacity: 0.94; }
+  100% { transform: translate3d(-18px, 6px, 0) scale(1); opacity: 0.72; }
+}
+
+@keyframes mosuCloudDriftReverse {
+  0% { transform: translate3d(20px, -6px, 0) scale(1.03); opacity: 0.56; }
+  50% { transform: translate3d(-16px, 10px, 0) scale(0.98); opacity: 0.82; }
+  100% { transform: translate3d(20px, -6px, 0) scale(1.03); opacity: 0.56; }
+}
+
+@keyframes mosuEmblemFloat {
+  0%, 100% { transform: translateY(0px) scale(1); }
+  50% { transform: translateY(-6px) scale(1.018); }
+}
+
+@keyframes mosuInkRipple {
+  0% { transform: scale(0.84); opacity: 0.48; }
+  70% { opacity: 0.14; }
+  100% { transform: scale(1.82); opacity: 0; }
+}
+
+@keyframes mosuTrailSweep {
+  0% { stroke-dashoffset: 320; opacity: 0; }
+  18% { opacity: 0.85; }
+  80% { opacity: 0.65; }
+  100% { stroke-dashoffset: -120; opacity: 0; }
+}
+
+@keyframes mosuInkFadeUp {
+  0% { opacity: 0; transform: translateY(10px); }
+  100% { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes mosuShimmerBar {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(260%); }
+}
+
+.mosu-splash-cloud-1 {
+  animation: mosuCloudDriftSlow 11s ease-in-out infinite;
+}
+
+.mosu-splash-cloud-2 {
+  animation: mosuCloudDriftReverse 14s ease-in-out infinite;
+}
+
+.mosu-splash-emblem {
+  animation: mosuEmblemFloat 3.6s ease-in-out infinite;
+}
+
+.mosu-splash-ripple-1 {
+  animation: mosuInkRipple 3.2s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.mosu-splash-ripple-2 {
+  animation: mosuInkRipple 3.2s cubic-bezier(0.22, 1, 0.36, 1) 1.6s infinite;
+}
+
+.mosu-splash-trail {
+  stroke-dasharray: 160 320;
+  animation: mosuTrailSweep 2.9s cubic-bezier(0.35, 0, 0.25, 1) infinite;
+}
+
+.mosu-splash-fade-up {
+  animation: mosuInkFadeUp 560ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.mosu-splash-shimmer {
+  animation: mosuShimmerBar 1.8s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mosu-splash-cloud-1,
+  .mosu-splash-cloud-2,
+  .mosu-splash-emblem,
+  .mosu-splash-ripple-1,
+  .mosu-splash-ripple-2,
+  .mosu-splash-trail,
+  .mosu-splash-shimmer {
+    animation: none !important;
+  }
+}

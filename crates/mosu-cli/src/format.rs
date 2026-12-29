@@ -114,11 +114,7 @@ fn value_to_table(value: &Value) -> (Vec<String>, Vec<Vec<Value>>) {
                         let map = item.as_object();
                         columns
                             .iter()
-                            .map(|col| {
-                                map.and_then(|m| m.get(col))
-                                    .cloned()
-                                    .unwrap_or(Value::Null)
-                            })
+                            .map(|col| map.and_then(|m| m.get(col)).cloned().unwrap_or(Value::Null))
                             .collect()
                     })
                     .collect();
@@ -292,7 +288,11 @@ fn render_markdown(columns: &[String], rows: &[Vec<Value>]) -> String {
     );
     let sep = format!(
         "| {} |",
-        columns.iter().map(|_| "---").collect::<Vec<_>>().join(" | ")
+        columns
+            .iter()
+            .map(|_| "---")
+            .collect::<Vec<_>>()
+            .join(" | ")
     );
     lines.push(header);
     lines.push(sep);

@@ -122,7 +122,12 @@ mod tests {
                 .messages
                 .iter()
                 .filter(|m| query.source.is_none_or(|s| m.source == s))
-                .filter(|m| query.session_id.as_deref().is_none_or(|s| m.session_id == s))
+                .filter(|m| {
+                    query
+                        .session_id
+                        .as_deref()
+                        .is_none_or(|s| m.session_id == s)
+                })
                 .filter(|m| query.start_ts_ms.is_none_or(|ts| m.timestamp_ms >= ts))
                 .filter(|m| query.end_ts_ms.is_none_or(|ts| m.timestamp_ms <= ts))
                 .skip(query.offset)
@@ -583,8 +588,7 @@ mod tests {
 
         // JSON
         let json_path = dir.path().join("chat.json");
-        let json_rep =
-            export_messages(&msgs, "测试会话", ExportFormat::Json, &json_path).unwrap();
+        let json_rep = export_messages(&msgs, "测试会话", ExportFormat::Json, &json_path).unwrap();
         assert_eq!(json_rep.exported_count, 2);
         let json_val: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&json_path).unwrap()).unwrap();
@@ -620,15 +624,39 @@ mod tests {
         let t3 = local_ts_ms(2026, 4, 1, 10, 10, 0);
 
         let batch1 = vec![
-            make_msg("i1", "wxid_alice", SourceKind::WeChat, false, "wxid_alice", "爱丽丝", t1, "第一条"),
-            make_msg("i2", "wxid_alice", SourceKind::WeChat, true, "wxid_me", "我", t2, "第二条"),
+            make_msg(
+                "i1",
+                "wxid_alice",
+                SourceKind::WeChat,
+                false,
+                "wxid_alice",
+                "爱丽丝",
+                t1,
+                "第一条",
+            ),
+            make_msg(
+                "i2",
+                "wxid_alice",
+                SourceKind::WeChat,
+                true,
+                "wxid_me",
+                "我",
+                t2,
+                "第二条",
+            ),
         ];
 
         let mut state = ExportState::load(&state_file).unwrap();
         assert_eq!(state.last_ts_ms("wxid_alice"), None);
 
         let r1 = state
-            .export_incremental("wxid_alice", "爱丽丝", &batch1, ExportFormat::Txt, &txt_file)
+            .export_incremental(
+                "wxid_alice",
+                "爱丽丝",
+                &batch1,
+                ExportFormat::Txt,
+                &txt_file,
+            )
             .unwrap();
         assert_eq!(r1.exported_count, 2);
         assert_eq!(state.last_ts_ms("wxid_alice"), Some(t2));
@@ -651,7 +679,13 @@ mod tests {
         ));
 
         let r2 = reloaded
-            .export_incremental("wxid_alice", "爱丽丝", &batch2, ExportFormat::Txt, &txt_file)
+            .export_incremental(
+                "wxid_alice",
+                "爱丽丝",
+                &batch2,
+                ExportFormat::Txt,
+                &txt_file,
+            )
             .unwrap();
         assert_eq!(r2.exported_count, 1);
         assert_eq!(reloaded.last_ts_ms("wxid_alice"), Some(t3));
@@ -663,7 +697,13 @@ mod tests {
 
         // Re-running with no newer messages exports 0
         let r3 = reloaded
-            .export_incremental("wxid_alice", "爱丽丝", &batch2, ExportFormat::Txt, &txt_file)
+            .export_incremental(
+                "wxid_alice",
+                "爱丽丝",
+                &batch2,
+                ExportFormat::Txt,
+                &txt_file,
+            )
             .unwrap();
         assert_eq!(r3.exported_count, 0);
 

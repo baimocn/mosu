@@ -460,6 +460,17 @@ pub fn convert_wxgf_to_png(decrypted: &[u8]) -> Option<Vec<u8>> {
     result
 }
 
+/// Result of matching a logical attachment filename against local WeChat `msg/file` storage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileMatchResult {
+    /// Unambiguously verified local file matching name and metadata constraints.
+    Verified(PathBuf),
+    /// Multiple same-named files exist (e.g. across months) or metadata did not match uniquely.
+    Ambiguous(Vec<PathBuf>),
+    /// No local file exists for this filename (likely not downloaded locally).
+    Missing,
+}
+
 /// Read-only local media index built from a WeChat account directory.
 #[derive(Debug, Default)]
 pub struct MediaStore {
@@ -467,6 +478,7 @@ pub struct MediaStore {
     videos: HashMap<String, PathBuf>,
     thumbs: HashMap<String, PathBuf>,
     files: HashMap<String, PathBuf>,
+    files_multi: HashMap<String, Vec<PathBuf>>,
     emoticons: HashMap<String, PathBuf>,
     builtin_emoticons: HashMap<String, PathBuf>,
 }
@@ -527,8 +539,16 @@ impl MediaStore {
                         .files
                         .entry(fname.to_string())
                         .or_insert_with(|| path.to_path_buf());
+                    store
+                        .files_multi
+                        .entry(fname.to_string())
+                        .or_default()
+                        .push(path.to_path_buf());
                 }
             });
+            for paths in store.files_multi.values_mut() {
+                paths.sort();
+            }
         }
 
         let cache_dir = user_dir.join("cache");
@@ -695,11 +715,128 @@ impl MediaStore {
         self.thumbs.get(video_id)
     }
 
-    /// Looks up a received file by file name.
+    /// Looks up a received file by file name (legacy first-match accessor).
     #[must_use]
     pub fn get_file(&self, name: &str) -> Option<&PathBuf> {
         self.files.get(name)
     }
+
+    /// Returns all local paths matching `name` across monthly subdirectories.
+    #[must_use]
+    pub fn get_file_candidates(&self, name: &str) -> &[PathBuf] {
+        self.files_multi.get(name).map_or(&[], Vec::as_slice)
+    }
+
+    /// Disambiguates a received file across monthly subdirectories using MD5, byte size,
+    /// and message timestamp. Never silently picks the wrong same-named file.
+    #[must_use]
+    pub fn match_file(
+        &self,
+        name: &str,
+        expected_size: Option<u64>,
+        expected_md5: Option<&str>,
+        message_ts_ms: Option<i64>,
+    ) -> FileMatchResult {
+        let candidates = self.get_file_candidates(name);
+        if candidates.is_empty() {
+            return FileMatchResult::Missing;
+        }
+
+        // 1. Exact MD5 check when available (strongest proof of identity).
+        if let Some(md5_hex) = expected_md5
+            .map(str::trim)
+            .filter(|s| is_hex32(s))
+            .map(str::to_ascii_lowercase)
+        {
+            let md5_matches: Vec<PathBuf> = candidates
+                .iter()
+                .filter(|p| file_md5_hex(p).as_deref() == Some(md5_hex.as_str()))
+                .cloned()
+                .collect();
+            if md5_matches.len() == 1 {
+                return FileMatchResult::Verified(md5_matches[0].clone());
+            }
+            if md5_matches.len() > 1 {
+                return FileMatchResult::Verified(
+                    pick_closest_by_month(&md5_matches, message_ts_ms)
+                        .unwrap_or_else(|| md5_matches[0].clone()),
+                );
+            }
+            // Local same-named file exists, but its MD5 does not match the message!
+            return FileMatchResult::Ambiguous(candidates.to_vec());
+        }
+
+        // 2. Narrow by expected byte size when available.
+        let narrowed: Vec<PathBuf> = if let Some(expected_sz) = expected_size.filter(|&n| n > 0) {
+            let sized: Vec<PathBuf> = candidates
+                .iter()
+                .filter(|p| fs::metadata(p).ok().is_some_and(|m| m.len() == expected_sz))
+                .cloned()
+                .collect();
+            if sized.is_empty() {
+                return FileMatchResult::Ambiguous(candidates.to_vec());
+            }
+            sized
+        } else {
+            candidates.to_vec()
+        };
+
+        if narrowed.len() == 1 {
+            return FileMatchResult::Verified(narrowed[0].clone());
+        }
+
+        // 3. Multiple candidates still remain: only mark Verified if a unique candidate matches
+        // the message's YYYY-MM subdirectory; otherwise report Ambiguous to prevent mis-copying.
+        if let Some(ts_ms) = message_ts_ms
+            && let Some(ym) = unix_ms_to_yyyy_mm(ts_ms)
+        {
+            let same_month: Vec<PathBuf> = narrowed
+                .iter()
+                .filter(|p| path_contains_month(p, &ym))
+                .cloned()
+                .collect();
+            if same_month.len() == 1 {
+                return FileMatchResult::Verified(same_month[0].clone());
+            }
+        }
+
+        FileMatchResult::Ambiguous(narrowed)
+    }
+}
+
+fn file_md5_hex(path: &Path) -> Option<String> {
+    let bytes = fs::read(path).ok()?;
+    let mut hasher = Md5::new();
+    hasher.update(&bytes);
+    Some(hex::encode(hasher.finalize()))
+}
+
+fn unix_ms_to_yyyy_mm(ts_ms: i64) -> Option<String> {
+    // Convert UTC+8 (or UTC) approximate month directory name `YYYY-MM`.
+    let secs = ts_ms.div_euclid(1000) + 8 * 3600;
+    let days = secs.div_euclid(86_400);
+    // Civil date from Unix days (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    Some(format!("{year:04}-{m:02}"))
+}
+
+fn path_contains_month(path: &Path, yyyy_mm: &str) -> bool {
+    path.components()
+        .any(|c| c.as_os_str().to_str() == Some(yyyy_mm))
+}
+
+fn pick_closest_by_month(paths: &[PathBuf], message_ts_ms: Option<i64>) -> Option<PathBuf> {
+    let ts_ms = message_ts_ms?;
+    let ym = unix_ms_to_yyyy_mm(ts_ms)?;
+    paths.iter().find(|p| path_contains_month(p, &ym)).cloned()
 }
 
 fn is_hex32(s: &str) -> bool {
@@ -825,5 +962,70 @@ mod tests {
         let decrypted = decrypt_emoticon(&buf, &key).expect("decrypt_emoticon");
         assert_eq!(decrypted, plain);
         assert_eq!(sniff_ext(&decrypted), "gif");
+    }
+
+    #[test]
+    fn match_file_disambiguates_same_name_across_months_and_flags_conflicts() {
+        let base =
+            std::env::temp_dir().join(format!("mosu_media_match_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let dir_jan = base.join("msg").join("file").join("2026-01");
+        let dir_feb = base.join("msg").join("file").join("2026-02");
+        fs::create_dir_all(&dir_jan).unwrap();
+        fs::create_dir_all(&dir_feb).unwrap();
+
+        let p_jan = dir_jan.join("slides.pdf");
+        let p_feb = dir_feb.join("slides.pdf");
+        fs::write(&p_jan, b"january-version-content").unwrap();
+        fs::write(&p_feb, b"february-longer-version-content!").unwrap();
+
+        let store = MediaStore::scan(&base);
+        assert_eq!(store.get_file_candidates("slides.pdf").len(), 2);
+
+        // Size disambiguates cleanly.
+        assert_eq!(
+            store.match_file("slides.pdf", Some(23), None, None),
+            FileMatchResult::Verified(p_jan.clone())
+        );
+
+        // MD5 disambiguates cleanly even when size omitted.
+        let feb_md5 = file_md5_hex(&p_feb).unwrap();
+        assert_eq!(
+            store.match_file("slides.pdf", None, Some(&feb_md5), None),
+            FileMatchResult::Verified(p_feb.clone())
+        );
+
+        // Wrong MD5 must not silently select either file.
+        assert!(matches!(
+            store.match_file(
+                "slides.pdf",
+                None,
+                Some("00000000000000000000000000000000"),
+                None
+            ),
+            FileMatchResult::Ambiguous(_)
+        ));
+
+        // Same-sized files in different months disambiguated by message month, or Ambiguous if no timestamp.
+        let p_jan_eq = dir_jan.join("report.pdf");
+        let p_feb_eq = dir_feb.join("report.pdf");
+        fs::write(&p_jan_eq, b"AAAA1111").unwrap();
+        fs::write(&p_feb_eq, b"BBBB2222").unwrap();
+        let store = MediaStore::scan(&base);
+        assert!(matches!(
+            store.match_file("report.pdf", Some(8), None, None),
+            FileMatchResult::Ambiguous(_)
+        ));
+        // 2026-02-15 12:00:00 UTC -> 1771156800000 ms
+        assert_eq!(
+            store.match_file("report.pdf", Some(8), None, Some(1_771_156_800_000)),
+            FileMatchResult::Verified(p_feb_eq)
+        );
+        assert_eq!(
+            store.match_file("missing.pdf", None, None, None),
+            FileMatchResult::Missing
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

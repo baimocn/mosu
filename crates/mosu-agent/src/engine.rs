@@ -128,6 +128,13 @@ pub struct LlmCompletionResponse {
     pub completion_tokens: u64,
 }
 
+/// Incremental token delta emitted while streaming an LLM response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LlmStreamDelta {
+    Text(String),
+    Reasoning(String),
+}
+
 /// Async, mockable LLM backend trait for `mosu-agent`.
 #[async_trait]
 pub trait AgentLlm: Send + Sync {
@@ -144,6 +151,27 @@ pub trait AgentLlm: Send + Sync {
         _delta_tx: Option<mpsc::UnboundedSender<String>>,
     ) -> Result<LlmCompletionResponse> {
         self.complete(request).await
+    }
+
+    /// Streams both text and reasoning deltas while remaining backward-compatible with
+    /// implementations that only override [`Self::complete`] or [`Self::complete_stream`].
+    async fn complete_stream_events(
+        &self,
+        request: LlmCompletionRequest,
+        event_tx: Option<mpsc::UnboundedSender<LlmStreamDelta>>,
+    ) -> Result<LlmCompletionResponse> {
+        let Some(event_tx) = event_tx else {
+            return self.complete_stream(request, None).await;
+        };
+        let (text_tx, mut text_rx) = mpsc::unbounded_channel();
+        let forward = tokio::spawn(async move {
+            while let Some(delta) = text_rx.recv().await {
+                let _ = event_tx.send(LlmStreamDelta::Text(delta));
+            }
+        });
+        let result = self.complete_stream(request, Some(text_tx)).await;
+        let _ = forward.await;
+        result
     }
 }
 
@@ -195,6 +223,27 @@ impl AgentLlm for OpenAiAgentLlm {
         request: LlmCompletionRequest,
         delta_tx: Option<mpsc::UnboundedSender<String>>,
     ) -> Result<LlmCompletionResponse> {
+        let Some(delta_tx) = delta_tx else {
+            return self.complete_stream_events(request, None).await;
+        };
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let forward = tokio::spawn(async move {
+            while let Some(delta) = ev_rx.recv().await {
+                if let LlmStreamDelta::Text(text) = delta {
+                    let _ = delta_tx.send(text);
+                }
+            }
+        });
+        let result = self.complete_stream_events(request, Some(ev_tx)).await;
+        let _ = forward.await;
+        result
+    }
+
+    async fn complete_stream_events(
+        &self,
+        request: LlmCompletionRequest,
+        event_tx: Option<mpsc::UnboundedSender<LlmStreamDelta>>,
+    ) -> Result<LlmCompletionResponse> {
         let model = if request.model.trim().is_empty() {
             self.model.clone()
         } else {
@@ -243,12 +292,16 @@ impl AgentLlm for OpenAiAgentLlm {
             temperature: request.temperature,
             max_tokens: Some(4096),
         };
-        let response = if let Some(delta_tx) = delta_tx {
+        let response = if let Some(event_tx) = event_tx {
             client
-                .stream(request, move |event| {
-                    if let mosu_ai::StreamEvent::TextDelta(delta) = event {
-                        let _ = delta_tx.send(delta);
+                .stream(request, move |event| match event {
+                    mosu_ai::StreamEvent::TextDelta(delta) => {
+                        let _ = event_tx.send(LlmStreamDelta::Text(delta));
                     }
+                    mosu_ai::StreamEvent::ReasoningDelta(delta) => {
+                        let _ = event_tx.send(LlmStreamDelta::Reasoning(delta));
+                    }
+                    _ => {}
                 })
                 .await
         } else {
@@ -390,11 +443,18 @@ impl AgentEngine {
         let stage = stage.to_string();
         let forward = tokio::spawn(async move {
             while let Some(delta) = delta_rx.recv().await {
-                let _ = events_tx.send(AgentEvent::TextDelta {
-                    run_id: run_id.clone(),
-                    stage: stage.clone(),
-                    delta,
-                });
+                let event = match delta {
+                    LlmStreamDelta::Text(delta) => AgentEvent::TextDelta {
+                        run_id: run_id.clone(),
+                        stage: stage.clone(),
+                        delta,
+                    },
+                    LlmStreamDelta::Reasoning(delta) => AgentEvent::ReasoningDelta {
+                        run_id: run_id.clone(),
+                        delta,
+                    },
+                };
+                let _ = events_tx.send(event);
             }
         });
         let result = if let Some(cancellation) = cancellation {
@@ -406,10 +466,10 @@ impl AgentEngine {
             tokio::select! {
                 biased;
                 _ = wait_for_cancellation => None,
-                result = llm.complete_stream(request, Some(delta_tx)) => Some(result?),
+                result = llm.complete_stream_events(request, Some(delta_tx)) => Some(result?),
             }
         } else {
-            Some(llm.complete_stream(request, Some(delta_tx)).await?)
+            Some(llm.complete_stream_events(request, Some(delta_tx)).await?)
         };
         let _ = forward.await;
         Ok(result)
@@ -739,6 +799,60 @@ impl AgentEngine {
 
             if status != RunStatus::Completed {
                 break;
+            }
+        }
+
+        // If the collector exhausted `max_steps` while still issuing tool calls and
+        // never produced a final text answer, request one final tool-free synthesis
+        // turn from the already-gathered evidence rather than returning a blank answer.
+        if status == RunStatus::Completed && raw_answer.trim().is_empty() && !evidence.is_empty() {
+            messages.push(LlmMessage::user(
+                "已达到本轮最大工具调用步数。请停止继续调用工具，直接基于上方已经获取的证据给出简洁、准确的最终回答，并标注无法核实的部分。",
+            ));
+            if self
+                .enforce_request_budget(
+                    &mut messages,
+                    &[],
+                    &run_id,
+                    context_window,
+                    opts.context_budget.output_reserve_tokens,
+                    &mut context_notices,
+                )
+                .is_ok()
+            {
+                match self
+                    .complete_with_deltas(
+                        self.collect_llm.clone(),
+                        LlmCompletionRequest {
+                            model: routing.collect.model.clone(),
+                            messages: messages.clone(),
+                            tools: Vec::new(),
+                            temperature: opts.temperature,
+                        },
+                        &run_id,
+                        "collect",
+                        Some(&cancel),
+                    )
+                    .await
+                {
+                    Ok(Some(final_resp)) => raw_answer = final_resp.content,
+                    Ok(None) => {
+                        status = RunStatus::Cancelled;
+                        error_msg = Some("任务已由用户取消".to_string());
+                        self.emit(AgentEvent::RunCancelled {
+                            run_id: run_id.clone(),
+                            reason: "cancelled during final synthesis step".to_string(),
+                        });
+                    }
+                    Err(err) => {
+                        status = RunStatus::Failed;
+                        error_msg = Some(err.to_string());
+                        self.emit(AgentEvent::RunFailed {
+                            run_id: run_id.clone(),
+                            error: err.to_string(),
+                        });
+                    }
+                }
             }
         }
 

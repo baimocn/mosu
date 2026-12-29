@@ -868,12 +868,31 @@ fn parse_appmsg(xml: &str, pinfo: &PackedInfo, sender_prefix: Option<String>) ->
         };
     }
 
-    // Type 6: File attachment
-    if app_type == 6 {
-        let filename = xml_tag_text(app_section, "filename")
-            .filter(|s| !s.is_empty())
+    // Type 6 / 74 (in-flight file) or appattach-backed document/courseware attachment.
+    let fileext = xml_tag_text(app_section, "fileext")
+        .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let has_appattach_file = app_section.contains("<appattach>")
+        && !matches!(app_type, 4 | 5 | 19 | 33 | 36 | 51 | 57 | 63 | 2000 | 2001)
+        && (fileext.is_some()
+            || xml_tag_text(app_section, "totallen")
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .is_some_and(|n| n > 0)
+            || title.as_deref().is_some_and(looks_like_attachment_filename));
+
+    if app_type == 6 || app_type == 74 || has_appattach_file {
+        let mut filename = xml_tag_text(app_section, "filename")
+            .filter(|s| !s.trim().is_empty())
             .or_else(|| title.clone())
             .unwrap_or_else(|| "未知文件".to_string());
+        if let Some(ext) = fileext.as_deref()
+            && filename != "未知文件"
+            && !filename.to_ascii_lowercase().ends_with(&format!(".{ext}"))
+            && !looks_like_attachment_filename(&filename)
+        {
+            filename.push('.');
+            filename.push_str(ext);
+        }
         let size_bytes =
             xml_tag_text(app_section, "totallen").and_then(|s| s.trim().parse::<u64>().ok());
         let md5 = pinfo
@@ -908,7 +927,25 @@ fn parse_appmsg(xml: &str, pinfo: &PackedInfo, sender_prefix: Option<String>) ->
         };
     }
 
-    // Links, mini-programs, red packets, transfers, channels, etc.
+    // Type 5: Web link / shared article / online doc link
+    if app_type == 5 {
+        let url = xml_tag_text(app_section, "url")
+            .map(|s| s.trim().to_string())
+            .filter(|u| u.starts_with("http://") || u.starts_with("https://"));
+        let summary = summarize_appmsg(app_section, 0);
+        let text = match url {
+            Some(u) if !summary.contains(&u) => format!("{summary}\n{u}"),
+            _ => summary,
+        };
+        return ParsedMessage {
+            kind: MessageKind::Text,
+            text,
+            media: None,
+            sender_prefix,
+        };
+    }
+
+    // Mini-programs, red packets, transfers, channels, etc.
     let text = summarize_appmsg(app_section, 0);
     ParsedMessage {
         kind: MessageKind::Text,
@@ -916,6 +953,15 @@ fn parse_appmsg(xml: &str, pinfo: &PackedInfo, sender_prefix: Option<String>) ->
         media: None,
         sender_prefix,
     }
+}
+
+fn looks_like_attachment_filename(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    const EXTS: &[&str] = &[
+        ".pdf", ".ppt", ".pptx", ".doc", ".docx", ".xls", ".xlsx", ".csv", ".zip", ".rar", ".7z",
+        ".tar", ".gz", ".epub", ".md", ".txt", ".key", ".pages", ".numbers", ".apk", ".dmg",
+    ];
+    EXTS.iter().any(|ext| lower.ends_with(ext))
 }
 
 #[cfg(test)]
@@ -1089,6 +1135,34 @@ mod tests {
         let (kind, text, media) = parse_message(i64::from(T_SYS), sys_xml.as_bytes(), None);
         assert_eq!(kind, MessageKind::System);
         assert_eq!(text, "\"Alice\" 撤回了一条消息");
+        assert!(media.is_none());
+    }
+
+    #[test]
+    fn courseware_subtypes_and_links_are_classified_cleanly() {
+        // Subtype 74 (in-flight / sending file) with fileext but no extension in title
+        let inflight_xml = r#"<msg><appmsg><title>第三章课件</title><type>74</type><appattach><totallen>512000</totallen><fileext>pptx</fileext></appattach></appmsg></msg>"#;
+        let (kind, text, media) = parse_message(i64::from(T_APPMSG), inflight_xml.as_bytes(), None);
+        assert_eq!(kind, MessageKind::File);
+        assert_eq!(text, "[文件] 第三章课件.pptx");
+        let m = media.expect("file media");
+        assert_eq!(m.local_path.as_deref(), Some("第三章课件.pptx"));
+        assert_eq!(m.size_bytes, Some(512_000));
+
+        // Non-6 subtype carrying <appattach> courseware pdf
+        let courseware_xml = r#"<msg><appmsg><title>操作系统复习.pdf</title><type>0</type><appattach><totallen>10240</totallen><fileext>pdf</fileext></appattach></appmsg></msg>"#;
+        let (kind, text, media) =
+            parse_message(i64::from(T_APPMSG), courseware_xml.as_bytes(), None);
+        assert_eq!(kind, MessageKind::File);
+        assert_eq!(text, "[文件] 操作系统复习.pdf");
+        assert!(media.is_some());
+
+        // Type 5 link preserves URL
+        let link_xml = r#"<msg><appmsg><title>课程资料共享</title><type>5</type><url>https://example.edu/slides</url></appmsg></msg>"#;
+        let (kind, text, media) = parse_message(i64::from(T_APPMSG), link_xml.as_bytes(), None);
+        assert_eq!(kind, MessageKind::Text);
+        assert!(text.contains("[链接] 课程资料共享"));
+        assert!(text.contains("https://example.edu/slides"));
         assert!(media.is_none());
     }
 }

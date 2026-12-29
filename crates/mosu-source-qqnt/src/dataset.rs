@@ -7,7 +7,6 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::SystemTime;
 
 use mosu_model::{
     Account, ChatDataSource, Contact, MediaKind, MediaRef, MediaResolver, Message, MessageKind,
@@ -18,7 +17,7 @@ use rusqlite::{Connection, OpenFlags, Row, params_from_iter};
 use serde::{Deserialize, Serialize};
 
 use crate::locate::{
-    DEFAULT_ALLOW_MISMATCH, LoginAccount, find_login_db_for_account, login_accounts, unlock,
+    DEFAULT_ALLOW_MISMATCH, LoginAccount, find_login_db_for_account, login_accounts, unlock_cached,
 };
 use crate::protobuf::parse_message_blob;
 use crate::wrapper::{is_qqnt, sniff};
@@ -171,7 +170,7 @@ fn decrypt_sibling_plain(
         .and_then(|s| s.to_str())
         .unwrap_or("qqnt");
     let cached = cache_dir.join(format!("{stem}_{}_plain.db", &header.salt_hex()[..8]));
-    unlock(db_path, key, &cached, allow_mismatch)?;
+    unlock_cached(db_path, key, &cached, allow_mismatch)?;
     Ok(Some(cached))
 }
 
@@ -186,12 +185,9 @@ fn load_external_metadata(
     let mut metadata = ExternalMetadata::default();
 
     let profile_path = account_db_dir.join("profile_info.db");
-    if let Some(plain) = decrypt_sibling_plain(
-        &profile_path,
-        key,
-        cache_dir,
-        config.allow_mismatch,
-    )? {
+    if let Some(plain) =
+        decrypt_sibling_plain(&profile_path, key, cache_dir, config.allow_mismatch)?
+    {
         let conn = Connection::open_with_flags(
             &plain,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -236,12 +232,8 @@ fn load_external_metadata(
     }
 
     let group_path = account_db_dir.join("group_info.db");
-    if let Some(plain) = decrypt_sibling_plain(
-        &group_path,
-        key,
-        cache_dir,
-        config.allow_mismatch,
-    )? {
+    if let Some(plain) = decrypt_sibling_plain(&group_path, key, cache_dir, config.allow_mismatch)?
+    {
         let conn = Connection::open_with_flags(
             &plain,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -300,9 +292,7 @@ fn load_external_metadata(
                 } else {
                     continue;
                 };
-                metadata
-                    .group_member_names
-                    .insert((group_id, uid), display);
+                metadata.group_member_names.insert((group_id, uid), display);
             }
         }
     }
@@ -391,10 +381,9 @@ fn summarize_json_content(content: &str) -> Option<String> {
     let trimmed = content.trim();
     let looks_like_json_object = trimmed.starts_with('{')
         || (trimmed.starts_with('[')
-            && trimmed
-                .get(1..)
-                .map(str::trim_start)
-                .is_some_and(|rest| rest.starts_with('{') || rest.starts_with('[') || rest.starts_with('"')));
+            && trimmed.get(1..).map(str::trim_start).is_some_and(|rest| {
+                rest.starts_with('{') || rest.starts_with('[') || rest.starts_with('"')
+            }));
     if !looks_like_json_object {
         return None;
     }
@@ -427,9 +416,9 @@ fn sanitize_emoticon_content(content: &str) -> String {
                 && *line != "nt_1"
                 && !line.chars().all(|ch| ch.is_ascii_digit())
                 && !(line.len() >= 24
-                    && line
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'_' | b'-' | b'=')))
+                    && line.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'_' | b'-' | b'=')
+                    }))
         })
         .collect::<Vec<_>>();
     if lines.is_empty() {
@@ -619,16 +608,6 @@ pub struct QqNtDataSource {
     media_index: Mutex<Option<HashMap<String, PathBuf>>>,
 }
 
-fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
-    let mut os = path.as_os_str().to_os_string();
-    os.push(suffix);
-    PathBuf::from(os)
-}
-
-fn source_modified_at(path: &Path) -> Option<SystemTime> {
-    fs::metadata(path).ok().and_then(|meta| meta.modified().ok())
-}
-
 fn default_cache_dir() -> PathBuf {
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
@@ -675,10 +654,7 @@ impl QqNtDataSource {
             config.media_root = Some(account_root.join("nt_data"));
         }
 
-        let cache_dir = config
-            .cache_dir
-            .clone()
-            .unwrap_or_else(default_cache_dir);
+        let cache_dir = config.cache_dir.clone().unwrap_or_else(default_cache_dir);
         let cache_existed = cache_dir.exists();
         fs::create_dir_all(&cache_dir)?;
         #[cfg(unix)]
@@ -703,35 +679,10 @@ impl QqNtDataSource {
             let salt_prefix = &header.salt_hex()[..8];
             let cached = cache_dir.join(format!("{stem}_{salt_prefix}_plain.db"));
 
-            // Always verify the caller-provided key. A stale plaintext cache
-            // must never make a wrong key look successful.
-            let report = crate::locate::verify(&config.db_path, key)?;
-            if !report.valid {
-                return Err(MosuError::Crypto(
-                    report
-                        .error
-                        .unwrap_or_else(|| "QQ NT 数据库密钥校验失败".to_owned()),
-                ));
-            }
-
-            let db_mtime = source_modified_at(&config.db_path);
-            let wal_mtime = source_modified_at(&sidecar_path(&config.db_path, "-wal"));
-            let cached_mtime = source_modified_at(&cached);
-            let source_mtime = match (db_mtime, wal_mtime) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (Some(a), None) => Some(a),
-                (None, Some(b)) => Some(b),
-                (None, None) => None,
-            };
-            let needs_unlock = match (source_mtime, cached_mtime) {
-                (Some(src_t), Some(dst_t)) => src_t > dst_t,
-                (Some(_), None) => true,
-                _ => !cached.exists(),
-            };
-
-            if needs_unlock {
-                unlock(&config.db_path, key, &cached, config.allow_mismatch)?;
-            }
+            // Incremental two-layer unlock: verifies key immediately, hits 0ms cache when
+            // unchanged, COW-clones + replays only -wal when only WAL moved, and page-MAC diffs
+            // when the main .db was checkpointed.
+            unlock_cached(&config.db_path, key, &cached, config.allow_mismatch)?;
             cached
         } else {
             config.db_path.clone()
@@ -874,18 +825,16 @@ impl QqNtDataSource {
         session_keys: &[String],
         query: &MessageQuery,
     ) -> Result<Vec<Message>> {
-        let session_col = tbl.session_col.as_deref().ok_or_else(|| {
-            MosuError::Database(format!("消息表 {} 缺少会话 ID 列", tbl.table))
-        })?;
+        let session_col = tbl
+            .session_col
+            .as_deref()
+            .ok_or_else(|| MosuError::Database(format!("消息表 {} 缺少会话 ID 列", tbl.table)))?;
         let mut where_parts = Vec::new();
         let mut params = Vec::new();
 
         if let (Some(key_col), false) = (tbl.session_key_col.as_deref(), session_keys.is_empty()) {
             let placeholders = vec!["?"; session_keys.len()].join(", ");
-            where_parts.push(format!(
-                "{} IN ({placeholders})",
-                quote_ident(key_col)
-            ));
+            where_parts.push(format!("{} IN ({placeholders})", quote_ident(key_col)));
             for key in session_keys {
                 params.push(Value::Text(key.clone()));
             }
@@ -942,17 +891,18 @@ impl QqNtDataSource {
             params.push(Value::Integer(usize_to_i64(query.offset)));
         }
 
-        let mut stmt = conn.prepare(&sql).map_err(|e| {
-            MosuError::Database(format!("定向查询消息表 {} 失败: {e}", tbl.table))
-        })?;
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| MosuError::Database(format!("定向查询消息表 {} 失败: {e}", tbl.table)))?;
         let mut rows = stmt
             .query(params_from_iter(params.iter()))
             .map_err(|e| MosuError::Database(format!("执行定向消息查询失败: {e}")))?;
         let mut out = Vec::new();
         let mut seq = 0u64;
-        while let Some(row) = rows.next().map_err(|e| {
-            MosuError::Database(format!("遍历定向消息查询失败: {e}"))
-        })? {
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| MosuError::Database(format!("遍历定向消息查询失败: {e}")))?
+        {
             seq += 1;
             let message = message_from_row(
                 row,
@@ -1038,7 +988,9 @@ impl QqNtDataSource {
             });
         }
 
-        Err(MosuError::NotFound("未找到对应的 QQ NT 媒体文件".to_owned()))
+        Err(MosuError::NotFound(
+            "未找到对应的 QQ NT 媒体文件".to_owned(),
+        ))
     }
 }
 
@@ -1335,9 +1287,9 @@ impl ChatDataSource for QqNtDataSource {
                     quote_ident(session_col),
                     quote_ident(session_col)
                 );
-                let mut stmt = conn.prepare(&sql).map_err(|e| {
-                    MosuError::Database(format!("读取群会话列表失败: {e}"))
-                })?;
+                let mut stmt = conn
+                    .prepare(&sql)
+                    .map_err(|e| MosuError::Database(format!("读取群会话列表失败: {e}")))?;
                 let session_ids = stmt
                     .query_map([], |row| row.get::<_, String>(0))
                     .map_err(|e| MosuError::Database(format!("查询群会话失败: {e}")))?;
@@ -1402,12 +1354,7 @@ impl ChatDataSource for QqNtDataSource {
             if indexed_tables.len() == 1 {
                 let (tbl, keys) = &indexed_tables[0];
                 return self.read_messages_for_indexed_session(
-                    &conn,
-                    tbl,
-                    &contacts,
-                    session_id,
-                    keys,
-                    query,
+                    &conn, tbl, &contacts, session_id, keys, query,
                 );
             }
         }
@@ -1456,26 +1403,25 @@ impl ChatDataSource for QqNtDataSource {
     }
 
     fn account(&self) -> Result<Option<Account>> {
-        let uid = self
-            .config
-            .self_uid
-            .clone()
-            .or_else(|| self.login_account.as_ref().map(|account| account.uid.clone()));
+        let uid = self.config.self_uid.clone().or_else(|| {
+            self.login_account
+                .as_ref()
+                .map(|account| account.uid.clone())
+        });
         let Some(uid) = uid else {
             return Ok(None);
         };
         let conn = self.lock_conn()?;
         let contacts = self.load_profile_map(&conn)?;
-        let login = self.login_account.as_ref().filter(|account| account.uid == uid);
+        let login = self
+            .login_account
+            .as_ref()
+            .filter(|account| account.uid == uid);
         let display_name = login
             .map(|account| account.nick.trim())
             .filter(|nick| !nick.is_empty())
             .map(str::to_owned)
-            .or_else(|| {
-                contacts
-                    .get(&uid)
-                    .map(|c| c.display_name().to_owned())
-            })
+            .or_else(|| contacts.get(&uid).map(|c| c.display_name().to_owned()))
             .unwrap_or_else(|| uid.clone());
         let alias = login
             .map(|account| account.uin.trim())
@@ -1635,13 +1581,7 @@ fn probe_message_table(
         session_key_col: pick_col(&cols, &["40027", "session_key"]),
         sender_uid_col: pick_col(
             &cols,
-            &[
-                "40020",
-                "sender_uid",
-                "sender_id",
-                "sender",
-                "from_uid",
-            ],
+            &["40020", "sender_uid", "sender_id", "sender", "from_uid"],
         ),
         sender_uin_col: pick_col(&cols, &["40033", "sender_uin"]),
         sender_name_col: pick_col(&cols, sender_name_candidates),
@@ -1801,7 +1741,10 @@ fn col_to_bool(row: &Row<'_>, idx: usize) -> bool {
     }
 }
 
-fn extract_content_col(row: &Row<'_>, idx: usize) -> (String, Option<MediaRef>, Option<MessageKind>) {
+fn extract_content_col(
+    row: &Row<'_>,
+    idx: usize,
+) -> (String, Option<MediaRef>, Option<MessageKind>) {
     match row.get_ref(idx).ok() {
         Some(ValueRef::Blob(bytes)) => {
             let parsed = parse_message_blob(bytes);

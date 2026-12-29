@@ -142,10 +142,7 @@ impl StyleChecker {
             ));
         }
 
-        let exclaim_count = trimmed
-            .chars()
-            .filter(|&c| c == '!' || c == '！')
-            .count();
+        let exclaim_count = trimmed.chars().filter(|&c| c == '!' || c == '！').count();
         if exclaim_count > self.max_exclamations {
             violations.push(format!(
                 "感叹号过多（{exclaim_count} 个 > {} 个），少用或不用感叹号",

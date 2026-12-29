@@ -24,11 +24,10 @@ pub use dispatch::{
 };
 pub use ilink::{
     BOT_AGENT, CHANNEL_VERSION, DEFAULT_ILINK_BASE_URL, DEFAULT_ILINK_CDN_BASE_URL,
-    DEFAULT_LONG_POLL_TIMEOUT_SECS,
-    HeartbeatPayload, HttpILinkTransport, ILINK_APP_ID, ILinkChannel, ILinkConfig,
-    ILinkCursorState, ILinkInboundMessage, ILinkTransport, ILinkUpdates, PollReport,
-    SentReplyRecord, encode_client_version, extract_text_from_raw, is_alive, load_cursor_state,
-    save_cursor_state, write_heartbeat,
+    DEFAULT_LONG_POLL_TIMEOUT_SECS, HeartbeatPayload, HttpILinkTransport, ILINK_APP_ID,
+    ILinkChannel, ILinkConfig, ILinkCursorState, ILinkInboundMessage, ILinkTransport, ILinkUpdates,
+    PollReport, SentReplyRecord, encode_client_version, extract_text_from_raw, is_alive,
+    load_cursor_state, save_cursor_state, write_heartbeat,
 };
 pub use journal::{
     DEFAULT_MAX_EVENTS, DispatchEvent, DispatchEventKind, DispatchJournal, DispatchSubscription,
@@ -193,7 +192,10 @@ mod tests {
         let mut reloaded = ILinkChannel::new(config.clone(), transport.clone()).expect("reload");
         assert_eq!(reloaded.cursor(), "cursor_v2");
         assert_eq!(
-            reloaded.context_tokens().get("wx_user_001").map(String::as_str),
+            reloaded
+                .context_tokens()
+                .get("wx_user_001")
+                .map(String::as_str),
             Some("ctx_abc_123")
         );
 
@@ -259,7 +261,8 @@ mod tests {
                 bytes.extend_from_slice(&buffer[..read]);
                 if let Some(end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
                     let header_end = end + 4;
-                    let headers = String::from_utf8_lossy(&bytes[..header_end]).to_ascii_lowercase();
+                    let headers =
+                        String::from_utf8_lossy(&bytes[..header_end]).to_ascii_lowercase();
                     let length = headers
                         .lines()
                         .find_map(|line| line.strip_prefix("content-length:"))
@@ -285,7 +288,8 @@ mod tests {
                     let body = r#"{"upload_param":"upload-param"}"#;
                     let response = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(), body
+                        body.len(),
+                        body
                     );
                     socket.write_all(response.as_bytes()).await.unwrap();
                 } else if path.contains("/c2c/upload") {
@@ -295,7 +299,8 @@ mod tests {
                     let body = "{}";
                     let response = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(), body
+                        body.len(),
+                        body
                     );
                     socket.write_all(response.as_bytes()).await.unwrap();
                 }
@@ -367,7 +372,10 @@ mod tests {
         assert!(!ev1.text.contains("tok_live_987654321"));
         assert!(!ev1.text.contains("sk-ant-abcdef123456"));
         assert_eq!(
-            ev1.data.as_ref().and_then(|v| v.get("api_key")).and_then(Value::as_str),
+            ev1.data
+                .as_ref()
+                .and_then(|v| v.get("api_key"))
+                .and_then(Value::as_str),
             Some(REDACTED)
         );
 

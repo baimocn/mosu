@@ -159,7 +159,9 @@ impl Persona {
         out.push_str(&format!("【角色：{}（{}）】\n", self.name, self.id));
         out.push_str(&self.system_prompt);
         if corpus_size > 0 {
-            out.push_str(&format!("\n（当前已加载 {corpus_size} 条个人风格语料样本）"));
+            out.push_str(&format!(
+                "\n（当前已加载 {corpus_size} 条个人风格语料样本）"
+            ));
         }
         if !self.style_rules.is_empty() {
             out.push_str("\n\n【必须遵守的风格规则】");

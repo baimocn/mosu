@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>墨溯 Mosu</title>
+    <style>
+      html, body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: #F4F2EA;
+      }
+      @media (prefers-color-scheme: dark) {
+        html, body { background: #0E1613; }
+        #mosu-boot-curtain { background: radial-gradient(circle at 30% 78%, rgba(34, 92, 72, 0.28), transparent 56%), #0E1613; color: #EAF3ED; }
+      }
+      #mosu-boot-curtain {
+        position: fixed;
+        inset: 0;
+        z-index: 9999;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 18px;
+        background: radial-gradient(circle at 26% 80%, rgba(28, 92, 70, 0.14), transparent 56%), #F4F2EA;
+        color: #14231D;
+        font-family: "Noto Serif CJK SC", "Songti SC", Georgia, serif;
+        transition: opacity 280ms ease;
+      }
+      #mosu-boot-curtain img {
+        width: 84px;
+        height: 84px;
+        border-radius: 20px;
+        box-shadow: 0 14px 36px rgba(16, 43, 34, 0.16);
+      }
+      #mosu-boot-curtain .title {
+        font-size: 22px;
+        font-weight: 600;
+        letter-spacing: 0.22em;
+        padding-left: 0.22em;
+      }
+    </style>
+  </head>
+  <body class="antialiased selection:bg-[#087A50]/20 selection:text-[#14231D]">
+    <div id="mosu-boot-curtain" aria-hidden="true">
+      <img src="/mosu-128.png" alt="墨溯" />
+      <div class="title">墨溯</div>
+    </div>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

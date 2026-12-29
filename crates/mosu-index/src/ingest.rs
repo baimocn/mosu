@@ -3,8 +3,8 @@
 use std::path::{Path, PathBuf};
 
 use mosu_model::{
-    ChatDataSource, Contact, MediaRef, Message, MessageKind, MessageQuery, Moment, MosuError,
-    Result, SearchHit, SearchQuery, SearchResult, Session, SessionKind, SourceKind,
+    ChatDataSource, Contact, MediaRef, Message, MessageKind, MessageQuery, Moment, MomentComment,
+    MosuError, Result, SearchHit, SearchQuery, SearchResult, Session, SessionKind, SourceKind,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params_from_iter, types::Value};
 use serde::{Deserialize, Serialize};
@@ -35,6 +35,32 @@ pub struct IngestStats {
     pub since_ts_ms: Option<i64>,
     /// Maximum message timestamp (ms) observed during this ingest pass, if any.
     pub max_ts_ms: Option<i64>,
+}
+
+/// Per-platform synchronization freshness and failure status.
+///
+/// Clearly separates `last_success_at_ms` (wall-clock sync time), `newest_message_ts_ms`
+/// (latest message timestamp stored in the index), and `last_error` (most recent failure).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceFreshness {
+    pub source: SourceKind,
+    pub message_count: u64,
+    pub session_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub newest_message_ts_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_attempt_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_success_at_ms: Option<i64>,
+    /// `"ok"`, `"failed"`, `"never"`, or `"unknown"` (pre-metadata readonly archive).
+    pub last_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    pub last_messages_synced: u64,
+    pub last_sessions_synced: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_newest_msg_ms: Option<i64>,
+    pub is_full_sync: bool,
 }
 
 /// Unified cross-platform SQLite index store with FTS5 full-text search.
@@ -127,23 +153,40 @@ impl IndexStore {
         let sessions = source.list_sessions()?;
 
         let mut messages = Vec::new();
-        if sessions.is_empty() {
+        // Fast incremental path for QQ NT: query c2c + group tables directly by timestamp
+        // in 2 SQL queries instead of looping over 290+ sessions.
+        let use_direct_scan =
+            sessions.is_empty() || (since_ts_ms.is_some() && source_kind == SourceKind::QqNt);
+        if use_direct_scan {
             let mut msg_offset = 0usize;
+            let page_size = if since_ts_ms.is_some() {
+                10_000
+            } else {
+                INGEST_BATCH_SIZE
+            };
             loop {
                 let query = MessageQuery::default()
                     .with_source(source_kind)
                     .with_time_range(since_ts_ms, None)
-                    .with_pagination(INGEST_BATCH_SIZE, msg_offset);
+                    .with_pagination(page_size, msg_offset);
                 let batch = source.query_messages(&query)?;
                 let batch_len = batch.len();
                 messages.extend(batch);
-                if batch_len < INGEST_BATCH_SIZE {
+                if batch_len < page_size {
                     break;
                 }
                 msg_offset += batch_len;
             }
         } else {
+            // Skip completely untouched historical sessions during incremental sync
+            // (with a generous 60-second safety margin to tolerate clock skew).
+            let safety_cutoff = since_ts_ms.map(|ts| ts.saturating_sub(60_000));
             for sess in &sessions {
+                if let (Some(cutoff), Some(last_ts)) = (safety_cutoff, sess.last_message_ts_ms)
+                    && last_ts < cutoff
+                {
+                    continue;
+                }
                 let mut msg_offset = 0usize;
                 loop {
                     let mut query = MessageQuery::default()
@@ -181,6 +224,32 @@ impl IndexStore {
         let (messages_upserted, max_ts_ms) = upsert_messages_tx(&tx, &messages)?;
         let moments_upserted = upsert_moments_tx(&tx, &moments)?;
 
+        let now_ms = current_unix_ms();
+        tx.execute(
+            "INSERT INTO sync_metadata (
+                source, last_attempt_at_ms, last_success_at_ms, last_status, last_error,
+                last_messages_synced, last_sessions_synced, last_newest_msg_ms, is_full_sync
+             ) VALUES (?1, ?2, ?2, 'ok', NULL, ?3, ?4, ?5, ?6)
+             ON CONFLICT(source) DO UPDATE SET
+                last_attempt_at_ms = excluded.last_attempt_at_ms,
+                last_success_at_ms = excluded.last_success_at_ms,
+                last_status = 'ok',
+                last_error = NULL,
+                last_messages_synced = excluded.last_messages_synced,
+                last_sessions_synced = excluded.last_sessions_synced,
+                last_newest_msg_ms = COALESCE(excluded.last_newest_msg_ms, sync_metadata.last_newest_msg_ms),
+                is_full_sync = excluded.is_full_sync",
+            rusqlite::params![
+                source_kind.as_str(),
+                now_ms,
+                usize_to_i64(messages_upserted),
+                usize_to_i64(sessions_upserted),
+                max_ts_ms,
+                i64::from(since_ts_ms.is_none()),
+            ],
+        )
+        .map_err(db_err)?;
+
         tx.commit().map_err(db_err)?;
 
         Ok(IngestStats {
@@ -192,6 +261,216 @@ impl IndexStore {
             since_ts_ms,
             max_ts_ms,
         })
+    }
+
+    /// Records a synchronization failure for `source` without clobbering `last_success_at_ms`
+    /// or touching the other platform's metadata.
+    pub fn record_sync_failure(&self, source: SourceKind, error: &str) -> Result<()> {
+        let now_ms = current_unix_ms();
+        self.conn
+            .execute(
+                "INSERT INTO sync_metadata (
+                    source, last_attempt_at_ms, last_success_at_ms, last_status, last_error,
+                    last_messages_synced, last_sessions_synced, last_newest_msg_ms, is_full_sync
+                 ) VALUES (?1, ?2, NULL, 'failed', ?3, 0, 0, NULL, 0)
+                 ON CONFLICT(source) DO UPDATE SET
+                    last_attempt_at_ms = excluded.last_attempt_at_ms,
+                    last_status = 'failed',
+                    last_error = excluded.last_error",
+                rusqlite::params![source.as_str(), now_ms, error],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Returns per-platform synchronization freshness for both WeChat and QQ NT.
+    ///
+    /// Safe to call on strict read-only connections and pre-`sync_metadata` archives.
+    pub fn source_freshness(&self) -> Result<Vec<SourceFreshness>> {
+        let has_meta_table: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='sync_metadata')",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|v| v != 0)
+            .unwrap_or(false);
+
+        let mut out = Vec::with_capacity(2);
+        for source in [SourceKind::WeChat, SourceKind::QqNt] {
+            let (msg_count, newest_ms): (i64, Option<i64>) = self
+                .conn
+                .query_row(
+                    "SELECT COUNT(*), MAX(timestamp_ms) FROM unified_messages WHERE source = ?1",
+                    [source.as_str()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .map_err(db_err)?;
+            let sess_count: i64 = self
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM unified_sessions WHERE source = ?1",
+                    [source.as_str()],
+                    |row| row.get(0),
+                )
+                .map_err(db_err)?;
+
+            let meta_row = if has_meta_table {
+                self.conn
+                    .query_row(
+                        "SELECT last_attempt_at_ms, last_success_at_ms, last_status, last_error,
+                                last_messages_synced, last_sessions_synced, last_newest_msg_ms, is_full_sync
+                         FROM sync_metadata WHERE source = ?1",
+                        [source.as_str()],
+                        |row| {
+                            Ok((
+                                row.get::<_, Option<i64>>(0)?,
+                                row.get::<_, Option<i64>>(1)?,
+                                row.get::<_, String>(2)?,
+                                row.get::<_, Option<String>>(3)?,
+                                row.get::<_, i64>(4)?,
+                                row.get::<_, i64>(5)?,
+                                row.get::<_, Option<i64>>(6)?,
+                                row.get::<_, i64>(7)? != 0,
+                            ))
+                        },
+                    )
+                    .optional()
+                    .map_err(db_err)?
+            } else {
+                None
+            };
+
+            let (
+                last_attempt_at_ms,
+                last_success_at_ms,
+                last_status,
+                last_error,
+                last_messages_synced,
+                last_sessions_synced,
+                last_newest_msg_ms,
+                is_full_sync,
+            ) = match meta_row {
+                Some(row) => (
+                    row.0,
+                    row.1,
+                    row.2,
+                    row.3,
+                    row.4.max(0) as u64,
+                    row.5.max(0) as u64,
+                    row.6,
+                    row.7,
+                ),
+                None => (
+                    None,
+                    None,
+                    if msg_count > 0 && !has_meta_table {
+                        "unknown".to_string()
+                    } else if msg_count > 0 {
+                        "untracked".to_string()
+                    } else {
+                        "never".to_string()
+                    },
+                    None,
+                    0,
+                    0,
+                    None,
+                    false,
+                ),
+            };
+
+            out.push(SourceFreshness {
+                source,
+                message_count: msg_count.max(0) as u64,
+                session_count: sess_count.max(0) as u64,
+                newest_message_ts_ms: newest_ms,
+                last_attempt_at_ms,
+                last_success_at_ms,
+                last_status,
+                last_error,
+                last_messages_synced,
+                last_sessions_synced,
+                last_newest_msg_ms,
+                is_full_sync,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Queries attachment-relevant messages (files, images, videos, and link-bearing texts)
+    /// with optional platform, session, time range, direction, and keyword filters.
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_attachment_messages(
+        &self,
+        source: Option<SourceKind>,
+        session_id: Option<&str>,
+        start_ts_ms: Option<i64>,
+        end_ts_ms: Option<i64>,
+        is_self: Option<bool>,
+        keyword: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<Message>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut clauses = vec![
+            "(m.kind IN ('file', 'image', 'video') \
+              OR m.content LIKE '[文件]%' \
+              OR m.content LIKE '[链接]%' \
+              OR m.content LIKE '%http://%' \
+              OR m.content LIKE '%https://%' \
+              OR m.media_json IS NOT NULL)"
+                .to_string(),
+        ];
+        let mut params: Vec<Value> = Vec::new();
+        if let Some(src) = source {
+            params.push(Value::Text(src.as_str().to_string()));
+            clauses.push(format!("m.source = ?{}", params.len()));
+        }
+        if let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) {
+            params.push(Value::Text(sid.to_string()));
+            clauses.push(format!("m.session_id = ?{}", params.len()));
+        }
+        if let Some(start) = start_ts_ms {
+            params.push(Value::Integer(start));
+            clauses.push(format!("m.timestamp_ms >= ?{}", params.len()));
+        }
+        if let Some(end) = end_ts_ms {
+            params.push(Value::Integer(end));
+            clauses.push(format!("m.timestamp_ms <= ?{}", params.len()));
+        }
+        if let Some(direction_self) = is_self {
+            params.push(Value::Integer(i64::from(direction_self)));
+            clauses.push(format!("m.is_self = ?{}", params.len()));
+        }
+        if let Some(kw) = keyword.map(str::trim).filter(|s| !s.is_empty()) {
+            let escaped = format!("%{}%", escape_like_pattern(kw));
+            params.push(Value::Text(escaped.clone()));
+            let p1 = params.len();
+            params.push(Value::Text(escaped));
+            let p2 = params.len();
+            clauses.push(format!(
+                "(m.content LIKE ?{p1} ESCAPE '\\' OR COALESCE(m.media_json, '') LIKE ?{p2} ESCAPE '\\')"
+            ));
+        }
+        params.push(Value::Integer(usize_to_i64(limit)));
+        let limit_idx = params.len();
+        let sql = format!(
+            "SELECT {MESSAGE_COLUMNS} FROM unified_messages m \
+             WHERE {} \
+             ORDER BY m.timestamp_ms DESC, m.id DESC LIMIT ?{limit_idx}",
+            clauses.join(" AND ")
+        );
+        let mut stmt = self.conn.prepare(&sql).map_err(db_err)?;
+        let rows = stmt
+            .query_map(params_from_iter(params.iter()), row_to_message)
+            .map_err(db_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(db_err)?);
+        }
+        Ok(out)
     }
 
     /// Counts messages in one session.
@@ -807,13 +1086,149 @@ fn upsert_messages_tx(
     Ok((messages.len(), max_ts_ms))
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct MomentMetaJson {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    author_avatar: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    location: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    link_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    link_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    link_thumb: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    content_style: Option<i32>,
+}
+
+fn moment_to_meta(m: &Moment) -> MomentMetaJson {
+    MomentMetaJson {
+        author_avatar: m.author_avatar.clone(),
+        location: m.location.clone(),
+        link_title: m.link_title.clone(),
+        link_url: m.link_url.clone(),
+        link_thumb: m.link_thumb.clone(),
+        content_style: m.content_style,
+    }
+}
+
+fn merge_media_lists(existing: Vec<MediaRef>, incoming: &[MediaRef]) -> Vec<MediaRef> {
+    if existing.is_empty() {
+        return incoming.to_vec();
+    }
+    if incoming.is_empty() {
+        return existing;
+    }
+    let mut merged = Vec::with_capacity(incoming.len().max(existing.len()));
+    for (idx, inc) in incoming.iter().enumerate() {
+        let matched = existing
+            .iter()
+            .find(|old| {
+                (inc.md5.is_some() && old.md5 == inc.md5)
+                    || (inc.url.is_some() && old.url == inc.url)
+            })
+            .or_else(|| existing.get(idx));
+        let mut item = inc.clone();
+        if let Some(old) = matched {
+            // NEVER lose permanently archived local media paths during later syncs!
+            if item.local_path.is_none() && old.local_path.is_some() {
+                item.local_path.clone_from(&old.local_path);
+            }
+            if item.thumb_local_path.is_none() && old.thumb_local_path.is_some() {
+                item.thumb_local_path.clone_from(&old.thumb_local_path);
+            }
+            if item.md5.is_none() {
+                item.md5.clone_from(&old.md5);
+            }
+            if item.size_bytes.is_none() {
+                item.size_bytes = old.size_bytes;
+            }
+            if item.url.is_none() {
+                item.url.clone_from(&old.url);
+            }
+            if item.thumb_url.is_none() {
+                item.thumb_url.clone_from(&old.thumb_url);
+            }
+            if item.enc_key.is_none() {
+                item.enc_key.clone_from(&old.enc_key);
+            }
+            if item.enc_idx.is_none() {
+                item.enc_idx.clone_from(&old.enc_idx);
+            }
+            if item.token.is_none() {
+                item.token.clone_from(&old.token);
+            }
+            if item.width.is_none() {
+                item.width = old.width;
+            }
+            if item.height.is_none() {
+                item.height = old.height;
+            }
+            if item.duration_secs.is_none() {
+                item.duration_secs = old.duration_secs;
+            }
+        }
+        merged.push(item);
+    }
+    merged
+}
+
+fn merge_likes(mut existing: Vec<String>, incoming: &[String]) -> Vec<String> {
+    for like in incoming {
+        if !like.is_empty() && !existing.contains(like) {
+            existing.push(like.clone());
+        }
+    }
+    existing
+}
+
+fn merge_comments(
+    mut existing: Vec<MomentComment>,
+    incoming: &[MomentComment],
+) -> Vec<MomentComment> {
+    for c in incoming {
+        if let Some(found) = existing.iter_mut().find(|old| {
+            (c.comment_id.is_some() && old.comment_id == c.comment_id)
+                || (old.author_id == c.author_id && old.content == c.content)
+        }) {
+            if found.comment_id.is_none() {
+                found.comment_id.clone_from(&c.comment_id);
+            }
+            if found.author_name.is_none() {
+                found.author_name.clone_from(&c.author_name);
+            }
+            if found.reply_to_id.is_none() {
+                found.reply_to_id.clone_from(&c.reply_to_id);
+            }
+            if found.reply_to_name.is_none() {
+                found.reply_to_name.clone_from(&c.reply_to_name);
+            }
+            if found.timestamp_ms.is_none() {
+                found.timestamp_ms = c.timestamp_ms;
+            }
+        } else {
+            existing.push(c.clone());
+        }
+    }
+    existing.sort_by_key(|c| c.timestamp_ms.unwrap_or(i64::MAX));
+    existing
+}
+
 fn upsert_moments_tx(tx: &rusqlite::Transaction<'_>, moments: &[Moment]) -> Result<usize> {
+    let mut select_existing = tx
+        .prepare_cached(
+            "SELECT content, media_json, likes_json, comments_json, meta_json \
+             FROM unified_moments WHERE source = ?1 AND id = ?2",
+        )
+        .map_err(db_err)?;
+
     let mut stmt = tx
         .prepare_cached(
             "INSERT INTO unified_moments ( \
                  source, id, author_id, author_name, timestamp_ms, content, \
-                 media_json, likes_json, comments_json \
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+                 media_json, likes_json, comments_json, meta_json \
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
              ON CONFLICT(source, id) DO UPDATE SET \
                  author_id = excluded.author_id, \
                  author_name = excluded.author_name, \
@@ -821,14 +1236,78 @@ fn upsert_moments_tx(tx: &rusqlite::Transaction<'_>, moments: &[Moment]) -> Resu
                  content = excluded.content, \
                  media_json = excluded.media_json, \
                  likes_json = excluded.likes_json, \
-                 comments_json = excluded.comments_json",
+                 comments_json = excluded.comments_json, \
+                 meta_json = excluded.meta_json",
         )
         .map_err(db_err)?;
 
     for m in moments {
-        let media_json = serde_json::to_string(&m.media)?;
-        let likes_json = serde_json::to_string(&m.likes)?;
-        let comments_json = serde_json::to_string(&m.comments)?;
+        let existing_row: Option<(String, String, String, String, String)> = select_existing
+            .query_row(rusqlite::params![m.source.as_str(), &m.id], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            })
+            .optional()
+            .map_err(db_err)?;
+
+        let (final_content, final_media, final_likes, final_comments, final_meta) =
+            if let Some((old_content, old_media_s, old_likes_s, old_comments_s, old_meta_s)) =
+                existing_row
+            {
+                let old_media: Vec<MediaRef> =
+                    serde_json::from_str(&old_media_s).unwrap_or_default();
+                let old_likes: Vec<String> = serde_json::from_str(&old_likes_s).unwrap_or_default();
+                let old_comments: Vec<MomentComment> =
+                    serde_json::from_str(&old_comments_s).unwrap_or_default();
+                let old_meta: MomentMetaJson =
+                    serde_json::from_str(&old_meta_s).unwrap_or_default();
+                let new_meta = moment_to_meta(m);
+
+                let content = if m.content.trim().is_empty() {
+                    old_content
+                } else {
+                    m.content.clone()
+                };
+                let merged_meta = MomentMetaJson {
+                    author_avatar: new_meta.author_avatar.or(old_meta.author_avatar),
+                    location: new_meta.location.or(old_meta.location),
+                    link_title: new_meta.link_title.or(old_meta.link_title),
+                    link_url: new_meta.link_url.or(old_meta.link_url),
+                    // Preserve already-archived local link_thumb path when present
+                    link_thumb: match (&old_meta.link_thumb, &new_meta.link_thumb) {
+                        (Some(old), _) if !old.starts_with("http") => Some(old.clone()),
+                        (_, Some(new)) => Some(new.clone()),
+                        (Some(old), None) => Some(old.clone()),
+                        (None, None) => None,
+                    },
+                    content_style: new_meta.content_style.or(old_meta.content_style),
+                };
+                (
+                    content,
+                    merge_media_lists(old_media, &m.media),
+                    merge_likes(old_likes, &m.likes),
+                    merge_comments(old_comments, &m.comments),
+                    merged_meta,
+                )
+            } else {
+                (
+                    m.content.clone(),
+                    m.media.clone(),
+                    m.likes.clone(),
+                    m.comments.clone(),
+                    moment_to_meta(m),
+                )
+            };
+
+        let media_json = serde_json::to_string(&final_media)?;
+        let likes_json = serde_json::to_string(&final_likes)?;
+        let comments_json = serde_json::to_string(&final_comments)?;
+        let meta_json = serde_json::to_string(&final_meta)?;
 
         stmt.execute(rusqlite::params![
             m.source.as_str(),
@@ -836,15 +1315,214 @@ fn upsert_moments_tx(tx: &rusqlite::Transaction<'_>, moments: &[Moment]) -> Resu
             m.author_id,
             m.author_name,
             m.timestamp_ms,
-            m.content,
+            final_content,
             media_json,
             likes_json,
             comments_json,
+            meta_json,
         ])
         .map_err(db_err)?;
     }
 
     Ok(moments.len())
+}
+
+impl IndexStore {
+    /// Updates the archived `media_json` (and optional `link_thumb` in `meta_json`) for one
+    /// moment after its media assets have been permanently archived to local disk.
+    pub fn update_moment_archived_media(
+        &self,
+        source: SourceKind,
+        moment_id: &str,
+        media: &[MediaRef],
+        link_thumb: Option<&str>,
+    ) -> Result<()> {
+        let media_json = serde_json::to_string(media)?;
+        if let Some(thumb) = link_thumb {
+            let existing_meta: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT meta_json FROM unified_moments WHERE source = ?1 AND id = ?2",
+                    rusqlite::params![source.as_str(), moment_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(db_err)?;
+            let mut meta: MomentMetaJson = existing_meta
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_default();
+            meta.link_thumb = Some(thumb.to_string());
+            let meta_json = serde_json::to_string(&meta)?;
+            self.conn
+                .execute(
+                    "UPDATE unified_moments SET media_json = ?1, meta_json = ?2 WHERE source = ?3 AND id = ?4",
+                    rusqlite::params![media_json, meta_json, source.as_str(), moment_id],
+                )
+                .map_err(db_err)?;
+        } else {
+            self.conn
+                .execute(
+                    "UPDATE unified_moments SET media_json = ?1 WHERE source = ?2 AND id = ?3",
+                    rusqlite::params![media_json, source.as_str(), moment_id],
+                )
+                .map_err(db_err)?;
+        }
+        Ok(())
+    }
+
+    /// Queries archived moments with optional author, keyword, year, and media-only filters.
+    ///
+    /// Safe on read-only connections and pre-`meta_json` archives.
+    #[allow(clippy::too_many_arguments)]
+    pub fn query_moments(
+        &self,
+        author: Option<&str>,
+        keyword: Option<&str>,
+        year: Option<i32>,
+        media_only: bool,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<Moment>, usize, bool)> {
+        let has_meta_col: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('unified_moments') WHERE name='meta_json')",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|v| v != 0)
+            .unwrap_or(false);
+
+        let mut clauses: Vec<String> = Vec::new();
+        let mut params: Vec<Value> = Vec::new();
+        if let Some(a) = author.map(str::trim).filter(|s| !s.is_empty()) {
+            let pat = format!("%{}%", escape_like_pattern(a));
+            params.push(Value::Text(pat.clone()));
+            let p1 = params.len();
+            params.push(Value::Text(pat));
+            let p2 = params.len();
+            clauses.push(format!(
+                "(author_name LIKE ?{p1} ESCAPE '\\' OR author_id LIKE ?{p2} ESCAPE '\\')"
+            ));
+        }
+        if let Some(k) = keyword.map(str::trim).filter(|s| !s.is_empty()) {
+            let pat = format!("%{}%", escape_like_pattern(k));
+            params.push(Value::Text(pat.clone()));
+            let p1 = params.len();
+            params.push(Value::Text(pat.clone()));
+            let p2 = params.len();
+            params.push(Value::Text(pat));
+            let p3 = params.len();
+            if has_meta_col {
+                clauses.push(format!(
+                    "(content LIKE ?{p1} ESCAPE '\\' OR comments_json LIKE ?{p2} ESCAPE '\\' OR meta_json LIKE ?{p3} ESCAPE '\\')"
+                ));
+            } else {
+                clauses.push(format!(
+                    "(content LIKE ?{p1} ESCAPE '\\' OR comments_json LIKE ?{p2} ESCAPE '\\' OR author_name LIKE ?{p3} ESCAPE '\\')"
+                ));
+            }
+        }
+        if let Some(y) = year {
+            let start = civil_year_start_utc_ms(y);
+            let end = civil_year_start_utc_ms(y + 1);
+            params.push(Value::Integer(start));
+            let p1 = params.len();
+            params.push(Value::Integer(end));
+            let p2 = params.len();
+            clauses.push(format!("(timestamp_ms >= ?{p1} AND timestamp_ms < ?{p2})"));
+        }
+        if media_only {
+            clauses.push("media_json != '[]'".to_string());
+        }
+
+        let where_sql = build_where_clause(&clauses);
+        let total: usize = self
+            .conn
+            .query_row(
+                &format!("SELECT COUNT(*) FROM unified_moments {where_sql}"),
+                params_from_iter(params.iter()),
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|n| n.max(0) as usize)
+            .map_err(db_err)?;
+
+        let fetch_limit = limit.saturating_add(1);
+        let mut page_params = params;
+        page_params.push(Value::Integer(usize_to_i64(fetch_limit)));
+        let lim_idx = page_params.len();
+        page_params.push(Value::Integer(usize_to_i64(offset)));
+        let off_idx = page_params.len();
+
+        let meta_expr = if has_meta_col { "meta_json" } else { "'{}'" };
+        let sql = format!(
+            "SELECT source, id, author_id, author_name, timestamp_ms, content, \
+                    media_json, likes_json, comments_json, {meta_expr} \
+             FROM unified_moments {where_sql} \
+             ORDER BY timestamp_ms DESC, source, id \
+             LIMIT ?{lim_idx} OFFSET ?{off_idx}"
+        );
+        let mut stmt = self.conn.prepare(&sql).map_err(db_err)?;
+        let rows = stmt
+            .query_map(params_from_iter(page_params.iter()), |row| {
+                let src_s: String = row.get(0)?;
+                let source = match src_s.as_str() {
+                    "qqnt" => SourceKind::QqNt,
+                    _ => SourceKind::WeChat,
+                };
+                let media_s: String = row.get(6)?;
+                let likes_s: String = row.get(7)?;
+                let comments_s: String = row.get(8)?;
+                let meta_s: String = row.get(9)?;
+                let media: Vec<MediaRef> = serde_json::from_str(&media_s).unwrap_or_default();
+                let likes: Vec<String> = serde_json::from_str(&likes_s).unwrap_or_default();
+                let comments: Vec<MomentComment> =
+                    serde_json::from_str(&comments_s).unwrap_or_default();
+                let meta: MomentMetaJson = serde_json::from_str(&meta_s).unwrap_or_default();
+                Ok(Moment {
+                    id: row.get(1)?,
+                    source,
+                    author_id: row.get(2)?,
+                    author_name: row.get(3)?,
+                    author_avatar: meta.author_avatar,
+                    timestamp_ms: row.get(4)?,
+                    content: row.get(5)?,
+                    location: meta.location,
+                    link_title: meta.link_title,
+                    link_url: meta.link_url,
+                    link_thumb: meta.link_thumb,
+                    content_style: meta.content_style,
+                    media,
+                    likes,
+                    comments,
+                })
+            })
+            .map_err(db_err)?;
+
+        let mut items = Vec::new();
+        for row in rows {
+            items.push(row.map_err(db_err)?);
+        }
+        let has_more = items.len() > limit;
+        if has_more {
+            items.truncate(limit);
+        }
+        Ok((items, total, has_more))
+    }
+
+    /// Reads a contact's stored avatar URL from `unified_contacts`.
+    pub fn contact_avatar(&self, source: SourceKind, contact_id: &str) -> Result<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT avatar FROM unified_contacts WHERE source = ?1 AND id = ?2",
+                rusqlite::params![source.as_str(), contact_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map(|opt| opt.flatten().filter(|s| !s.trim().is_empty()))
+            .map_err(db_err)
+    }
 }
 
 fn append_common_filters(
@@ -1025,6 +1703,23 @@ fn str_to_message_kind(s: &str) -> MessageKind {
     }
 }
 
+fn civil_year_start_utc_ms(year: i32) -> i64 {
+    // Howard Hinnant's civil-from-days formula for YYYY-01-01 00:00:00 UTC.
+    let y = i64::from(year) - 1; // Jan is treated as month 13 of previous year
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * 10 + 2) / 5; // Jan 1 -> m' = 10, d = 1 => doy = 306
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days_since_epoch = era * 146_097 + doe - 719_468;
+    days_since_epoch.saturating_mul(86_400_000)
+}
+
+fn current_unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
 fn usize_to_i64(v: usize) -> i64 {
     i64::try_from(v).unwrap_or(i64::MAX)
 }
@@ -1080,5 +1775,52 @@ mod paging_tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn freshness_tracks_platforms_independently_and_preserves_last_success_on_failure() {
+        let store = IndexStore::open_in_memory().unwrap();
+        let initial = store.source_freshness().unwrap();
+        assert_eq!(initial.len(), 2);
+        assert_eq!(initial[0].source, SourceKind::WeChat);
+        assert_eq!(initial[0].last_status, "never");
+        assert_eq!(initial[1].source, SourceKind::QqNt);
+        assert_eq!(initial[1].last_status, "never");
+
+        // Record a WeChat failure without touching QQ NT.
+        store
+            .record_sync_failure(SourceKind::WeChat, "wechat dir offline")
+            .unwrap();
+        let after_fail = store.source_freshness().unwrap();
+        assert_eq!(after_fail[0].last_status, "failed");
+        assert_eq!(
+            after_fail[0].last_error.as_deref(),
+            Some("wechat dir offline")
+        );
+        assert!(after_fail[0].last_success_at_ms.is_none());
+        assert_eq!(after_fail[1].last_status, "never");
+
+        // Simulate successful WeChat sync metadata, then a later failure: last_success_at_ms must remain.
+        store
+            .connection()
+            .execute(
+                "UPDATE sync_metadata SET last_success_at_ms = 1700000000000, last_status = 'ok', last_error = NULL WHERE source = 'wechat'",
+                [],
+            )
+            .unwrap();
+        store
+            .record_sync_failure(SourceKind::WeChat, "key expired")
+            .unwrap();
+        let after_second_fail = store.source_freshness().unwrap();
+        assert_eq!(after_second_fail[0].last_status, "failed");
+        assert_eq!(
+            after_second_fail[0].last_success_at_ms,
+            Some(1_700_000_000_000)
+        );
+        assert_eq!(
+            after_second_fail[0].last_error.as_deref(),
+            Some("key expired")
+        );
+        assert_eq!(after_second_fail[1].last_status, "never");
     }
 }

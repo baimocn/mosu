@@ -33,7 +33,8 @@ pub use context::{
 };
 pub use engine::{
     AgentEngine, AgentLlm, AskOptions, CancellationHandle, DEFAULT_SYSTEM_PROMPT,
-    LlmCompletionRequest, LlmCompletionResponse, LlmMessage, LlmRole, LlmToolCall, OpenAiAgentLlm,
+    LlmCompletionRequest, LlmCompletionResponse, LlmMessage, LlmRole, LlmStreamDelta, LlmToolCall,
+    OpenAiAgentLlm,
 };
 pub use models::{
     ALL_FAMILIES, ApiProtocol, DetectedModel, EndpointConfig, EndpointModelEntry,
@@ -58,8 +59,8 @@ pub use task::{
     prepare_resume,
 };
 pub use tools::{
-    AgentToolBox, ChatStatsPayload, DbHealthReport, EvidenceItem, EvidenceScope, EvidenceSource,
-    ToolDefinition, VerbatimQuote,
+    AgentToolBox, AttachmentListItem, ChatStatsPayload, DbHealthReport, EvidenceItem,
+    EvidenceScope, EvidenceSource, ToolDefinition, VerbatimQuote,
 };
 pub use tree::{
     ADOPT_MARKER, BranchNode, BranchState, BranchTree, LANE_COLORS, ReceiptStatus,

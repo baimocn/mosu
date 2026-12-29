@@ -216,7 +216,9 @@ impl BotService {
                 retrieved.len()
             );
             messages.push(ChatMessage::user(ref_prompt));
-            messages.push(ChatMessage::assistant("知道了，我按这个语气自然回复，不照抄。"));
+            messages.push(ChatMessage::assistant(
+                "知道了，我按这个语气自然回复，不照抄。",
+            ));
         }
 
         messages.extend(history.iter().cloned());
@@ -304,11 +306,9 @@ mod tests {
         assert_eq!(calls.len(), 2);
         // Second attempt must include the failed assistant output and checker feedback.
         let second_call = &calls[1];
-        assert!(
-            second_call
-                .iter()
-                .any(|m| m.role == "user" && m.content.contains("不合格") && m.content.contains("AI 腔"))
-        );
+        assert!(second_call.iter().any(|m| m.role == "user"
+            && m.content.contains("不合格")
+            && m.content.contains("AI 腔")));
 
         // History should record only the clean final exchange under (conv_1, mimic).
         let hist = bot.history_for("conv_1", "mimic").await;

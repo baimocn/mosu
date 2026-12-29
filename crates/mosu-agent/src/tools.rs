@@ -142,6 +142,26 @@ pub struct ChatStatsPayload {
     pub top_keywords: Vec<mosu_analytics::KeywordCount>,
 }
 
+/// Structured attachment/link entry surfaced by `list_attachments`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttachmentListItem {
+    pub source: SourceKind,
+    pub message_id: String,
+    pub session_id: String,
+    pub sender_name: String,
+    pub is_self: bool,
+    pub timestamp_ms: i64,
+    pub category: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub md5: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    pub content: String,
+}
+
 /// Thread-safe read-only tool box for the IM butler agent.
 pub struct AgentToolBox {
     sandbox: Mutex<ReadOnlySqlSandbox>,
@@ -246,6 +266,19 @@ impl AgentToolBox {
                 }),
             },
             ToolDefinition {
+                name: "list_attachments".to_string(),
+                description: "列出当前范围内的文件、图片、视频和链接附件清单（可按关键词、类型与收发方向筛选，每项带原消息 ID 与时间供回跳原文与确认整理）。".to_string(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "keyword": { "type": "string", "description": "可选：按文件名、链接或正文关键词过滤" },
+                        "category": { "type": "string", "enum": ["all", "file", "image", "video", "link"], "description": "可选：附件分类，默认 all" },
+                        "direction": { "type": "string", "enum": ["all", "self", "other"], "description": "可选：收发方向（all/self/other），默认 all" },
+                        "limit": { "type": "integer", "description": "最多返回条数，默认 50，上限 200" }
+                    }
+                }),
+            },
+            ToolDefinition {
                 name: "db_health_check".to_string(),
                 description: "执行受控只读数据库健康体检（检查核心表完整性、各表记录数、时间跨度、空消息与孤立会话数）。".to_string(),
                 parameters: json!({ "type": "object", "properties": {} }),
@@ -282,6 +315,7 @@ impl AgentToolBox {
                         | "chat_stats"
                         | "user_profile"
                         | "contact_profile"
+                        | "list_attachments"
                 )
             })
             .collect::<Vec<_>>();
@@ -355,6 +389,19 @@ impl AgentToolBox {
             "chat_stats" => self.chat_stats_scoped(scope),
             "user_profile" => self.user_profile_scoped(scope, (limit * 250).clamp(1, 50_000)),
             "contact_profile" => self.contact_profile_scoped(scope, (limit * 250).clamp(1, 50_000)),
+            "list_attachments" => self.list_attachments_scoped(
+                scope,
+                args.get("keyword").and_then(Value::as_str).unwrap_or(""),
+                args.get("category")
+                    .and_then(Value::as_str)
+                    .unwrap_or("all"),
+                args.get("direction")
+                    .and_then(Value::as_str)
+                    .unwrap_or("all"),
+                args.get("limit")
+                    .and_then(Value::as_u64)
+                    .map_or(50, |v| (v as usize).clamp(1, 200)),
+            ),
             other => Err(MosuError::Unsupported(format!(
                 "tool `{other}` is not available inside a conversation Scope"
             ))),
@@ -492,6 +539,132 @@ impl AgentToolBox {
         ))
     }
 
+    fn list_attachments_scoped(
+        &self,
+        scope: &Scope,
+        keyword: &str,
+        category: &str,
+        direction: &str,
+        limit: usize,
+    ) -> Result<EvidenceItem> {
+        let sb = self.lock_sandbox()?;
+        let mut clauses = vec![
+            "(kind IN ('file', 'image', 'video') \
+              OR content LIKE '[文件]%' \
+              OR content LIKE '[链接]%' \
+              OR content LIKE '%http://%' \
+              OR content LIKE '%https://%')"
+                .to_string(),
+        ];
+        match category.trim().to_ascii_lowercase().as_str() {
+            "file" => clauses.push("(kind = 'file' OR content LIKE '[文件]%')".to_string()),
+            "image" => clauses.push("kind = 'image'".to_string()),
+            "video" => clauses.push("kind = 'video'".to_string()),
+            "link" => clauses.push(
+                "(content LIKE '[链接]%' OR content LIKE '%http://%' OR content LIKE '%https://%')"
+                    .to_string(),
+            ),
+            _ => {}
+        }
+        match direction.trim().to_ascii_lowercase().as_str() {
+            "self" => clauses.push("is_self = 1".to_string()),
+            "other" => clauses.push("is_self = 0".to_string()),
+            _ => {}
+        }
+        let kw = keyword.trim();
+        if !kw.is_empty() {
+            let escaped = escape_sql_literal(kw);
+            clauses.push(format!(
+                "(content LIKE '%{escaped}%' OR COALESCE(media_json, '') LIKE '%{escaped}%')"
+            ));
+        }
+        append_scope_clauses(scope, &mut clauses);
+        let where_sql = format!("WHERE {}", clauses.join(" AND "));
+        let sql = format!(
+            "SELECT source, id, session_id, kind, sender_name, is_self, timestamp_ms, content, media_json \
+             FROM unified_messages {where_sql} ORDER BY timestamp_ms DESC, id DESC LIMIT {limit}"
+        );
+        let res = sb.execute_readonly_sql(&sql, limit)?;
+        let mut items = Vec::with_capacity(res.rows.len());
+        let mut quotes = Vec::with_capacity(res.rows.len());
+        for row in &res.rows {
+            if row.len() < 9 {
+                continue;
+            }
+            let source = parse_source_str(row[0].as_str().unwrap_or("wechat"));
+            let message_id = row[1].as_str().unwrap_or("").to_string();
+            let session_id = row[2].as_str().unwrap_or("").to_string();
+            let kind = parse_message_kind(row[3].as_str().unwrap_or("text"));
+            let sender_name = row[4].as_str().unwrap_or("").to_string();
+            let is_self = row[5].as_i64().unwrap_or(0) != 0;
+            let timestamp_ms = row[6].as_i64().unwrap_or(0);
+            let content = row[7].as_str().unwrap_or("").to_string();
+            let media: Option<mosu_model::MediaRef> = row[8]
+                .as_str()
+                .and_then(|raw| serde_json::from_str(raw).ok());
+            let url = extract_first_url(&content);
+            let item_category = match kind {
+                MessageKind::File => "file",
+                MessageKind::Image => "image",
+                MessageKind::Video => "video",
+                _ if content.starts_with("[文件]") => "file",
+                _ if url.is_some() || content.starts_with("[链接]") => "link",
+                _ => "uncertain",
+            };
+            let name = media
+                .as_ref()
+                .and_then(|m| m.local_path.clone())
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    content
+                        .strip_prefix("[文件]")
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                })
+                .or_else(|| {
+                    content
+                        .lines()
+                        .next()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or_else(|| "未命名附件".to_string());
+            quotes.push(VerbatimQuote {
+                source,
+                message_id: message_id.clone(),
+                session_id: session_id.clone(),
+                sender_name: sender_name.clone(),
+                is_self,
+                timestamp_ms,
+                content: content.clone(),
+            });
+            items.push(AttachmentListItem {
+                source,
+                message_id,
+                session_id,
+                sender_name,
+                is_self,
+                timestamp_ms,
+                category: item_category.to_string(),
+                name,
+                size_bytes: media.as_ref().and_then(|m| m.size_bytes),
+                md5: media.as_ref().and_then(|m| m.md5.clone()),
+                url,
+                content,
+            });
+        }
+        let summary = format!("Scope 内检索到 {} 项附件/链接", items.len());
+        let data = serde_json::to_value(&items)?;
+        Ok(EvidenceItem::new(
+            "list_attachments",
+            summary,
+            EvidenceSource::Verbatim,
+            Some(scope_evidence(scope, "附件与链接清单")),
+            data,
+            quotes,
+        ))
+    }
+
     /// Dispatches a tool call by name and JSON arguments, returning a structured [`EvidenceItem`].
     pub fn execute_tool(&self, name: &str, args: &Value) -> Result<EvidenceItem> {
         match name {
@@ -552,6 +725,31 @@ impl AgentToolBox {
                 self.contact_profile(session_id, limit).map(|(_, ev)| ev)
             }
             "db_health_check" => self.db_health_check().map(|(_, ev)| ev),
+            "list_attachments" => {
+                let scope = Scope {
+                    source: parse_source_arg(args.get("source"))?.map(|s| s.as_str().to_string()),
+                    session_id: args
+                        .get("session_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned),
+                    ..Scope::default()
+                };
+                self.list_attachments_scoped(
+                    &scope,
+                    args.get("keyword").and_then(Value::as_str).unwrap_or(""),
+                    args.get("category")
+                        .and_then(Value::as_str)
+                        .unwrap_or("all"),
+                    args.get("direction")
+                        .and_then(Value::as_str)
+                        .unwrap_or("all"),
+                    args.get("limit")
+                        .and_then(Value::as_u64)
+                        .map_or(50, |v| (v as usize).clamp(1, 200)),
+                )
+            }
             other => Err(MosuError::Unsupported(format!("unknown tool: {other}"))),
         }
     }
@@ -1132,6 +1330,19 @@ fn parse_message_kind(raw: &str) -> MessageKind {
         "system" => MessageKind::System,
         _ => MessageKind::Unknown,
     }
+}
+
+fn extract_first_url(text: &str) -> Option<String> {
+    for token in text.split_whitespace() {
+        if token.starts_with("http://") || token.starts_with("https://") {
+            return Some(
+                token
+                    .trim_end_matches(['"', '\'', ')', ']', '>', ',', '。', '；'])
+                    .to_string(),
+            );
+        }
+    }
+    None
 }
 
 fn format_ts_range(first_ts_ms: Option<i64>, last_ts_ms: Option<i64>) -> Option<String> {

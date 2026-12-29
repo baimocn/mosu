@@ -75,7 +75,10 @@ fn rand_regex() -> &'static Regex {
 pub fn sniff(path: impl AsRef<Path>) -> Result<QQHeader> {
     let p = path.as_ref();
     if !p.exists() {
-        return Err(MosuError::Crypto(format!("QQ NT 文件不存在: {}", p.display())));
+        return Err(MosuError::Crypto(format!(
+            "QQ NT 文件不存在: {}",
+            p.display()
+        )));
     }
 
     let meta = std::fs::metadata(p)
@@ -119,7 +122,9 @@ pub fn sniff(path: impl AsRef<Path>) -> Result<QQHeader> {
         ));
     }
     if read_total < HEADER_LEN + 16 {
-        return Err(MosuError::Crypto("取不到 salt（文件可能被截断）".to_owned()));
+        return Err(MosuError::Crypto(
+            "取不到 salt（文件可能被截断）".to_owned(),
+        ));
     }
 
     let mut salt = [0u8; 16];

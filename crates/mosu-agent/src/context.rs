@@ -20,7 +20,9 @@ use crate::summary::{find_turn_reference, recall_turn, render_summary};
 use crate::tools::ToolDefinition;
 
 /// Conservative fallback used when a provider does not advertise its model window.
-pub const DEFAULT_CONTEXT_WINDOW_TOKENS: usize = 8_192;
+/// Must leave ample headroom for structured tool schemas plus several ReAct evidence
+/// payloads under the conservative 1-char-per-token estimator.
+pub const DEFAULT_CONTEXT_WINDOW_TOKENS: usize = 32_768;
 /// Tokens reserved for tool schemas and tool results, which are not replayed here.
 pub const DEFAULT_TOOL_RESERVE_TOKENS: usize = 2_048;
 /// Tokens reserved for the current question and the model's answer.

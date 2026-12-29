@@ -266,13 +266,8 @@ pub async fn run(cli: Cli) -> Result<Option<String>> {
             let report = if let Some(state_path) = state_file {
                 let mut state = ExportState::load(&state_path)?;
                 let session_key = session.as_deref().unwrap_or("__all__");
-                let rep = state.export_incremental(
-                    session_key,
-                    &chat_title,
-                    &messages,
-                    exp_fmt,
-                    &out,
-                )?;
+                let rep =
+                    state.export_incremental(session_key, &chat_title, &messages, exp_fmt, &out)?;
                 state.save(&state_path)?;
                 rep
             } else {
@@ -301,7 +296,11 @@ pub async fn run(cli: Cli) -> Result<Option<String>> {
     }
 }
 
-fn handle_key(action: KeyCommands, config_path: &Path, format: OutputFormat) -> Result<Option<String>> {
+fn handle_key(
+    action: KeyCommands,
+    config_path: &Path,
+    format: OutputFormat,
+) -> Result<Option<String>> {
     let mut cfg = MosuConfig::load_from(config_path)?;
     match action {
         KeyCommands::Verify { db, key, spec } => {
@@ -396,7 +395,11 @@ fn resolve_qqnt_key(cli_key: Option<String>, config_key: Option<String>) -> Resu
         })
 }
 
-fn handle_qq(action: QqCommands, config_path: &Path, format: OutputFormat) -> Result<Option<String>> {
+fn handle_qq(
+    action: QqCommands,
+    config_path: &Path,
+    format: OutputFormat,
+) -> Result<Option<String>> {
     let cfg = MosuConfig::load_from(config_path)?;
     match action {
         QqCommands::Locate { root } => {
@@ -662,8 +665,8 @@ async fn handle_bot(
             let llm = Arc::new(OpenAiCompatClient::new(url, key, mdl)?);
             let retriever = StyleRetriever::new(samples);
             let checker = StyleChecker::from_persona(&resolved_persona);
-            let service =
-                BotService::new(retriever, resolved_persona, checker, llm).with_max_retries(max_retries);
+            let service = BotService::new(retriever, resolved_persona, checker, llm)
+                .with_max_retries(max_retries);
             let reply = service.chat(&message, &conv_id).await?;
             Ok(Some(render_serializable(&reply, format)?))
         }

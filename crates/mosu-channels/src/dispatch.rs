@@ -622,18 +622,12 @@ impl DispatchCoordinator {
             steer: steer.clone(),
         });
 
-        self.shared.journal.append(
-            DispatchEventKind::RunStarted,
-            &run_id,
-            &question,
-            None,
-        );
-        self.shared.journal.append(
-            DispatchEventKind::Status,
-            &run_id,
-            "running",
-            None,
-        );
+        self.shared
+            .journal
+            .append(DispatchEventKind::RunStarted, &run_id, &question, None);
+        self.shared
+            .journal
+            .append(DispatchEventKind::Status, &run_id, "running", None);
 
         let coord = self.clone();
         let ctx = DispatchRunContext {
@@ -714,7 +708,11 @@ impl DispatchCoordinator {
             };
 
             {
-                let mut guard = coord.shared.inner.lock().expect("coordinator lock poisoned");
+                let mut guard = coord
+                    .shared
+                    .inner
+                    .lock()
+                    .expect("coordinator lock poisoned");
                 guard.active = None;
                 guard.tail.push_back(entry.clone());
                 while guard.tail.len() > MAX_TAIL_ENTRIES {
@@ -1062,7 +1060,8 @@ async fn handle_connection(
             stream_ndjson(&mut writer, coordinator, since, run_id, follow, max_events).await?;
         }
         _ => {
-            let err = DispatchError::not_found(format!("unknown route {} {}", req.method, req.path));
+            let err =
+                DispatchError::not_found(format!("unknown route {} {}", req.method, req.path));
             write_json_response(
                 &mut writer,
                 404,
@@ -1248,7 +1247,9 @@ fn extract_string_field(body: &[u8], keys: &[&str]) -> std::result::Result<Strin
     let value: Value = serde_json::from_slice(body)
         .map_err(|e| DispatchError::new("INVALID_JSON", format!("invalid JSON body: {e}")))?;
     let Some(obj) = value.as_object() else {
-        return Err(DispatchError::invalid_request("JSON body must be an object"));
+        return Err(DispatchError::invalid_request(
+            "JSON body must be an object",
+        ));
     };
     for key in keys {
         if let Some(s) = obj.get(*key).and_then(Value::as_str) {

@@ -71,7 +71,7 @@ impl OpenAiCompatClient {
             api_key: api_key.into(),
             model: model.into(),
             temperature: 0.8,
-            max_tokens: 300,
+            max_tokens: 2048,
             protocol: mosu_ai::Protocol::OpenAiChat,
         })
     }
@@ -155,10 +155,11 @@ mod tests {
 
     #[test]
     fn openai_client_normalizes_base_url() {
-        let client = OpenAiCompatClient::new("https://api.example.com/v1/", "sk-test", "gpt-4o-mini")
-            .unwrap()
-            .with_temperature(0.5)
-            .with_max_tokens(128);
+        let client =
+            OpenAiCompatClient::new("https://api.example.com/v1/", "sk-test", "gpt-4o-mini")
+                .unwrap()
+                .with_temperature(0.5)
+                .with_max_tokens(128);
         assert_eq!(client.base_url(), "https://api.example.com/v1");
         assert_eq!(
             client.completions_url(),

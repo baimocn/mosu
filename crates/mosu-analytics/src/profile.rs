@@ -273,10 +273,7 @@ pub fn verify_citations(
     claims: &[CitationClaim],
     real_messages: &[Message],
 ) -> CitationVerificationReport {
-    let by_id: HashMap<&str, &Message> = real_messages
-        .iter()
-        .map(|m| (m.id.as_str(), m))
-        .collect();
+    let by_id: HashMap<&str, &Message> = real_messages.iter().map(|m| (m.id.as_str(), m)).collect();
 
     let mut verified = Vec::new();
     let mut rejected = Vec::new();
@@ -339,9 +336,7 @@ pub fn verify_citations(
 // Helpers
 // ----------------------------------------------------------------------------
 
-fn compute_active_and_span_days<'a>(
-    messages: impl Iterator<Item = &'a Message>,
-) -> (u64, f64) {
+fn compute_active_and_span_days<'a>(messages: impl Iterator<Item = &'a Message>) -> (u64, f64) {
     let mut days: BTreeSet<String> = BTreeSet::new();
     let mut min_ts: Option<i64> = None;
     let mut max_ts: Option<i64> = None;
@@ -541,12 +536,13 @@ fn compute_intimacy_score(
     // 5. Emotional warmth & late-night closeness (0..15).
     let avg_sent = (sentiment_mine.avg_score + sentiment_theirs.avg_score) / 2.0;
     let sent_norm = ((avg_sent + 1.0) / 2.0).clamp(0.0, 1.0);
-    let night_bonus = ((rhythm_mine.night_owl_index + rhythm_theirs.night_owl_index) / 2.0)
-        .min(0.25)
-        * 12.0; // up to 3 points
+    let night_bonus =
+        ((rhythm_mine.night_owl_index + rhythm_theirs.night_owl_index) / 2.0).min(0.25) * 12.0; // up to 3 points
     let warmth_score = (sent_norm * 12.0 + night_bonus).min(15.0);
 
-    round1((volume_score + balance_score + days_score + reply_score + warmth_score).clamp(0.0, 100.0))
+    round1(
+        (volume_score + balance_score + days_score + reply_score + warmth_score).clamp(0.0, 100.0),
+    )
 }
 
 fn build_user_insights(
@@ -569,7 +565,9 @@ fn build_user_insights(
     if avg_len > 0.0 && avg_len < 15.0 {
         out.push(format!("短句派：本人平均消息 {avg_len:.1} 字，沟通直接"));
     } else if avg_len > 40.0 {
-        out.push(format!("长文型：本人平均消息 {avg_len:.1} 字，习惯成段表达"));
+        out.push(format!(
+            "长文型：本人平均消息 {avg_len:.1} 字，习惯成段表达"
+        ));
     }
     if question_rate > 0.12 {
         out.push(format!(

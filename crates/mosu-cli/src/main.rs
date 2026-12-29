@@ -844,15 +844,9 @@ mod tests {
             }
         ));
 
-        let bot_chat = Cli::try_parse_from([
-            "mosu",
-            "bot",
-            "chat",
-            "晚上吃啥",
-            "--persona",
-            "listener",
-        ])
-        .expect("parse bot chat");
+        let bot_chat =
+            Cli::try_parse_from(["mosu", "bot", "chat", "晚上吃啥", "--persona", "listener"])
+                .expect("parse bot chat");
         assert!(matches!(
             bot_chat.command,
             Commands::Bot {
@@ -879,7 +873,9 @@ mod tests {
         ));
 
         for args in [
-            vec!["mosu", "dispatch", "serve", "--port", "18790", "--token", "t"],
+            vec![
+                "mosu", "dispatch", "serve", "--port", "18790", "--token", "t",
+            ],
             vec!["mosu", "dispatch", "send", "hello", "--token", "t"],
             vec!["mosu", "dispatch", "queue", "next", "--token", "t"],
             vec!["mosu", "dispatch", "steer", "focus", "--token", "t"],

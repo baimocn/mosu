@@ -322,8 +322,26 @@ fn is_cjk(ch: char) -> bool {
 fn is_cjk_stop_char(ch: char) -> bool {
     matches!(
         ch,
-        '的' | '了' | '是' | '在' | '我' | '你' | '他' | '她' | '这' | '那' | '就' | '都' | '也'
-            | '和' | '有' | '不' | '吧' | '啊' | '哦' | '呢' | '吗'
+        '的' | '了'
+            | '是'
+            | '在'
+            | '我'
+            | '你'
+            | '他'
+            | '她'
+            | '这'
+            | '那'
+            | '就'
+            | '都'
+            | '也'
+            | '和'
+            | '有'
+            | '不'
+            | '吧'
+            | '啊'
+            | '哦'
+            | '呢'
+            | '吗'
     )
 }
 
@@ -347,10 +365,7 @@ mod tests {
 
     #[test]
     fn load_corpus_filters_non_text_short_and_invalid_lines() {
-        let dir = std::env::temp_dir().join(format!(
-            "mosu_bot_corpus_test_{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("mosu_bot_corpus_test_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("corpus.jsonl");
         std::fs::write(&path, sample_jsonl()).unwrap();

@@ -13,14 +13,92 @@ use serde_json::Value;
 const WEEKDAY_NAMES: [&str; 7] = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
 
 const CJK_STOPWORDS: &[&str] = &[
-    "的一", "了我", "是你", "个的", "了的", "是不", "不是", "就是", "这个", "那个", "什么",
-    "怎么", "可以", "现在", "一个", "我们", "你们", "他们", "她们", "没有", "自己", "已经",
-    "还有", "这样", "那样", "干嘛", "哈哈", "嘿嘿", "好的", "谢谢", "没事", "知道", "因为",
-    "所以", "但是", "然后", "如果", "还是", "觉得", "感觉", "有点", "一下", "今天", "明天",
-    "昨天", "时候", "应该", "真的", "其实", "可能", "比较", "一样", "一直", "一起", "不会",
-    "不要", "不能", "不过", "只是", "或者", "而且", "虽然", "以为", "出来", "起来", "回去",
-    "回来", "过来", "过去", "东西", "地方", "问题", "大家", "别人", "这里", "那里", "哪里",
-    "怎么", "为什么", "多少", "几个", "好吧", "行吧", "嗯嗯", "啊啊", "哦哦",
+    "的一",
+    "了我",
+    "是你",
+    "个的",
+    "了的",
+    "是不",
+    "不是",
+    "就是",
+    "这个",
+    "那个",
+    "什么",
+    "怎么",
+    "可以",
+    "现在",
+    "一个",
+    "我们",
+    "你们",
+    "他们",
+    "她们",
+    "没有",
+    "自己",
+    "已经",
+    "还有",
+    "这样",
+    "那样",
+    "干嘛",
+    "哈哈",
+    "嘿嘿",
+    "好的",
+    "谢谢",
+    "没事",
+    "知道",
+    "因为",
+    "所以",
+    "但是",
+    "然后",
+    "如果",
+    "还是",
+    "觉得",
+    "感觉",
+    "有点",
+    "一下",
+    "今天",
+    "明天",
+    "昨天",
+    "时候",
+    "应该",
+    "真的",
+    "其实",
+    "可能",
+    "比较",
+    "一样",
+    "一直",
+    "一起",
+    "不会",
+    "不要",
+    "不能",
+    "不过",
+    "只是",
+    "或者",
+    "而且",
+    "虽然",
+    "以为",
+    "出来",
+    "起来",
+    "回去",
+    "回来",
+    "过来",
+    "过去",
+    "东西",
+    "地方",
+    "问题",
+    "大家",
+    "别人",
+    "这里",
+    "那里",
+    "哪里",
+    "怎么",
+    "为什么",
+    "多少",
+    "几个",
+    "好吧",
+    "行吧",
+    "嗯嗯",
+    "啊啊",
+    "哦哦",
 ];
 
 const EN_STOPWORDS: &[&str] = &[
@@ -426,9 +504,8 @@ fn overview_via_sql(
         .first()
         .map_or(0, |r| val_u64(r.first()));
 
-    let src_sql = format!(
-        "SELECT source, COUNT(*) FROM unified_messages {where_sql} GROUP BY source"
-    );
+    let src_sql =
+        format!("SELECT source, COUNT(*) FROM unified_messages {where_sql} GROUP BY source");
     let src_res = sb.execute_readonly_sql(&src_sql, 10)?;
     let mut by_source = SourceDistribution::default();
     for row in &src_res.rows {
@@ -560,7 +637,12 @@ fn time_distribution_via_sql(
         }
     }
 
-    Ok(build_time_distribution(hour_counts, wd_counts, monthly, total))
+    Ok(build_time_distribution(
+        hour_counts,
+        wd_counts,
+        monthly,
+        total,
+    ))
 }
 
 fn fetch_text_contents_via_sql(
@@ -754,7 +836,10 @@ fn build_time_distribution(
 
 fn val_u64(v: Option<&Value>) -> u64 {
     match v {
-        Some(Value::Number(n)) => n.as_u64().or_else(|| n.as_i64().and_then(|i| u64::try_from(i).ok())).unwrap_or(0),
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .or_else(|| n.as_i64().and_then(|i| u64::try_from(i).ok()))
+            .unwrap_or(0),
         _ => 0,
     }
 }

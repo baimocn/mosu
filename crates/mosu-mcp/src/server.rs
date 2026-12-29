@@ -8,9 +8,9 @@ use mosu_model::{MosuError, Result};
 use serde_json::{Value, json};
 
 use crate::protocol::{
-    INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, JSONRPC_VERSION, MCP_PROTOCOL_VERSION,
-    METHOD_NOT_FOUND, McpToolCallResult, McpToolDef, PARSE_ERROR, SERVER_NAME, SERVER_VERSION,
-    JsonRpcRequest, JsonRpcResponse,
+    INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, JSONRPC_VERSION, JsonRpcRequest,
+    JsonRpcResponse, MCP_PROTOCOL_VERSION, METHOD_NOT_FOUND, McpToolCallResult, McpToolDef,
+    PARSE_ERROR, SERVER_NAME, SERVER_VERSION,
 };
 
 /// Ordered list of read-only tools exposed over MCP.
@@ -133,7 +133,8 @@ impl McpServer {
             return Some(serialize_response(&resp));
         }
 
-        self.handle_request(&req).map(|resp| serialize_response(&resp))
+        self.handle_request(&req)
+            .map(|resp| serialize_response(&resp))
     }
 
     /// Dispatches a parsed [`JsonRpcRequest`] and returns an optional [`JsonRpcResponse`].
@@ -173,11 +174,9 @@ impl McpServer {
             }
             "prompts/list" => JsonRpcResponse::ok(id, json!({ "prompts": [] })),
             "tools/call" => self.handle_tools_call(id, req.params.as_ref()),
-            unknown => JsonRpcResponse::err(
-                id,
-                METHOD_NOT_FOUND,
-                format!("method not found: {unknown}"),
-            ),
+            unknown => {
+                JsonRpcResponse::err(id, METHOD_NOT_FOUND, format!("method not found: {unknown}"))
+            }
         };
 
         Some(resp)

@@ -8,7 +8,7 @@ pub mod schema;
 
 pub const CRATE_NAME: &str = "mosu-index";
 
-pub use ingest::{IndexStore, IngestStats};
+pub use ingest::{IndexStore, IngestStats, SourceFreshness};
 pub use revision::{data_revision, revision_of};
 pub use sandbox::{
     ColumnSchema, ReadOnlySqlSandbox, SchemaDescription, SqlQueryResult, TableSchema,
@@ -195,7 +195,9 @@ mod tests {
                     author_name: Some("我".to_string()),
                     content: "太棒了".to_string(),
                     timestamp_ms: Some(1_700_000_060_000),
+                    ..MomentComment::default()
                 }],
+                ..Moment::default()
             }],
         }
     }

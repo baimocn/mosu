@@ -312,7 +312,8 @@ pub fn redact_secrets(text: &str, known_secrets: &[String]) -> String {
 fn sensitive_key_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)key|token|secret|password|authorization").expect("valid sensitive key regex")
+        Regex::new(r"(?i)key|token|secret|password|authorization")
+            .expect("valid sensitive key regex")
     })
 }
 
@@ -420,7 +421,9 @@ fn redact_secrets_with_capture(text: &str, secrets: &mut HashSet<String>) -> Str
 
 fn strip_matching_quotes(value: &str) -> (Option<char>, &str) {
     let bytes = value.as_bytes();
-    if bytes.len() >= 2 && (bytes[0] == b'"' || bytes[0] == b'\'') && bytes[0] == bytes[bytes.len() - 1]
+    if bytes.len() >= 2
+        && (bytes[0] == b'"' || bytes[0] == b'\'')
+        && bytes[0] == bytes[bytes.len() - 1]
     {
         return (Some(bytes[0] as char), &value[1..value.len() - 1]);
     }

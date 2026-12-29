@@ -71,11 +71,24 @@ CREATE TABLE IF NOT EXISTS unified_moments (
     media_json    TEXT NOT NULL DEFAULT '[]',
     likes_json    TEXT NOT NULL DEFAULT '[]',
     comments_json TEXT NOT NULL DEFAULT '[]',
+    meta_json     TEXT NOT NULL DEFAULT '{}',
     PRIMARY KEY (source, id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_unified_moments_ts
     ON unified_moments (timestamp_ms);
+
+CREATE TABLE IF NOT EXISTS sync_metadata (
+    source               TEXT PRIMARY KEY,
+    last_attempt_at_ms   INTEGER,
+    last_success_at_ms   INTEGER,
+    last_status          TEXT NOT NULL DEFAULT 'never',
+    last_error           TEXT,
+    last_messages_synced INTEGER NOT NULL DEFAULT 0,
+    last_sessions_synced INTEGER NOT NULL DEFAULT 0,
+    last_newest_msg_ms   INTEGER,
+    is_full_sync         INTEGER NOT NULL DEFAULT 0
+);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
     content,
@@ -134,6 +147,22 @@ pub fn open_and_init(path: impl AsRef<Path>) -> Result<Connection> {
 /// on an existing SQLite connection.
 pub fn init_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(INIT_SCHEMA_SQL).map_err(db_err)?;
+    // Additive migration for pre-existing archives lacking `unified_moments.meta_json`.
+    let has_meta_json: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('unified_moments') WHERE name='meta_json')",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|v| v != 0)
+        .unwrap_or(false);
+    if !has_meta_json {
+        conn.execute(
+            "ALTER TABLE unified_moments ADD COLUMN meta_json TEXT NOT NULL DEFAULT '{}'",
+            [],
+        )
+        .map_err(db_err)?;
+    }
     conn.pragma_update(None, "user_version", SCHEMA_VERSION)
         .map_err(db_err)?;
     Ok(())
