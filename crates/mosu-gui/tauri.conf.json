@@ -31,7 +31,8 @@
       "assets/mosu-32.png",
       "assets/mosu-128.png",
       "assets/mosu-256.png",
-      "assets/mosu-512.png"
+      "assets/mosu-512.png",
+      "assets/mosu.ico"
     ]
   }
 }

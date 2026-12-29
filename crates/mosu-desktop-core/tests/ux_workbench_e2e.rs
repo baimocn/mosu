@@ -130,7 +130,8 @@ fn ux_01_cache_storage_stats_and_safe_cleanup_preserves_vault() {
 async fn ux_02_system_diagnostics_and_demo_mode_isolation() {
     let tmp = TempDir::new().unwrap();
     let idx_path = tmp.path().join("index.db");
-    let _store = IndexStore::open(&idx_path).unwrap();
+    let store = IndexStore::open(&idx_path).unwrap();
+    drop(store);
 
     let cfg = GuiConfig {
         llm: Some(GuiLlmConfig {
@@ -248,6 +249,7 @@ fn ux_03_duo_report_metrics_and_offline_html_export() {
         messages: msgs.clone(),
     };
     store.ingest_source(&src).unwrap();
+    drop(store);
 
     let archive = Archive::Index(idx_path);
 
