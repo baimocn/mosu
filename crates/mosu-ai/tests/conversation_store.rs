@@ -726,3 +726,74 @@ fn second_connection_does_not_interrupt_active_task_without_explicit_recovery() 
         TurnStatus::InProgress
     );
 }
+
+#[test]
+fn alpha8_and_neon_round_trip_preserves_archive_and_task_history() {
+    let path = TestDb::new("reader_compat");
+    let archived;
+    let task = crashed_running_task("turn", "c");
+    {
+        let store = AiStore::open(&path.0).unwrap();
+        store.create_conversation("c", "合成会话").unwrap();
+        store.set_draft("c", "旧草稿").unwrap();
+        store.create_turn("c", "turn", "继续").unwrap();
+        store.save_task(&task).unwrap();
+        archived = store.set_archived("c", true).unwrap();
+        assert!(archived.archived_at_ms.is_some());
+    }
+    let conn = Connection::open(&path.0).unwrap();
+    let version = || {
+        conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+            .unwrap()
+    };
+    assert_eq!(version(), 4);
+    conn.pragma_update(None, "user_version", 5).unwrap();
+    {
+        let store = AiStore::open(&path.0).unwrap();
+        assert_eq!(store.get_conversation("c").unwrap().unwrap(), archived);
+        assert_eq!(version(), 4);
+    }
+    // alpha.8 names columns explicitly and has no knowledge of archive state.
+    conn.execute_batch(
+        "UPDATE conversations SET draft = '旧版编辑' WHERE id = 'c';
+         INSERT INTO conversations(id,title,created_at_ms,updated_at_ms,scope_json,draft)
+         VALUES ('d','旧版新增',1,1,'{}','');",
+    )
+    .unwrap();
+    let store = AiStore::open(&path.0).unwrap();
+    let c = store.get_conversation("c").unwrap().unwrap();
+    assert_eq!(c.draft, "旧版编辑");
+    assert_eq!(c.archived_at_ms, archived.archived_at_ms);
+    assert!(
+        store
+            .get_conversation("d")
+            .unwrap()
+            .unwrap()
+            .archived_at_ms
+            .is_none()
+    );
+    assert_eq!(store.get_task("turn").unwrap().unwrap(), task);
+    assert_eq!(
+        store.get_turn("turn").unwrap().unwrap().status,
+        TurnStatus::InProgress
+    );
+    assert_eq!(version(), 4);
+}
+
+#[test]
+fn unknown_or_incompatible_version_is_rejected_without_writes() {
+    for version in [5, 6, 99] {
+        let path = TestDb::new("reject_schema");
+        {
+            let conn = Connection::open(&path.0).unwrap();
+            conn.execute_batch("CREATE TABLE conversations(id TEXT, archived_at_ms TEXT);")
+                .unwrap();
+            conn.pragma_update(None, "user_version", version).unwrap();
+        }
+        let before = std::fs::read(&path.0).unwrap();
+        assert!(
+            matches!(AiStore::open(&path.0), Err(StoreError::UnsupportedSchemaVersion(v)) if v == version)
+        );
+        assert_eq!(before, std::fs::read(&path.0).unwrap());
+    }
+}

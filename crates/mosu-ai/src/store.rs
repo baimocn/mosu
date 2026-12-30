@@ -355,7 +355,11 @@ pub enum ExecutionOutcome {
     TurnTerminal,
 }
 
-const SCHEMA_VERSION: i64 = 5;
+// user_version is the minimum compatible reader. alpha.8 uses explicit column
+// lists, so a nullable archive timestamp needs no new reader. Version 5 was
+// used by Neon. Reserve 6+ for future breaking migrations.
+const COMPATIBLE_READER: i64 = 4;
+const NEON_ARCHIVE_VERSION: i64 = 5;
 const CONVERSATION_COLUMNS: &str =
     "id, title, created_at_ms, updated_at_ms, scope_json, draft, archived_at_ms";
 const TURN_COLUMNS: &str = "id, conversation_id, sequence, user_text, assistant_text, status, \
@@ -366,20 +370,46 @@ pub struct AiStore {
     conn: Connection,
 }
 
+fn check_reader_compatibility(conn: &Connection) -> Result<i64> {
+    let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    match version {
+        0..=COMPATIBLE_READER => Ok(version),
+        NEON_ARCHIVE_VERSION => {
+            // Only normalize Neon's additive schema, never an arbitrary v5.
+            let compatible: bool = conn.query_row(
+                r#"SELECT count(*) = 7
+                    AND sum(name IN ('id','title','created_at_ms','updated_at_ms','scope_json','draft')) = 6
+                    AND sum(name = 'archived_at_ms' AND upper(type) = 'INTEGER'
+                        AND "notnull" = 0 AND dflt_value IS NULL AND pk = 0 AND hidden = 0) = 1
+                    AND (SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name IN
+                        ('turns','conversation_summaries','tasks','execution_events',
+                         'memory_candidates','memories','action_audit')) = 7
+                   FROM pragma_table_xinfo('conversations')"#,
+                [],
+                |row| row.get(0),
+            )?;
+            if !compatible {
+                return Err(StoreError::UnsupportedSchemaVersion(version));
+            }
+            Ok(version)
+        }
+        _ => Err(StoreError::UnsupportedSchemaVersion(version)),
+    }
+}
+
 impl AiStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let conn = Connection::open(path)?;
+        let mut conn = Connection::open(path)?;
+        // Reject unknown databases before changing even their journal mode.
+        check_reader_compatibility(&conn)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if version > SCHEMA_VERSION {
-            return Err(StoreError::UnsupportedSchemaVersion(version));
-        }
-        let tx = conn.unchecked_transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let version = check_reader_compatibility(&tx)?;
         tx.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS memory_candidates (
@@ -474,7 +504,9 @@ impl AiStore {
             "TEXT NOT NULL DEFAULT ''",
         )?;
         ensure_column(&tx, "conversations", "archived_at_ms", "INTEGER")?;
-        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        if version != COMPATIBLE_READER {
+            tx.pragma_update(None, "user_version", COMPATIBLE_READER)?;
+        }
         tx.commit()?;
         Ok(Self { conn })
     }
