@@ -34,6 +34,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
+use crate::agent_session::ActiveTurn;
 use crate::state::{
     AppRuntimeState, GlobalUiState, ai_db_path, exports_dir, resolve_index_path, runs_dir,
 };
@@ -277,10 +278,7 @@ fn parse_protocol(raw: &str) -> Option<ApiProtocol> {
 }
 
 fn open_ai_store() -> Result<AiStore, String> {
-    let path = ai_db_path();
-    let store = AiStore::open(&path).map_err(|e| format!("打开管家会话库失败：{e}"))?;
-    let _ = store.recover_interrupted();
-    Ok(store)
+    AiStore::open(ai_db_path()).map_err(|e| format!("打开管家会话库失败：{e}"))
 }
 
 #[tauri::command]
@@ -732,6 +730,8 @@ pub async fn send_agent_turn(
         return Err("请先在「系统设置 → 模型接入」配置端点、Key 和管家模型。".to_string());
     }
 
+    let active =
+        ActiveTurn::acquire(&ai_db_path()).map_err(|e| format!("保护执行轮次失败：{e}"))?;
     let store = open_ai_store()?;
     store
         .set_scope(&conversation_id, &scope)
@@ -757,6 +757,7 @@ pub async fn send_agent_turn(
             resume: false,
         },
         llm,
+        active,
     );
 
     Ok(turn)
@@ -784,6 +785,8 @@ pub async fn retry_agent_turn(
     if llm.base_url.is_empty() || llm.api_key.is_empty() || llm.collect_model.is_empty() {
         return Err("请先在「系统设置 → 模型接入」配置端点、Key 和管家模型。".to_string());
     }
+    let active =
+        ActiveTurn::acquire(&ai_db_path()).map_err(|e| format!("保护执行轮次失败：{e}"))?;
     let store = open_ai_store()?;
     let turn = store
         .retry_turn(&conversation_id, &turn_id, previous_generation)
@@ -802,6 +805,7 @@ pub async fn retry_agent_turn(
             resume,
         },
         llm,
+        active,
     );
 
     Ok(turn)
@@ -812,6 +816,7 @@ fn launch_agent_stream(
     state: &State<'_, AppRuntimeState>,
     request: AgentConversationRequest,
     llm: ResolvedLlm,
+    active: ActiveTurn,
 ) {
     let cancel = CancellationHandle::new();
     state.register_cancellation(request.conversation_id.clone(), cancel.clone());
@@ -853,6 +858,7 @@ fn launch_agent_stream(
         .await;
         let state = app.state::<AppRuntimeState>();
         state.clear_cancellation(&conv_id);
+        drop(active);
     });
 }
 

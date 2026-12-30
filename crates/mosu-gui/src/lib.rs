@@ -3,6 +3,7 @@
 //! - Custom `mosu-media://` protocol for decrypted media & SILK->WAV audio streaming
 //! - System tray residency + always-on-top reminder window + multi-window privacy lock
 
+mod agent_session;
 pub mod commands;
 pub mod media_protocol;
 pub mod state;
@@ -16,6 +17,9 @@ use crate::sync_watcher::LiveSyncController;
 
 /// Launches the Tauri 2 desktop workbench.
 pub fn run() {
+    if let Err(err) = agent_session::recover_at_startup(&state::ai_db_path()) {
+        eprintln!("管家会话启动恢复失败：{err}");
+    }
     let runtime_state = AppRuntimeState::initialize();
     let live_sync = LiveSyncController::new();
 
