@@ -1,7 +1,10 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { clsx, type ClassValue } from 'clsx';
 import { twMerge } from 'tailwind-merge';
-import { ChevronDown, Search, X } from 'lucide-react';
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
+import { Check, ChevronDown, Copy, Search, X } from 'lucide-react';
+import { SPRING_SNAPPY } from '@/components/motion-kit/motion-primitives/springs';
+import { EASING_PRESETS } from '@/components/motion-kit/bezier-easing/presets';
 import type { Session, SourceKind } from '@/types/mosu';
 import { maskName } from '@/lib/demo';
 
@@ -22,7 +25,7 @@ export function Button({
   ...props
 }: ButtonProps) {
   const base =
-    'inline-flex items-center justify-center gap-1.5 rounded-lg font-medium transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed select-none whitespace-nowrap';
+    'inline-flex items-center justify-center gap-1.5 rounded-lg font-medium transition-[background-color,border-color,color,transform,opacity] duration-150 active:scale-[0.98] cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed disabled:active:scale-100 select-none whitespace-nowrap';
   const sizes = {
     xs: 'h-7 px-2.5 text-xs',
     sm: 'h-8 px-3 text-[13px]',
@@ -30,13 +33,12 @@ export function Button({
   };
   const variants = {
     primary:
-      'bg-[var(--accent-action)] text-white hover:bg-[var(--accent-action-hover)] shadow-xs',
+      'bg-[var(--accent-action)] text-white hover:bg-[var(--accent-action-hover)] border border-transparent shadow-xs',
     secondary:
-      'bg-[var(--bg-card)] text-[var(--text-primary)] border border-[var(--divider)] hover:bg-[var(--surface-hover)]',
+      'bg-[var(--bg-card)] text-[var(--text-primary)] border border-[var(--divider)] hover:bg-[var(--surface-hover)] hover:border-[color-mix(in_srgb,var(--text-muted)_36%,var(--divider))]',
     ghost:
       'bg-transparent text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]',
-    danger:
-      'bg-[var(--status-err)] text-white hover:opacity-90',
+    danger: 'bg-[var(--status-err)] text-white hover:opacity-90 border border-transparent',
   };
   return (
     <button
@@ -47,6 +49,120 @@ export function Button({
       {children}
     </button>
   );
+}
+
+/** Stateful tactile copy button with spring icon morph & reduced-motion fallback. */
+export function CopyActionButton({
+  text,
+  label = '复制',
+  copiedLabel = '已复制',
+  size = 'xs',
+  className,
+  onCopied,
+}: {
+  text: string;
+  label?: string;
+  copiedLabel?: string;
+  size?: 'xs' | 'sm';
+  className?: string;
+  onCopied?: () => void;
+}) {
+  const [copied, setCopied] = useState(false);
+  const reduced = useReducedMotion();
+
+  async function handleCopy() {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+      onCopied?.();
+      window.setTimeout(() => setCopied(false), 1600);
+    } catch {
+      setCopied(false);
+    }
+  }
+
+  return (
+    <Button
+      variant="secondary"
+      size={size}
+      onClick={handleCopy}
+      aria-label={copied ? copiedLabel : label}
+      className={cn(
+        copied && 'border-[var(--status-ok)] text-[var(--status-ok)]',
+        className
+      )}
+    >
+      <AnimatePresence mode="wait" initial={false}>
+        {copied ? (
+          <motion.span
+            key="copied"
+            initial={{ opacity: 0, scale: reduced ? 1 : 0.72 }}
+            animate={{ opacity: 1, scale: 1 }}
+            exit={{ opacity: 0, scale: reduced ? 1 : 0.72 }}
+            transition={{ duration: reduced ? 0.01 : 0.14 }}
+            className="inline-flex items-center"
+          >
+            <Check className="h-3.5 w-3.5" />
+          </motion.span>
+        ) : (
+          <motion.span
+            key="idle"
+            initial={{ opacity: 0, scale: reduced ? 1 : 0.72 }}
+            animate={{ opacity: 1, scale: 1 }}
+            exit={{ opacity: 0, scale: reduced ? 1 : 0.72 }}
+            transition={{ duration: reduced ? 0.01 : 0.14 }}
+            className="inline-flex items-center"
+          >
+            <Copy className="h-3.5 w-3.5" />
+          </motion.span>
+        )}
+      </AnimatePresence>
+      <span aria-live="polite">{copied ? copiedLabel : label}</span>
+    </Button>
+  );
+}
+
+/** Smooth tabular-nums KPI counter powered by golden Bézier easing. */
+export function RollingMetric({
+  value,
+  durationMs = 520,
+  formatter,
+  className,
+}: {
+  value: number;
+  durationMs?: number;
+  formatter?: (n: number) => string;
+  className?: string;
+}) {
+  const reduced = useReducedMotion();
+  const [display, setDisplay] = useState(value);
+  const prevRef = useRef(value);
+
+  useEffect(() => {
+    const startVal = prevRef.current;
+    const endVal = value;
+    prevRef.current = endVal;
+    if (reduced || !Number.isFinite(endVal) || startVal === endVal) {
+      setDisplay(endVal);
+      return;
+    }
+
+    let rafId = 0;
+    const startedAt = performance.now();
+    const tick = (now: number) => {
+      const progress = Math.min(1, (now - startedAt) / durationMs);
+      const eased = EASING_PRESETS.enter.fn(progress);
+      setDisplay(Math.round(startVal + (endVal - startVal) * eased));
+      if (progress < 1) {
+        rafId = window.requestAnimationFrame(tick);
+      }
+    };
+    rafId = window.requestAnimationFrame(tick);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [value, durationMs, reduced]);
+
+  const formatted = formatter ? formatter(display) : display.toLocaleString('zh-CN');
+  return <span className={cn('tabular-nums-strict', className)}>{formatted}</span>;
 }
 
 export function SourceBadge({
@@ -66,8 +182,11 @@ export function SourceBadge({
       style={{
         color: isWechat ? 'var(--brand-wechat)' : 'var(--brand-qq)',
         backgroundColor: isWechat
-          ? 'color-mix(in srgb, var(--brand-wechat) 12%, transparent)'
-          : 'color-mix(in srgb, var(--brand-qq) 12%, transparent)',
+          ? 'color-mix(in srgb, var(--brand-wechat) 11%, transparent)'
+          : 'color-mix(in srgb, var(--brand-qq) 11%, transparent)',
+        border: isWechat
+          ? '1px solid color-mix(in srgb, var(--brand-wechat) 22%, transparent)'
+          : '1px solid color-mix(in srgb, var(--brand-qq) 22%, transparent)',
       }}
     >
       {isWechat ? '微信' : 'QQ NT'}
@@ -81,7 +200,7 @@ export function PillBadge({
   className,
 }: {
   children: React.ReactNode;
-  tone?: 'neutral' | 'ok' | 'warn' | 'err' | 'wechat' | 'qq';
+  tone?: 'neutral' | 'ok' | 'warn' | 'err' | 'wechat' | 'qq' | 'seal';
   className?: string;
 }) {
   const toneStyles: Record<string, React.CSSProperties> = {
@@ -91,23 +210,27 @@ export function PillBadge({
     },
     ok: {
       color: 'var(--status-ok)',
-      backgroundColor: 'color-mix(in srgb, var(--status-ok) 13%, transparent)',
+      backgroundColor: 'color-mix(in srgb, var(--status-ok) 12%, transparent)',
     },
     warn: {
       color: 'var(--status-warn)',
-      backgroundColor: 'color-mix(in srgb, var(--status-warn) 14%, transparent)',
+      backgroundColor: 'color-mix(in srgb, var(--status-warn) 13%, transparent)',
     },
     err: {
       color: 'var(--status-err)',
-      backgroundColor: 'color-mix(in srgb, var(--status-err) 14%, transparent)',
+      backgroundColor: 'color-mix(in srgb, var(--status-err) 13%, transparent)',
     },
     wechat: {
       color: 'var(--brand-wechat)',
-      backgroundColor: 'color-mix(in srgb, var(--brand-wechat) 13%, transparent)',
+      backgroundColor: 'color-mix(in srgb, var(--brand-wechat) 12%, transparent)',
     },
     qq: {
       color: 'var(--brand-qq)',
-      backgroundColor: 'color-mix(in srgb, var(--brand-qq) 13%, transparent)',
+      backgroundColor: 'color-mix(in srgb, var(--brand-qq) 12%, transparent)',
+    },
+    seal: {
+      color: 'var(--accent-seal)',
+      backgroundColor: 'var(--accent-seal-soft)',
     },
   };
   return (
@@ -125,18 +248,31 @@ export function PillBadge({
 
 export function Card({
   children,
+  variant = 'default',
   className,
 }: {
   children: React.ReactNode;
+  variant?: 'default' | 'elevated' | 'recessed' | 'interactive';
   className?: string;
 }) {
+  const styles = {
+    default: 'bg-[var(--bg-card)] border-[var(--divider)]',
+    elevated: 'bg-[var(--bg-card)] border-[var(--divider)]',
+    recessed: 'bg-[var(--bg-card-elevated)] border-[var(--divider-subtle)]',
+    interactive:
+      'bg-[var(--bg-card)] border-[var(--divider)] transition-[border-color,background-color] duration-150 hover:border-[color-mix(in_srgb,var(--accent-primary)_42%,var(--divider))]',
+  };
   return (
     <div
-      className={cn(
-        'rounded-xl border border-[var(--divider)] bg-[var(--bg-card)]',
-        className
-      )}
-      style={{ boxShadow: 'var(--shadow-subtle)' }}
+      className={cn('rounded-xl border', styles[variant], className)}
+      style={{
+        boxShadow:
+          variant === 'elevated'
+            ? 'var(--shadow-elevated)'
+            : variant === 'recessed'
+              ? 'none'
+              : 'var(--shadow-subtle)',
+      }}
     >
       {children}
     </div>
@@ -150,7 +286,7 @@ export function Input({
   return (
     <input
       className={cn(
-        'h-8 w-full rounded-lg border border-[var(--divider)] bg-[var(--bg-input)] px-2.5 text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-primary)] focus:outline-none',
+        'h-8 w-full rounded-lg border border-[var(--divider)] bg-[var(--bg-input)] px-2.5 text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-[border-color,box-shadow] duration-150 focus:border-[var(--accent-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--focus-ring)]',
         className
       )}
       {...props}
@@ -165,7 +301,7 @@ export function Textarea({
   return (
     <textarea
       className={cn(
-        'w-full rounded-lg border border-[var(--divider)] bg-[var(--bg-input)] p-2.5 text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-primary)] focus:outline-none resize-none',
+        'w-full rounded-lg border border-[var(--divider)] bg-[var(--bg-input)] p-2.5 text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-[border-color,box-shadow] duration-150 focus:border-[var(--accent-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--focus-ring)] resize-none',
         className
       )}
       {...props}
@@ -182,25 +318,38 @@ export function SubTabs<T extends string>({
   value: T;
   onChange: (next: T) => void;
 }) {
+  const indicatorId = useId();
   return (
-    <div className="inline-flex items-center gap-1 rounded-lg border border-[var(--divider)] bg-[var(--bg-card-elevated)] p-1">
+    <div
+      role="tablist"
+      className="inline-flex items-center gap-1 rounded-lg border border-[var(--divider)] bg-[var(--bg-card-elevated)] p-1"
+    >
       {tabs.map((tab) => {
         const active = tab.id === value;
         return (
           <button
             key={tab.id}
             type="button"
+            role="tab"
+            aria-selected={active}
             onClick={() => onChange(tab.id)}
             className={cn(
-              'inline-flex items-center gap-1.5 rounded-md px-3 py-1 text-xs font-medium transition-colors cursor-pointer',
+              'relative inline-flex h-7 items-center gap-1.5 rounded-md px-3 text-xs font-medium transition-colors duration-150 cursor-pointer select-none',
               active
-                ? 'bg-[var(--bg-card)] text-[var(--text-primary)] shadow-xs'
+                ? 'text-[var(--text-primary)]'
                 : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
             )}
           >
-            <span>{tab.label}</span>
+            {active && (
+              <motion.span
+                layoutId={`mosu-subtab-${indicatorId}`}
+                transition={SPRING_SNAPPY}
+                className="absolute inset-0 rounded-md border border-[var(--divider)] bg-[var(--bg-card)] shadow-xs"
+              />
+            )}
+            <span className="relative z-10">{tab.label}</span>
             {tab.badge !== undefined && (
-              <span className="rounded-full bg-[var(--bg-card-elevated)] px-1.5 py-0.2 text-[10px] text-[var(--text-muted)]">
+              <span className="relative z-10 rounded-full bg-[var(--bg-card-elevated)] px-1.5 text-[10px] tabular-nums-strict text-[var(--text-muted)]">
                 {tab.badge}
               </span>
             )}
@@ -240,18 +389,18 @@ export function DialogModal({
   if (!open) return null;
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[2px]"
       onClick={onClose}
     >
       <div
         className={cn(
-          'flex max-h-[85vh] w-full flex-col overflow-hidden rounded-xl border border-[var(--divider)] bg-[var(--bg-card)]',
+          'flex max-h-[85vh] w-full flex-col overflow-hidden rounded-2xl border border-[var(--divider)] bg-[var(--bg-card)]',
           maxWidthClass
         )}
         style={{ boxShadow: 'var(--shadow-popover)' }}
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-start justify-between gap-3 border-b border-[var(--divider)] px-5 py-3.5">
+        <div className="flex items-start justify-between gap-3 border-b border-[var(--divider)] px-5 py-4">
           <div>
             <h3 className="font-serif-cjk text-base font-semibold text-[var(--text-primary)]">
               {title}
@@ -262,6 +411,7 @@ export function DialogModal({
           </div>
           <button
             type="button"
+            aria-label="关闭弹窗"
             onClick={onClose}
             className="rounded-md p-1 text-[var(--text-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
           >
@@ -270,7 +420,7 @@ export function DialogModal({
         </div>
         <div className="overflow-y-auto px-5 py-4">{children}</div>
         {footer && (
-          <div className="flex items-center justify-end gap-2 border-t border-[var(--divider)] bg-[var(--bg-card-elevated)]/50 px-5 py-3">
+          <div className="flex items-center justify-end gap-2 border-t border-[var(--divider)] bg-[var(--bg-card-elevated)]/60 px-5 py-3">
             {footer}
           </div>
         )}
@@ -338,7 +488,7 @@ export function SessionCombobox({
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
-        className="flex h-8 w-full items-center justify-between gap-2 rounded-lg border border-[var(--divider)] bg-[var(--bg-input)] px-2.5 text-left text-[13px] text-[var(--text-primary)] hover:border-[var(--accent-primary)] cursor-pointer"
+        className="flex h-8 w-full items-center justify-between gap-2 rounded-lg border border-[var(--divider)] bg-[var(--bg-input)] px-2.5 text-left text-[13px] text-[var(--text-primary)] transition-colors duration-150 hover:border-[var(--accent-primary)] cursor-pointer"
       >
         <span className="flex min-w-0 items-center gap-1.5 truncate">
           {selected ? (
@@ -407,7 +557,7 @@ export function SessionCombobox({
                     <SourceBadge source={s.source} compact />
                     <span className="truncate">{maskName(s.title, demoMode)}</span>
                   </span>
-                  <span className="shrink-0 text-[11px] text-[var(--text-muted)]">
+                  <span className="shrink-0 text-[11px] tabular-nums-strict text-[var(--text-muted)]">
                     {s.message_count} 条
                   </span>
                 </button>

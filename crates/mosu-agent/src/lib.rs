@@ -40,7 +40,7 @@ pub use models::{
     ALL_FAMILIES, ApiProtocol, DetectedModel, EndpointConfig, EndpointModelEntry,
     ModelAvailability, ModelCatalog, ModelCatalogItem, ModelFamilyGroup, ModelFamilyId,
     ModelFamilyInfo, StageModelRouting, StageModelSpec, build_catalog, classify_model_family,
-    detect_models_from_endpoint, is_model_enabled, parse_detected_models_json,
+    detect_models_from_endpoint, infer_model_limits, is_model_enabled, parse_detected_models_json,
 };
 pub use runs::{
     AgentEvent, AgentStep, MAX_RUNS, RunRecord, RunStatus, RunStore, RunSummary, default_runs_dir,

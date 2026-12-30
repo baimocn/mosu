@@ -1,11 +1,13 @@
 import { useMemo, useState } from 'react';
 import {
   AlertCircle,
+  ArrowRight,
   ArrowUpRight,
   Bookmark,
+  Camera,
   CheckCircle2,
   Clock,
-  FolderArchive,
+  HeartHandshake,
   MessageSquare,
   RefreshCw,
   Search,
@@ -22,7 +24,8 @@ import type {
 } from '@/types/mosu';
 import { formatCount, formatDateTime, formatShortTime } from '@/lib/format';
 import { maskContent, maskName } from '@/lib/demo';
-import { Button, Card, PillBadge, SourceBadge } from '@/components/ui';
+import { ContactAvatar } from '@/components/ContactAvatar';
+import { Button, PillBadge, RollingMetric, SourceBadge } from '@/components/ui';
 
 export function HomeView({
   snapshot,
@@ -44,6 +47,7 @@ export function HomeView({
   onToggleDemo: () => void;
 }) {
   const [memoryIdx, setMemoryIdx] = useState(0);
+  const [sessionFilter, setSessionFilter] = useState<'all' | SourceKind>('all');
 
   const textMemories = useMemo(
     () =>
@@ -60,19 +64,27 @@ export function HomeView({
   const total = Math.max(1, overview.total_messages);
   const selfRatio = ((overview.my_messages / total) * 100).toFixed(1);
   const wechatPct = Math.round((overview.by_source.wechat / total) * 100);
-  const qqPct = Math.round((overview.by_source.qqnt / total) * 100);
+  const qqPct = Math.max(0, 100 - wechatPct);
 
-  const recentSessions = useMemo(() => snapshot.sessions.slice(0, 8), [snapshot.sessions]);
+  const recentSessions = useMemo(() => {
+    const filtered =
+      sessionFilter === 'all'
+        ? snapshot.sessions
+        : snapshot.sessions.filter((s) => s.source === sessionFilter);
+    return filtered.slice(0, 9);
+  }, [snapshot.sessions, sessionFilter]);
 
   return (
-    <div className="h-full overflow-y-auto px-6 py-5">
-      <div className="mx-auto max-w-6xl space-y-5">
+    <div className="h-full overflow-y-auto px-6 py-6">
+      <div className="mx-auto max-w-6xl space-y-7">
         {ui.archive_error && (
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--status-err)]/35 bg-[var(--status-err)]/10 px-4 py-3 text-xs text-[var(--status-err)]">
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--status-err)]/35 bg-[var(--status-err)]/10 px-4 py-3 text-xs text-[var(--status-err)]">
             <div className="flex items-start gap-2 min-w-0">
               <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
               <div className="min-w-0">
-                <div className="font-semibold">本地索引读取失败（未回退为演示数据，以保护原归档状态）</div>
+                <div className="font-semibold">
+                  本地索引读取失败（未回退为演示数据，以保护原归档状态）
+                </div>
                 <div className="mt-0.5 break-all opacity-90">
                   {ui.demo_mode ? '请关闭演示脱敏后前往数据中心排查索引文件。' : ui.archive_error}
                 </div>
@@ -84,351 +96,332 @@ export function HomeView({
           </div>
         )}
 
-        {/* Hero Memory Card */}
-        <div
-          className="relative overflow-hidden rounded-2xl bg-[var(--bg-hero)] p-6 text-[var(--text-on-hero)]"
-          style={{ boxShadow: 'var(--shadow-subtle)' }}
+        {/* Magazine Editorial Masthead: Memory Folio + Integrated Archive Monument */}
+        <section
+          className="mosu-hero-surface relative overflow-hidden rounded-2xl border border-white/10 p-6 sm:p-7"
+          style={{ boxShadow: 'var(--shadow-elevated)' }}
         >
-          <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-            <div className="flex flex-col justify-between lg:col-span-8">
-              <div>
-                <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--text-on-rail-muted)]">
-                  <span>聊天回忆</span>
+          <div className="grid grid-cols-1 gap-7 lg:grid-cols-12">
+            {/* Left: Editorial Memory Folio with Vertical Cinnabar Seal */}
+            <div className="flex gap-4 lg:col-span-7">
+              <div
+                aria-hidden="true"
+                className="mosu-vertical-seal hidden h-fit shrink-0 rounded-md px-1 py-2 font-serif-cjk text-[11px] font-semibold sm:block"
+              >
+                卷宗拾遗
+              </div>
+              <div className="flex min-w-0 flex-1 flex-col justify-between">
+                <div>
+                  <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--text-on-hero-muted)]">
+                    <span className="font-mono-code tabular-nums-strict">
+                      {currentMemory ? formatDateTime(currentMemory.timestamp_ms) : '本地个人档案'}
+                    </span>
+                    {currentMemory && (
+                      <>
+                        <span className="opacity-45">·</span>
+                        <span className="font-medium text-[var(--text-on-hero)]">
+                          {currentMemory.is_self
+                            ? '我'
+                            : maskName(currentMemory.sender_name, ui.demo_mode)}
+                        </span>
+                      </>
+                    )}
+                  </div>
+                  <blockquote className="font-serif-cjk mt-3.5 max-w-[38ch] text-2xl leading-[1.6] font-medium text-[var(--text-on-hero)]">
+                    {currentMemory
+                      ? `“${maskContent(currentMemory.content, ui.demo_mode)}”`
+                      : '接入你的微信或 QQ NT 本地索引，让重要对话、图片与文件随时可回溯。'}
+                  </blockquote>
+                </div>
+
+                <div className="mt-6 flex flex-wrap items-center gap-2">
                   {currentMemory && (
                     <>
-                      <span>/</span>
-                      <span>{formatDateTime(currentMemory.timestamp_ms)}</span>
-                      <span>·</span>
-                      <span>
-                        {currentMemory.is_self
-                          ? '我'
-                          : maskName(currentMemory.sender_name, ui.demo_mode)}
-                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onJumpToMessage(
+                            currentMemory.source,
+                            currentMemory.session_id,
+                            currentMemory.id
+                          )
+                        }
+                        className="inline-flex h-8 items-center gap-1.5 rounded-full bg-[var(--rail-accent)] px-4 text-xs font-semibold text-[var(--bg-hero-deep)] transition-opacity hover:opacity-92 active:scale-[0.98] cursor-pointer"
+                      >
+                        回到原文
+                        <ArrowUpRight className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setMemoryIdx((i) => i + 1)}
+                        className="inline-flex h-8 items-center gap-1.5 rounded-full border border-white/15 bg-white/8 px-3.5 text-xs font-medium text-[var(--text-on-hero)] transition-colors hover:bg-white/16 cursor-pointer"
+                      >
+                        <RefreshCw className="h-3.5 w-3.5" />
+                        换一页
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onClipMessage(currentMemory)}
+                        className="inline-flex h-8 items-center gap-1.5 rounded-full border border-white/12 bg-white/6 px-3.5 text-xs font-medium text-[var(--text-on-hero)] transition-colors hover:bg-white/14 cursor-pointer"
+                      >
+                        <Bookmark className="h-3.5 w-3.5" />
+                        摘录
+                      </button>
                     </>
                   )}
+                  {ui.using_demo_fallback && (
+                    <button
+                      type="button"
+                      onClick={() => onNavigate('data', 'sync')}
+                      className="inline-flex h-8 items-center gap-1.5 rounded-full border border-white/25 px-3.5 text-xs font-medium text-[var(--text-on-hero)] hover:bg-white/10 cursor-pointer"
+                    >
+                      接入真实记录
+                    </button>
+                  )}
                 </div>
-                <blockquote className="font-serif-cjk mt-3 text-2xl leading-relaxed font-medium text-[var(--text-on-hero)]">
-                  {currentMemory
-                    ? `“${maskContent(currentMemory.content, ui.demo_mode)}”`
-                    : '接入你的微信或 QQ NT 本地索引，让重要对话与文件随时可回溯。'}
-                </blockquote>
-              </div>
-              <div className="mt-5 flex flex-wrap items-center gap-2">
-                {currentMemory && (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => setMemoryIdx((i) => i + 1)}
-                      className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-white/14 px-3 text-xs font-medium text-[var(--text-on-hero)] hover:bg-white/22 cursor-pointer"
-                    >
-                      <RefreshCw className="h-3.5 w-3.5" />
-                      换一条
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        onJumpToMessage(
-                          currentMemory.source,
-                          currentMemory.session_id,
-                          currentMemory.id
-                        )
-                      }
-                      className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[var(--rail-accent)] px-3 text-xs font-semibold text-[#0E241C] hover:opacity-92 cursor-pointer"
-                    >
-                      回到原文
-                      <ArrowUpRight className="h-3.5 w-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onClipMessage(currentMemory)}
-                      className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-white/10 px-3 text-xs font-medium text-[var(--text-on-hero)] hover:bg-white/18 cursor-pointer"
-                    >
-                      <Bookmark className="h-3.5 w-3.5" />
-                      摘录
-                    </button>
-                  </>
-                )}
-                {ui.using_demo_fallback && (
-                  <button
-                    type="button"
-                    onClick={() => onNavigate('data', 'sync')}
-                    className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-white/25 px-3 text-xs font-medium text-[var(--text-on-hero)] hover:bg-white/10 cursor-pointer"
-                  >
-                    接入我的真实记录
-                  </button>
-                )}
               </div>
             </div>
 
-            <div className="flex flex-col justify-between rounded-xl bg-black/18 p-4 lg:col-span-4">
-              <div className="flex items-baseline justify-between">
-                <span className="text-xs text-[var(--text-on-rail-muted)]">统一归档总量</span>
-                <span className="font-serif-cjk text-xl font-semibold">
-                  {formatCount(overview.total_messages)} 条
-                </span>
-              </div>
-              <div className="mt-3 space-y-2.5 text-xs">
-                <div>
-                  <div className="mb-1 flex justify-between">
-                    <span className="text-[var(--text-on-rail-muted)]">微信 WeChat</span>
-                    <span className="font-mono-code">
-                      {formatCount(overview.by_source.wechat)}
-                    </span>
-                  </div>
-                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/12">
+            {/* Right: Integrated Archive Monument (replaces redundant KPI card wall) */}
+            <div className="flex flex-col justify-between rounded-2xl border border-white/10 bg-black/22 p-5 backdrop-blur-xs lg:col-span-5">
+              <div>
+                <div className="flex items-baseline justify-between gap-2">
+                  <span className="text-xs text-[var(--text-on-hero-muted)]">统一归档总量</span>
+                  <span className="font-mono-code text-[11px] tabular-nums-strict text-[var(--text-on-hero-muted)]">
+                    最新 {formatDateTime(overview.last_ts_ms)}
+                  </span>
+                </div>
+                <div className="mt-1 flex items-baseline gap-2">
+                  <span className="font-serif-cjk text-4xl font-semibold tracking-tight text-[var(--text-on-hero)]">
+                    <RollingMetric value={overview.total_messages} formatter={formatCount} />
+                  </span>
+                  <span className="text-xs text-[var(--text-on-hero-muted)]">条跨平台记录</span>
+                </div>
+
+                {/* Single Sleek Stacked Source Bar */}
+                <div className="mt-4 space-y-1.5">
+                  <div className="flex h-2 w-full overflow-hidden rounded-full bg-white/12">
                     <div
-                      className="h-full rounded-full bg-[#70DBAE]"
+                      className="h-full bg-[var(--rail-accent)] transition-[width] duration-300"
                       style={{ width: `${wechatPct}%` }}
                     />
-                  </div>
-                </div>
-                <div>
-                  <div className="mb-1 flex justify-between">
-                    <span className="text-[var(--text-on-rail-muted)]">QQ NT</span>
-                    <span className="font-mono-code">{formatCount(overview.by_source.qqnt)}</span>
-                  </div>
-                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/12">
                     <div
-                      className="h-full rounded-full bg-[#55B8DF]"
+                      className="h-full bg-[var(--brand-qq)] transition-[width] duration-300"
                       style={{ width: `${qqPct}%` }}
                     />
                   </div>
+                  <div className="flex items-center justify-between text-[11px] text-[var(--text-on-hero-muted)]">
+                    <span className="flex items-center gap-1.5">
+                      <span className="h-2 w-2 rounded-full bg-[var(--rail-accent)]" />
+                      微信 {formatCount(overview.by_source.wechat)} ({wechatPct}%)
+                    </span>
+                    <span className="flex items-center gap-1.5">
+                      <span className="h-2 w-2 rounded-full bg-[var(--brand-qq)]" />
+                      QQ NT {formatCount(overview.by_source.qqnt)} ({qqPct}%)
+                    </span>
+                  </div>
                 </div>
               </div>
-              <div className="mt-3 flex items-center justify-between border-t border-white/10 pt-2.5 text-[11px] text-[var(--text-on-rail-muted)]">
-                <span>最新消息</span>
-                <span className="font-mono-code">
-                  {formatDateTime(overview.last_ts_ms)}
-                </span>
+
+              {/* Integrated 3-Metric Hairline Strip */}
+              <div className="mt-5 grid grid-cols-3 divide-x divide-white/12 border-t border-white/10 pt-3.5">
+                <div className="pr-3">
+                  <div className="text-[11px] text-[var(--text-on-hero-muted)]">本人发出</div>
+                  <div className="mt-0.5 font-mono-code text-base font-semibold tabular-nums-strict text-[var(--text-on-hero)]">
+                    <RollingMetric value={overview.my_messages} formatter={formatCount} />
+                  </div>
+                  <div className="text-[10px] text-[var(--text-on-hero-muted)]">{selfRatio}%</div>
+                </div>
+                <div className="px-3">
+                  <div className="text-[11px] text-[var(--text-on-hero-muted)]">会话总数</div>
+                  <div className="mt-0.5 font-mono-code text-base font-semibold tabular-nums-strict text-[var(--text-on-hero)]">
+                    <RollingMetric value={overview.total_sessions} formatter={formatCount} />
+                  </div>
+                  <div className="text-[10px] text-[var(--text-on-hero-muted)]">私聊与群聊</div>
+                </div>
+                <div className="pl-3">
+                  <div className="text-[11px] text-[var(--text-on-hero-muted)]">联系人</div>
+                  <div className="mt-0.5 font-mono-code text-base font-semibold tabular-nums-strict text-[var(--text-on-hero)]">
+                    <RollingMetric value={overview.total_contacts} formatter={formatCount} />
+                  </div>
+                  <div className="text-[10px] text-[var(--text-on-hero-muted)]">本地建档</div>
+                </div>
               </div>
             </div>
           </div>
-        </div>
+        </section>
 
-        {/* KPI Strip & Quick Entry */}
-        <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
-          <Card className="p-4">
-            <div className="text-xs text-[var(--text-muted)]">本人发出</div>
-            <div className="font-serif-cjk mt-1.5 text-3xl font-semibold text-[var(--text-primary)]">
-              {formatCount(overview.my_messages)}
+        {/* Open Two-Column Editorial Workspace (No boxed-card clutter) */}
+        <div className="grid grid-cols-1 items-start gap-8 lg:grid-cols-12">
+          {/* Left 7 Cols: Recent Conversations Stream */}
+          <section className="lg:col-span-7">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2 px-1">
+              <div className="flex items-center gap-3">
+                <h2 className="font-serif-cjk text-lg font-semibold text-[var(--text-primary)]">
+                  最近对话
+                </h2>
+                <div className="inline-flex items-center gap-0.5 rounded-full border border-[var(--divider)] bg-[var(--bg-card-elevated)] p-0.5 text-[11px]">
+                  {(['all', 'wechat', 'qqnt'] as const).map((src) => (
+                    <button
+                      key={src}
+                      type="button"
+                      onClick={() => setSessionFilter(src)}
+                      className={`h-6 rounded-full px-2.5 font-medium transition-colors cursor-pointer ${
+                        sessionFilter === src
+                          ? 'bg-[var(--bg-card)] text-[var(--text-primary)] shadow-xs'
+                          : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      {src === 'all' ? '全部' : src === 'wechat' ? '微信' : 'QQ'}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => onNavigate('chat')}
+                className="inline-flex items-center gap-1 text-xs font-medium text-[var(--accent-primary)] hover:underline cursor-pointer"
+              >
+                进入聊天档案
+                <ArrowRight className="h-3.5 w-3.5" />
+              </button>
             </div>
-            <div className="mt-1 text-xs text-[var(--text-secondary)]">
-              占全部消息 {selfRatio}%
-            </div>
-          </Card>
-          <Card className="p-4">
-            <div className="text-xs text-[var(--text-muted)]">会话总数</div>
-            <div className="font-serif-cjk mt-1.5 text-3xl font-semibold text-[var(--text-primary)]">
-              {formatCount(overview.total_sessions)}
-            </div>
-            <div className="mt-1 text-xs text-[var(--text-secondary)]">
-              跨平台按 (source, session_id) 隔离
-            </div>
-          </Card>
-          <Card className="p-4">
-            <div className="text-xs text-[var(--text-muted)]">活跃发言人 / 联系人</div>
-            <div className="font-serif-cjk mt-1.5 text-3xl font-semibold text-[var(--text-primary)]">
-              {formatCount(overview.total_contacts)}
-            </div>
-            <div className="mt-1 text-xs text-[var(--text-secondary)]">
-              本地只读归档，不写回原始客户端
-            </div>
-          </Card>
-        </div>
 
-        {/* Per-Platform Freshness Cards */}
-        <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-          {snapshot.freshness.map((item) => (
-            <FreshnessCard
-              key={item.source}
-              item={item}
-              onManage={() => onNavigate('data', 'sync')}
-            />
-          ))}
-        </div>
-
-        {/* Main Content Grid: Recent Sessions + Quick Actions */}
-        <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
-          <Card className="lg:col-span-8">
-            <div className="flex items-center justify-between border-b border-[var(--divider)] px-5 py-3.5">
-              <h2 className="font-serif-cjk text-base font-semibold text-[var(--text-primary)]">
-                最近会话
-              </h2>
-              <Button variant="secondary" size="xs" onClick={() => onNavigate('chat')}>
-                打开聊天工作台
-              </Button>
-            </div>
-            <div className="divide-y divide-[var(--divider)]">
+            <div className="space-y-1">
               {recentSessions.map((sess) => (
                 <button
                   key={`${sess.source}:${sess.id}`}
                   type="button"
                   onClick={() => onOpenSession(sess.source, sess.id)}
-                  className="flex w-full items-center justify-between gap-3 px-5 py-3 text-left transition-colors hover:bg-[var(--surface-hover)] cursor-pointer"
+                  className="group flex w-full items-center justify-between gap-3 rounded-xl border border-transparent px-3.5 py-2.5 text-left transition-[background-color,border-color] duration-150 hover:border-[var(--divider)] hover:bg-[var(--bg-card)] cursor-pointer"
                 >
                   <div className="flex min-w-0 items-center gap-3">
-                    <SourceBadge source={sess.source} compact />
+                    <ContactAvatar
+                      source={sess.source}
+                      username={sess.id}
+                      name={sess.title}
+                      demoMode={ui.demo_mode}
+                      size="md"
+                      tone={sess.source === 'qqnt' ? 'qqnt' : 'wechat'}
+                    />
                     <div className="min-w-0">
-                      <div className="truncate text-sm font-medium text-[var(--text-primary)]">
-                        {maskName(sess.title, ui.demo_mode)}
+                      <div className="flex items-center gap-2">
+                        <span className="truncate text-[14px] font-medium text-[var(--text-primary)]">
+                          {maskName(sess.title, ui.demo_mode)}
+                        </span>
+                        <SourceBadge source={sess.source} compact />
                       </div>
                       {sess.last_message_preview && (
-                        <div className="truncate text-xs text-[var(--text-muted)]">
+                        <div className="mt-0.5 truncate text-xs text-[var(--text-muted)]">
                           {maskContent(sess.last_message_preview, ui.demo_mode)}
                         </div>
                       )}
                     </div>
                   </div>
-                  <div className="flex shrink-0 items-center gap-4 text-xs text-[var(--text-muted)]">
-                    <span className="font-mono-code">{formatCount(sess.message_count)} 条</span>
-                    <span className="w-20 text-right font-mono-code">
+                  <div className="flex shrink-0 flex-col items-end gap-0.5 text-xs">
+                    <span className="font-mono-code text-[11px] tabular-nums-strict text-[var(--text-muted)]">
                       {formatShortTime(sess.last_message_ts_ms)}
+                    </span>
+                    <span className="font-mono-code text-[10px] tabular-nums-strict text-[var(--text-muted)] opacity-75">
+                      {formatCount(sess.message_count)} 条
                     </span>
                   </div>
                 </button>
               ))}
               {recentSessions.length === 0 && (
-                <div className="py-10 text-center text-xs text-[var(--text-muted)]">
-                  暂无会话记录，前往「数据与附件」接入本地数据。
+                <div className="rounded-2xl border border-dashed border-[var(--divider)] py-12 text-center text-xs text-[var(--text-muted)]">
+                  暂无会话记录，前往「数据同步」接入微信或 QQ NT 本地数据库。
                 </div>
               )}
             </div>
-          </Card>
+          </section>
 
-          <div className="space-y-4 lg:col-span-4">
-            <Card className="p-4">
-              <h3 className="font-serif-cjk text-sm font-semibold text-[var(--text-primary)]">
-                常用入口
-              </h3>
-              <div className="mt-3 space-y-1.5">
-                <QuickLink
-                  icon={<MessageSquare className="h-4 w-4" />}
-                  title="聊天浏览与回复建议"
-                  desc="双源时间线、语音与灯箱"
-                  onClick={() => onNavigate('chat')}
-                />
-                <QuickLink
-                  icon={<Search className="h-4 w-4" />}
-                  title="跨平台全文检索 (Ctrl+F)"
-                  desc="毫秒定位并脉冲高亮原文"
-                  onClick={onOpenSearch}
-                />
-                <QuickLink
+          {/* Right 5 Cols: 2x2 Action Tiles + Dual-Source Freshness Ledger */}
+          <aside className="space-y-6 lg:col-span-5">
+            <div>
+              <h2 className="font-serif-cjk mb-3 px-1 text-lg font-semibold text-[var(--text-primary)]">
+                起笔直达
+              </h2>
+              <div className="grid grid-cols-2 gap-2.5">
+                <ActionTile
                   icon={<Sparkles className="h-4 w-4" />}
-                  title="IM 管家多轮追问"
-                  desc="范围锁定、证据回跳与附件清单"
+                  title="问 IM 管家"
+                  desc="原话取证与长文复盘"
                   onClick={() => onNavigate('agent')}
                 />
-                <QuickLink
-                  icon={<FolderArchive className="h-4 w-4" />}
-                  title="按会话整理附件"
-                  desc="跨月同名消歧、预览与安全复制"
-                  onClick={() => onNavigate('data', 'attachments')}
+                <ActionTile
+                  icon={<Search className="h-4 w-4" />}
+                  title="全文检索"
+                  desc="毫秒定位跨平台原话"
+                  onClick={onOpenSearch}
+                />
+                <ActionTile
+                  icon={<HeartHandshake className="h-4 w-4" />}
+                  title="双人互动"
+                  desc="互动节奏与纪念年报"
+                  onClick={() => onNavigate('insights', 'duo')}
+                />
+                <ActionTile
+                  icon={<Camera className="h-4 w-4" />}
+                  title="朋友圈档案"
+                  desc="本地图影永久留存"
+                  onClick={() => onNavigate('insights', 'moments')}
                 />
               </div>
-            </Card>
+            </div>
 
-            <Card className="p-4">
-              <div className="flex items-start gap-2.5">
-                <Shield className="mt-0.5 h-4 w-4 shrink-0 text-[var(--accent-primary)]" />
-                <div className="min-w-0 flex-1">
-                  <div className="text-sm font-medium text-[var(--text-primary)]">
-                    隐私与演示脱敏
+            {/* Clean Dual-Source Freshness Section */}
+            <div className="rounded-2xl border border-[var(--divider)] bg-[var(--bg-card)]/75 p-4">
+              <div className="mb-3 flex items-center justify-between">
+                <span className="font-serif-cjk text-sm font-semibold text-[var(--text-primary)]">
+                  双端同步状态
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('data', 'sync')}
+                  className="text-xs font-medium text-[var(--accent-primary)] hover:underline cursor-pointer"
+                >
+                  同步与体检 →
+                </button>
+              </div>
+              <div className="divide-y divide-[var(--divider-subtle)]">
+                {snapshot.freshness.map((item) => (
+                  <FreshnessCompactRow key={item.source} item={item} />
+                ))}
+              </div>
+            </div>
+
+            {/* Restrained Privacy Seal Strip */}
+            <div className="flex items-center justify-between gap-3 rounded-2xl border border-[var(--divider-subtle)] bg-[var(--bg-card-elevated)]/70 px-4 py-3">
+              <div className="flex min-w-0 items-center gap-2.5">
+                <span className="mosu-seal-chip flex h-8 w-8 shrink-0 items-center justify-center rounded-xl">
+                  <Shield className="h-4 w-4" />
+                </span>
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-[var(--text-primary)]">
+                    演示脱敏与隐私遮挡
                   </div>
-                  <p className="mt-1 text-xs leading-relaxed text-[var(--text-muted)]">
-                    共享屏幕前可一键隐藏姓名、正文、路径与本地媒体；按 Ctrl+L 可同步遮挡全部窗口。
-                  </p>
-                  <Button
-                    variant={ui.demo_mode ? 'primary' : 'secondary'}
-                    size="xs"
-                    className="mt-3"
-                    onClick={onToggleDemo}
-                  >
-                    {ui.demo_mode ? '当前已开启脱敏 · 点击关闭' : '开启演示脱敏'}
-                  </Button>
+                  <div className="truncate text-[11px] text-[var(--text-muted)]">
+                    Ctrl+L 一键遮挡全部窗口
+                  </div>
                 </div>
               </div>
-            </Card>
-          </div>
+              <Button
+                variant={ui.demo_mode ? 'primary' : 'secondary'}
+                size="xs"
+                onClick={onToggleDemo}
+              >
+                {ui.demo_mode ? '已脱敏' : '开启脱敏'}
+              </Button>
+            </div>
+          </aside>
         </div>
       </div>
     </div>
   );
 }
 
-function FreshnessCard({
-  item,
-  onManage,
-}: {
-  item: SourceFreshness;
-  onManage: () => void;
-}) {
-  const statusMap: Record<string, { label: string; tone: 'ok' | 'err' | 'warn' | 'neutral' }> = {
-    ok: { label: '最近同步成功', tone: 'ok' },
-    failed: { label: '本次同步失败', tone: 'err' },
-    never: { label: '尚未同步', tone: 'neutral' },
-    demo: { label: '内置演示数据', tone: 'warn' },
-    unknown: { label: '旧版索引（未记同步时间）', tone: 'neutral' },
-    untracked: { label: '已入库（未记录本次同步）', tone: 'neutral' },
-  };
-  const badge = statusMap[item.last_status] ?? { label: item.last_status, tone: 'neutral' };
-
-  return (
-    <Card className="p-4">
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <SourceBadge source={item.source} />
-          <span className="text-sm font-medium text-[var(--text-primary)]">
-            {item.source === 'wechat' ? '微信同步状态' : 'QQ NT 同步状态'}
-          </span>
-        </div>
-        <PillBadge tone={badge.tone}>
-          {item.last_status === 'ok' ? (
-            <CheckCircle2 className="h-3 w-3" />
-          ) : item.last_status === 'failed' ? (
-            <AlertCircle className="h-3 w-3" />
-          ) : (
-            <Clock className="h-3 w-3" />
-          )}
-          {badge.label}
-        </PillBadge>
-      </div>
-      <div className="mt-3 grid grid-cols-2 gap-3 text-xs">
-        <div className="rounded-lg bg-[var(--bg-card-elevated)] px-3 py-2">
-          <div className="text-[var(--text-muted)]">最后成功同步</div>
-          <div className="font-mono-code mt-0.5 font-medium text-[var(--text-primary)]">
-            {item.last_success_at_ms ? formatDateTime(item.last_success_at_ms) : '未记录'}
-          </div>
-        </div>
-        <div className="rounded-lg bg-[var(--bg-card-elevated)] px-3 py-2">
-          <div className="text-[var(--text-muted)]">库内最新消息</div>
-          <div className="font-mono-code mt-0.5 font-medium text-[var(--text-primary)]">
-            {item.newest_message_ts_ms ? formatDateTime(item.newest_message_ts_ms) : '无消息'}
-          </div>
-        </div>
-      </div>
-      {item.last_error && (
-        <div className="mt-2.5 rounded-lg border border-[var(--status-err)]/25 bg-[var(--status-err)]/8 px-3 py-1.5 text-xs text-[var(--status-err)]">
-          失败原因：{item.last_error}
-        </div>
-      )}
-      <div className="mt-2.5 flex items-center justify-between text-[11px] text-[var(--text-muted)]">
-        <span>
-          {formatCount(item.message_count)} 条消息 · {formatCount(item.session_count)} 个会话
-        </span>
-        <button
-          type="button"
-          onClick={onManage}
-          className="font-medium text-[var(--accent-primary)] hover:underline cursor-pointer"
-        >
-          去同步 / 检查 →
-        </button>
-      </div>
-    </Card>
-  );
-}
-
-function QuickLink({
+function ActionTile({
   icon,
   title,
   desc,
@@ -443,15 +436,61 @@ function QuickLink({
     <button
       type="button"
       onClick={onClick}
-      className="flex w-full items-center gap-3 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-[var(--surface-hover)] cursor-pointer"
+      className="group flex flex-col items-start gap-2.5 rounded-2xl border border-[var(--divider)] bg-[var(--bg-card)] p-3.5 text-left transition-[border-color,background-color,transform] duration-150 hover:border-[var(--accent-primary)] hover:bg-[var(--bg-card)] active:scale-[0.985] cursor-pointer"
+      style={{ boxShadow: 'var(--shadow-subtle)' }}
     >
-      <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[var(--bg-card-elevated)] text-[var(--accent-primary)]">
+      <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-[var(--surface-selected)] text-[var(--accent-primary)] transition-transform duration-150 group-hover:scale-105">
         {icon}
       </span>
-      <div className="min-w-0">
-        <div className="text-[13px] font-medium text-[var(--text-primary)]">{title}</div>
-        <div className="truncate text-[11px] text-[var(--text-muted)]">{desc}</div>
+      <div>
+        <div className="text-[13px] font-semibold text-[var(--text-primary)]">{title}</div>
+        <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">{desc}</div>
       </div>
     </button>
+  );
+}
+
+function FreshnessCompactRow({ item }: { item: SourceFreshness }) {
+  const statusMap: Record<string, { label: string; tone: 'ok' | 'err' | 'warn' | 'neutral' }> = {
+    ok: { label: '同步正常', tone: 'ok' },
+    failed: { label: '同步失败', tone: 'err' },
+    never: { label: '尚未同步', tone: 'neutral' },
+    demo: { label: '演示数据', tone: 'warn' },
+    unknown: { label: '旧版索引', tone: 'neutral' },
+    untracked: { label: '已入库', tone: 'neutral' },
+  };
+  const badge = statusMap[item.last_status] ?? { label: item.last_status, tone: 'neutral' };
+  return (
+    <div className="py-2.5 first:pt-0 last:pb-0">
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <MessageSquare className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+          <span className="text-xs font-medium text-[var(--text-primary)]">
+            {item.source === 'wechat' ? '微信 WeChat' : 'QQ NT'}
+          </span>
+          <span className="font-mono-code text-[11px] tabular-nums-strict text-[var(--text-muted)]">
+            {formatCount(item.message_count)} 条
+          </span>
+        </div>
+        <PillBadge tone={badge.tone}>
+          {item.last_status === 'ok' ? (
+            <CheckCircle2 className="h-3 w-3" />
+          ) : item.last_status === 'failed' ? (
+            <AlertCircle className="h-3 w-3" />
+          ) : (
+            <Clock className="h-3 w-3" />
+          )}
+          {badge.label}
+        </PillBadge>
+      </div>
+      <div className="mt-1 flex items-center justify-between text-[11px] text-[var(--text-muted)]">
+        <span className="font-mono-code tabular-nums-strict">
+          最新 {item.newest_message_ts_ms ? formatDateTime(item.newest_message_ts_ms) : '—'}
+        </span>
+        <span className="font-mono-code tabular-nums-strict">
+          {formatCount(item.session_count)} 会话
+        </span>
+      </div>
+    </div>
   );
 }

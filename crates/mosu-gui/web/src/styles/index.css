@@ -1,76 +1,5 @@
 @import "tailwindcss";
-
-:root {
-  --bg-canvas: #F3F6F2;
-  --bg-sidebar: #EBF0EB;
-  --bg-rail: #102B22;
-  --rail-hover: #1B3D31;
-  --rail-selected: #22493B;
-  --text-on-rail: #F1F5EC;
-  --text-on-rail-muted: #9CB7AA;
-  --rail-accent: #70DBAE;
-  --bg-hero: #173C2F;
-  --text-on-hero: #F7F3E8;
-  --bg-card: #FFFFFF;
-  --bg-card-elevated: #EFF3EF;
-  --bg-input: #FCFDFB;
-  --surface-hover: #E8EFEA;
-  --surface-selected: #DCEEE3;
-  --text-primary: #14231D;
-  --text-secondary: #465D52;
-  --text-muted: #61756A;
-  --accent-primary: #087A50;
-  --accent-action: #087A50;
-  --accent-action-hover: #066341;
-  --brand-wechat: #087A50;
-  --brand-qq: #0B6E99;
-  --status-ok: #087A50;
-  --status-warn: #9A5809;
-  --status-err: #B63747;
-  --divider: #D8E1DB;
-  --bubble-self: #D5F6DE;
-  --bubble-self-text: #10281E;
-  --bubble-other: #FFFFFF;
-  --bubble-other-text: #14231D;
-  --shadow-subtle: 0 1px 2px rgba(16, 43, 34, 0.05), 0 4px 12px rgba(16, 43, 34, 0.04);
-  --shadow-popover: 0 10px 30px rgba(16, 43, 34, 0.14), 0 2px 6px rgba(16, 43, 34, 0.06);
-}
-
-.dark {
-  --bg-canvas: #0E1512;
-  --bg-sidebar: #131D18;
-  --bg-rail: #09100D;
-  --rail-hover: #15251E;
-  --rail-selected: #1C352B;
-  --text-on-rail: #EAF3ED;
-  --text-on-rail-muted: #84A394;
-  --rail-accent: #62D4A1;
-  --bg-hero: #163D2E;
-  --text-on-hero: #F7F3E8;
-  --bg-card: #17231D;
-  --bg-card-elevated: #202F27;
-  --bg-input: #1B2922;
-  --surface-hover: #22362D;
-  --surface-selected: #173D2D;
-  --text-primary: #EAF3ED;
-  --text-secondary: #B9CFC2;
-  --text-muted: #91AEA0;
-  --accent-primary: #62D4A1;
-  --accent-action: #0C7B57;
-  --accent-action-hover: #0E8E64;
-  --brand-wechat: #57D3A0;
-  --brand-qq: #55B8DF;
-  --status-ok: #57D3A0;
-  --status-warn: #E8A24A;
-  --status-err: #E66B7A;
-  --divider: #2A3B32;
-  --bubble-self: #1B6E43;
-  --bubble-self-text: #F2FAF5;
-  --bubble-other: #1F2D27;
-  --bubble-other-text: #EAF3ED;
-  --shadow-subtle: 0 1px 3px rgba(0, 0, 0, 0.25);
-  --shadow-popover: 0 12px 34px rgba(0, 0, 0, 0.45);
-}
+@import "./design-tokens.css";
 
 * {
   box-sizing: border-box;
@@ -87,33 +16,88 @@ body,
   overflow: hidden;
   background-color: var(--bg-canvas);
   color: var(--text-primary);
-  font-family: "Noto Sans CJK SC", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+  font-family: var(--font-sans);
   font-size: 14px;
   line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+}
+
+::selection {
+  background-color: color-mix(in srgb, var(--accent-primary) 22%, transparent);
+  color: var(--text-primary);
+}
+
+/* Fluent 2 keyboard-accessible focus ring */
+:where(button, a, input, textarea, select, [tabindex]):focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 2px;
 }
 
 .font-serif-cjk {
-  font-family: "Noto Serif CJK SC", "Source Han Serif SC", "Songti SC", "SimSun", Georgia, serif;
+  font-family: var(--font-serif);
 }
 
 .font-mono-code {
-  font-family: "JetBrains Mono", "Fira Code", "Cascadia Mono", ui-monospace, SFMono-Regular, monospace;
+  font-family: var(--font-mono);
+}
+
+.tabular-nums-strict {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Editorial xuan-paper hero surface with subtle ink-wash depth */
+.mosu-hero-surface {
+  background:
+    radial-gradient(120% 95% at 88% 12%, color-mix(in srgb, var(--rail-accent) 18%, transparent), transparent 60%),
+    radial-gradient(85% 95% at 8% 100%, color-mix(in srgb, var(--accent-seal) 12%, transparent), transparent 56%),
+    linear-gradient(135deg, var(--bg-hero) 0%, var(--bg-hero-deep) 100%);
+  color: var(--text-on-hero);
+}
+
+/* Outer Arc/Craft pine-smoke shell frame */
+.mosu-shell-frame {
+  background:
+    radial-gradient(48% 42% at 0% 0%, color-mix(in srgb, var(--rail-accent) 10%, transparent), transparent 72%),
+    radial-gradient(36% 36% at 0% 100%, color-mix(in srgb, var(--accent-seal) 7%, transparent), transparent 70%),
+    var(--bg-shell);
+}
+
+/* Floating xuan-paper main canvas sheet */
+.mosu-floating-sheet {
+  background-color: var(--bg-canvas);
+  box-shadow: var(--shadow-sheet);
+}
+
+/* Subtle seal accent badge */
+.mosu-seal-chip {
+  color: var(--accent-seal);
+  background-color: var(--accent-seal-soft);
+  border: 1px solid color-mix(in srgb, var(--accent-seal) 28%, transparent);
+}
+
+/* Vertical editorial cinnabar stamp */
+.mosu-vertical-seal {
+  writing-mode: vertical-rl;
+  letter-spacing: 0.16em;
+  color: var(--accent-seal);
+  border: 1px solid color-mix(in srgb, var(--accent-seal) 48%, transparent);
+  background-color: color-mix(in srgb, var(--accent-seal) 12%, transparent);
 }
 
 /* Custom restrained scrollbars */
 ::-webkit-scrollbar {
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
 }
 ::-webkit-scrollbar-track {
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: color-mix(in srgb, var(--text-muted) 28%, transparent);
-  border-radius: 999px;
+  background: color-mix(in srgb, var(--text-muted) 26%, transparent);
+  border-radius: var(--radius-pill);
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: color-mix(in srgb, var(--text-muted) 48%, transparent);
+  background: color-mix(in srgb, var(--text-muted) 46%, transparent);
 }
 
 /* Markdown typography for IM Butler & Notes */
@@ -122,12 +106,13 @@ body,
   font-size: 14px;
   line-height: 1.68;
   word-break: break-word;
+  max-width: 68ch;
 }
 .mosu-prose h1,
 .mosu-prose h2,
 .mosu-prose h3,
 .mosu-prose h4 {
-  font-family: "Noto Serif CJK SC", "Songti SC", serif;
+  font-family: var(--font-serif);
   font-weight: 600;
   color: var(--text-primary);
   margin: 0.9em 0 0.4em;
@@ -149,25 +134,25 @@ body,
 .mosu-prose li { margin: 0.2em 0; }
 .mosu-prose blockquote {
   margin: 0.6em 0;
-  padding: 0.4em 0.9em;
+  padding: var(--space-2) var(--space-3);
   border-left: 3px solid var(--accent-primary);
   background: var(--bg-card-elevated);
-  border-radius: 0 8px 8px 0;
+  border-radius: 0 var(--radius-md) var(--radius-md) 0;
   color: var(--text-secondary);
 }
 .mosu-prose code {
-  font-family: "JetBrains Mono", ui-monospace, monospace;
+  font-family: var(--font-mono);
   font-size: 0.86em;
   background: var(--bg-card-elevated);
-  padding: 0.12em 0.38em;
-  border-radius: 5px;
+  padding: 0.12em 0.4em;
+  border-radius: var(--radius-xs);
 }
 .mosu-prose pre {
   margin: 0.65em 0;
-  padding: 0.85em 1em;
+  padding: var(--space-3) var(--space-4);
   background: var(--bg-card-elevated);
   border: 1px solid var(--divider);
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   overflow-x: auto;
 }
 .mosu-prose pre code {
@@ -179,11 +164,12 @@ body,
   border-collapse: collapse;
   margin: 0.7em 0;
   font-size: 13px;
+  font-variant-numeric: tabular-nums;
 }
 .mosu-prose th,
 .mosu-prose td {
   border: 1px solid var(--divider);
-  padding: 6px 10px;
+  padding: var(--space-2) var(--space-3);
   text-align: left;
 }
 .mosu-prose th {
@@ -208,7 +194,7 @@ body,
 }
 
 .msg-highlight-pulse {
-  animation: msgPulse 1.6s ease-out 2;
+  animation: msgPulse 1.6s var(--ease-enter) 2;
   outline: 2px solid var(--accent-primary);
   outline-offset: 2px;
 }
@@ -267,11 +253,11 @@ body,
 }
 
 .mosu-splash-ripple-1 {
-  animation: mosuInkRipple 3.2s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+  animation: mosuInkRipple 3.2s var(--ease-micro) infinite;
 }
 
 .mosu-splash-ripple-2 {
-  animation: mosuInkRipple 3.2s cubic-bezier(0.22, 1, 0.36, 1) 1.6s infinite;
+  animation: mosuInkRipple 3.2s var(--ease-micro) 1.6s infinite;
 }
 
 .mosu-splash-trail {
@@ -280,7 +266,7 @@ body,
 }
 
 .mosu-splash-fade-up {
-  animation: mosuInkFadeUp 560ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: mosuInkFadeUp 560ms var(--ease-micro) both;
 }
 
 .mosu-splash-shimmer {
@@ -294,7 +280,8 @@ body,
   .mosu-splash-ripple-1,
   .mosu-splash-ripple-2,
   .mosu-splash-trail,
-  .mosu-splash-shimmer {
+  .mosu-splash-shimmer,
+  .msg-highlight-pulse {
     animation: none !important;
   }
 }

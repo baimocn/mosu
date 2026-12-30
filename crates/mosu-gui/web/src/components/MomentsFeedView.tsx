@@ -139,7 +139,7 @@ function MomentMediaGrid({
               type="button"
               disabled={!mediaUrl}
               onClick={() => mediaUrl && setPlayingIdx(idx)}
-              className={`group relative overflow-hidden rounded-lg border border-[var(--divider)] bg-[#101c16] text-left ${
+              className={`group relative overflow-hidden rounded-lg border border-[var(--divider)] bg-[var(--bg-overlay)] text-left ${
                 single ? 'aspect-[4/3] w-full max-w-[280px]' : 'aspect-square w-full'
               } ${mediaUrl ? 'cursor-pointer' : 'cursor-default opacity-80'}`}
             >

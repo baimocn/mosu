@@ -134,6 +134,7 @@ impl LlmClient for OpenAiCompatClient {
             tools: Vec::new(),
             temperature: Some(self.temperature),
             max_tokens: Some(self.max_tokens),
+            reasoning_effort: None,
         };
         let response = client
             .complete(request)

@@ -77,7 +77,7 @@ export function InsightsView({
 
   return (
     <div className="flex h-full flex-col overflow-hidden bg-[var(--bg-canvas)]">
-      <div className="flex shrink-0 items-center justify-between border-b border-[var(--divider)] bg-[var(--bg-card)] px-6 py-2.5">
+      <div className="flex shrink-0 items-center justify-between px-6 pt-4 pb-1">
         <SubTabs
           value={subTab}
           onChange={setSubTab}
@@ -414,21 +414,25 @@ function AnalyticsSubView({
     setReport(initialReport);
   }, [initialReport]);
 
-  // ECharts interactive charts
+  // ECharts interactive charts (reads live Xuan-Paper / Pine-Smoke tokens from CSS)
   useEffect(() => {
     if (!hourlyRef.current) return;
     const chart = echarts.init(hourlyRef.current);
+    const css = getComputedStyle(document.documentElement);
+    const tok = (name: string, fallback: string) => css.getPropertyValue(name).trim() || fallback;
     const isDark = theme === 'dark';
-    const textColor = isDark ? '#91AEA0' : '#465D52';
-    const lineColor = isDark ? '#62D4A1' : '#087A50';
-    const gridColor = isDark ? '#2A3B32' : '#D8E1DB';
+    const textColor = tok('--text-secondary', isDark ? 'rgb(184, 199, 190)' : 'rgb(71, 90, 82)');
+    const lineColor = tok('--accent-primary', isDark ? 'rgb(95, 208, 164)' : 'rgb(23, 107, 82)');
+    const gridColor = tok('--divider', isDark ? 'rgb(42, 59, 51)' : 'rgb(221, 215, 200)');
+    const cardBg = tok('--bg-card', isDark ? 'rgb(22, 34, 29)' : 'rgb(252, 251, 247)');
+    const primaryInk = tok('--text-primary', isDark ? 'rgb(236, 236, 228)' : 'rgb(23, 34, 30)');
 
     chart.setOption({
       tooltip: {
         trigger: 'axis',
-        backgroundColor: isDark ? '#17231D' : '#FFFFFF',
+        backgroundColor: cardBg,
         borderColor: gridColor,
-        textStyle: { color: isDark ? '#EAF3ED' : '#14231D', fontSize: 12 },
+        textStyle: { color: primaryInk, fontSize: 12 },
       },
       grid: { left: 42, right: 16, top: 20, bottom: 28 },
       xAxis: {
@@ -463,17 +467,21 @@ function AnalyticsSubView({
   useEffect(() => {
     if (!monthlyRef.current) return;
     const chart = echarts.init(monthlyRef.current);
+    const css = getComputedStyle(document.documentElement);
+    const tok = (name: string, fallback: string) => css.getPropertyValue(name).trim() || fallback;
     const isDark = theme === 'dark';
-    const textColor = isDark ? '#91AEA0' : '#465D52';
-    const lineColor = isDark ? '#55B8DF' : '#0B6E99';
-    const gridColor = isDark ? '#2A3B32' : '#D8E1DB';
+    const textColor = tok('--text-secondary', isDark ? 'rgb(184, 199, 190)' : 'rgb(71, 90, 82)');
+    const lineColor = tok('--brand-qq', isDark ? 'rgb(92, 188, 224)' : 'rgb(24, 107, 140)');
+    const gridColor = tok('--divider', isDark ? 'rgb(42, 59, 51)' : 'rgb(221, 215, 200)');
+    const cardBg = tok('--bg-card', isDark ? 'rgb(22, 34, 29)' : 'rgb(252, 251, 247)');
+    const primaryInk = tok('--text-primary', isDark ? 'rgb(236, 236, 228)' : 'rgb(23, 34, 30)');
 
     chart.setOption({
       tooltip: {
         trigger: 'axis',
-        backgroundColor: isDark ? '#17231D' : '#FFFFFF',
+        backgroundColor: cardBg,
         borderColor: gridColor,
-        textStyle: { color: isDark ? '#EAF3ED' : '#14231D', fontSize: 12 },
+        textStyle: { color: primaryInk, fontSize: 12 },
       },
       grid: { left: 46, right: 16, top: 20, bottom: 28 },
       xAxis: {
@@ -496,7 +504,7 @@ function AnalyticsSubView({
           lineStyle: { color: lineColor, width: 2.2 },
           itemStyle: { color: lineColor },
           areaStyle: {
-            color: isDark ? 'rgba(85, 184, 223, 0.14)' : 'rgba(11, 110, 153, 0.12)',
+            color: isDark ? 'rgba(92, 188, 224, 0.14)' : 'rgba(24, 107, 140, 0.11)',
           },
         },
       ],
@@ -609,27 +617,29 @@ function AnalyticsSubView({
           </div>
         </Card>
 
-        {/* KPI Row */}
-        <div className="grid grid-cols-2 gap-4 md:grid-cols-4">
-          <Card className="p-4">
+        {/* Editorial Hairline Metric Ledger */}
+        <Card className="grid grid-cols-2 divide-y divide-[var(--divider-subtle)] overflow-hidden md:grid-cols-4 md:divide-x md:divide-y-0">
+          <div className="px-5 py-4">
             <div className="text-xs text-[var(--text-muted)]">消息总数</div>
-            <div className="font-serif-cjk mt-1 text-2xl font-semibold">
+            <div className="font-serif-cjk mt-1 text-2xl font-semibold tabular-nums-strict text-[var(--text-primary)]">
               {formatCount(report.overview.total_messages)}
             </div>
-          </Card>
-          <Card className="p-4">
+          </div>
+          <div className="px-5 py-4">
             <div className="text-xs text-[var(--text-muted)]">活跃会话</div>
-            <div className="font-serif-cjk mt-1 text-2xl font-semibold">
+            <div className="font-serif-cjk mt-1 text-2xl font-semibold tabular-nums-strict text-[var(--text-primary)]">
               {formatCount(report.overview.total_sessions)}
             </div>
-          </Card>
-          <Card className="p-4">
+          </div>
+          <div className="px-5 py-4">
             <div className="text-xs text-[var(--text-muted)]">峰值时段</div>
-            <div className="font-serif-cjk mt-1 text-2xl font-semibold">{peakHour}</div>
-          </Card>
-          <Card className="p-4">
+            <div className="font-serif-cjk mt-1 text-2xl font-semibold tabular-nums-strict text-[var(--text-primary)]">
+              {peakHour}
+            </div>
+          </div>
+          <div className="px-5 py-4">
             <div className="text-xs text-[var(--text-muted)]">情绪正向占比</div>
-            <div className="font-serif-cjk mt-1 text-2xl font-semibold">
+            <div className="font-serif-cjk mt-1 text-2xl font-semibold tabular-nums-strict text-[var(--text-primary)]">
               {report.sentiment_summary.positive +
                 report.sentiment_summary.neutral +
                 report.sentiment_summary.negative >
@@ -637,8 +647,8 @@ function AnalyticsSubView({
                 ? `${Math.round(report.sentiment_summary.positive_rate * 100)}%`
                 : '—'}
             </div>
-          </Card>
-        </div>
+          </div>
+        </Card>
 
         {/* Interactive ECharts */}
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">

@@ -150,6 +150,8 @@ pub struct CompletionRequest {
     pub tools: Vec<ToolDefinition>,
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
+    /// Optional reasoning depth (`low`, `medium`, `high`, `max`, `xhigh`, `off`).
+    pub reasoning_effort: Option<String>,
 }
 
 impl CompletionRequest {
@@ -161,6 +163,7 @@ impl CompletionRequest {
             tools: Vec::new(),
             temperature: None,
             max_tokens: None,
+            reasoning_effort: None,
         }
     }
 }
@@ -507,6 +510,16 @@ fn openai_chat_body(request: &CompletionRequest, stream: bool) -> Value {
     if let Some(max_tokens) = request.max_tokens {
         body["max_tokens"] = json!(max_tokens);
     }
+    if let Some(effort) = request
+        .reasoning_effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty() && !matches!(s.to_ascii_lowercase().as_str(), "auto" | "off" | "none")
+        })
+    {
+        body["reasoning_effort"] = json!(effort);
+    }
     if !request.tools.is_empty() {
         body["tools"] = Value::Array(
             request
@@ -577,6 +590,16 @@ fn openai_responses_body(request: &CompletionRequest, stream: bool) -> Value {
     }
     if let Some(max_tokens) = request.max_tokens {
         body["max_output_tokens"] = json!(max_tokens);
+    }
+    if let Some(effort) = request
+        .reasoning_effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty() && !matches!(s.to_ascii_lowercase().as_str(), "auto" | "off" | "none")
+        })
+    {
+        body["reasoning"] = json!({ "effort": effort });
     }
     if !request.tools.is_empty() {
         body["tools"] = Value::Array(
@@ -1319,6 +1342,7 @@ mod tests {
             }],
             temperature: Some(0.2),
             max_tokens: Some(1024),
+            reasoning_effort: Some("high".to_string()),
         };
         for protocol in Protocol::ALL {
             let client = AiClient::new("https://api.example.com/v1", "key", protocol).unwrap();

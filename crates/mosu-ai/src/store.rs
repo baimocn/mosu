@@ -71,6 +71,8 @@ pub struct Conversation {
     pub updated_at_ms: i64,
     pub scope: Scope,
     pub draft: String,
+    #[serde(default)]
+    pub archived_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -353,8 +355,9 @@ pub enum ExecutionOutcome {
     TurnTerminal,
 }
 
-const SCHEMA_VERSION: i64 = 4;
-const CONVERSATION_COLUMNS: &str = "id, title, created_at_ms, updated_at_ms, scope_json, draft";
+const SCHEMA_VERSION: i64 = 5;
+const CONVERSATION_COLUMNS: &str =
+    "id, title, created_at_ms, updated_at_ms, scope_json, draft, archived_at_ms";
 const TURN_COLUMNS: &str = "id, conversation_id, sequence, user_text, assistant_text, status, \
      run_id, generation, error, created_at_ms, updated_at_ms, context_notices";
 
@@ -408,7 +411,8 @@ impl AiStore {
                 created_at_ms INTEGER NOT NULL,
                 updated_at_ms INTEGER NOT NULL,
                 scope_json TEXT NOT NULL,
-                draft TEXT NOT NULL DEFAULT ''
+                draft TEXT NOT NULL DEFAULT '',
+                archived_at_ms INTEGER
             );
             CREATE TABLE IF NOT EXISTS turns (
                 id TEXT PRIMARY KEY,
@@ -469,6 +473,7 @@ impl AiStore {
             "data_revision",
             "TEXT NOT NULL DEFAULT ''",
         )?;
+        ensure_column(&tx, "conversations", "archived_at_ms", "INTEGER")?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
         Ok(Self { conn })
@@ -643,6 +648,44 @@ impl AiStore {
             params![conversation_id, serde_json::to_string(scope)?, now_ms()],
         )?;
         ensure_conversation_changed(changed, conversation_id)
+    }
+
+    /// Archives or unarchives a conversation without disturbing its turn history.
+    pub fn set_archived(&self, conversation_id: &str, archived: bool) -> Result<Conversation> {
+        let archived_at_ms = if archived { Some(now_ms()) } else { None };
+        let changed = self.conn.execute(
+            "UPDATE conversations SET archived_at_ms = ?2 WHERE id = ?1",
+            params![conversation_id, archived_at_ms],
+        )?;
+        ensure_conversation_changed(changed, conversation_id)?;
+        self.get_conversation(conversation_id)?.ok_or_else(|| {
+            StoreError::NotFound(format!("conversation not found: {conversation_id}"))
+        })
+    }
+
+    /// Permanently deletes a conversation along with all dependent turns, events, summaries, and tasks.
+    pub fn delete_conversation(&self, conversation_id: &str) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM tasks WHERE conversation_id = ?1",
+            [conversation_id],
+        )?;
+        tx.execute(
+            "DELETE FROM execution_events WHERE conversation_id = ?1",
+            [conversation_id],
+        )?;
+        tx.execute(
+            "DELETE FROM conversation_summaries WHERE conversation_id = ?1",
+            [conversation_id],
+        )?;
+        tx.execute(
+            "DELETE FROM turns WHERE conversation_id = ?1",
+            [conversation_id],
+        )?;
+        let changed = tx.execute("DELETE FROM conversations WHERE id = ?1", [conversation_id])?;
+        ensure_conversation_changed(changed, conversation_id)?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Starts a user turn. Repeating the same request returns the original turn
@@ -1172,6 +1215,7 @@ fn conversation_from_row(row: &Row<'_>) -> rusqlite::Result<Conversation> {
         updated_at_ms: row.get(3)?,
         scope,
         draft: row.get(5)?,
+        archived_at_ms: row.get(6)?,
     })
 }
 
@@ -1293,6 +1337,31 @@ mod tests {
         assert_eq!(loaded.entries[1].facet, SummaryFacet::ModelInference);
         assert_eq!(loaded.entries[2].facet, SummaryFacet::OriginalEvidence);
         assert!(reopened.get_summary("missing").unwrap().is_none());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn conversation_archive_and_delete_cascade() {
+        let path = std::env::temp_dir().join(format!(
+            "mosu_ai_archive_del_{}_{}.db",
+            std::process::id(),
+            now_ms()
+        ));
+        let store = AiStore::open(&path).unwrap();
+        let conv = store.create_conversation("conv-ad", "待整理会话").unwrap();
+        assert!(conv.archived_at_ms.is_none());
+
+        store.create_turn(&conv.id, "t1", "测试提问").unwrap();
+        let archived = store.set_archived(&conv.id, true).unwrap();
+        assert!(archived.archived_at_ms.is_some());
+
+        let restored = store.set_archived(&conv.id, false).unwrap();
+        assert!(restored.archived_at_ms.is_none());
+
+        store.delete_conversation(&conv.id).unwrap();
+        assert!(store.get_conversation(&conv.id).unwrap().is_none());
+        assert!(store.list_turns(&conv.id).unwrap().is_empty());
+        assert!(store.delete_conversation(&conv.id).is_err());
         let _ = std::fs::remove_file(path);
     }
 }

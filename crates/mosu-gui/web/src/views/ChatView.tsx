@@ -534,40 +534,37 @@ export function ChatView({
   return (
     <div className="relative flex h-full w-full overflow-hidden bg-[var(--bg-canvas)]">
       {/* Left: Virtualized Session List */}
-      <aside className="flex w-[212px] lg:w-[278px] shrink-0 flex-col border-r border-[var(--divider)] bg-[var(--bg-sidebar)]">
-        <div className="space-y-2 border-b border-[var(--divider)] p-3">
-          <div className="flex items-center justify-between">
-            <span className="font-serif-cjk text-sm font-semibold text-[var(--text-primary)]">
-              会话列表
-            </span>
-            <span className="font-mono-code text-[11px] text-[var(--text-muted)]">
-              {formatCount(filteredSessions.length)} / {formatCount(sessions.length)}
-            </span>
-          </div>
+      <aside className="flex w-[224px] lg:w-[288px] shrink-0 flex-col border-r border-[var(--divider-subtle)] bg-[var(--bg-sidebar)]/70">
+        <div className="space-y-2.5 border-b border-[var(--divider-subtle)] p-3">
           <div className="relative">
-            <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-[var(--text-muted)]" />
-            <Input
+            <Search className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-[var(--text-muted)]" />
+            <input
               value={sessionSearch}
               onChange={(e) => setSessionSearch(e.target.value)}
-              placeholder="搜索联系人、群聊或预览…"
-              className="pl-8 text-xs"
+              placeholder={`搜索 ${formatCount(sessions.length)} 个联系人或群聊…`}
+              className="h-8 w-full rounded-full border border-[var(--divider)] bg-[var(--bg-card)] pl-8 pr-3 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:border-[var(--accent-primary)] focus:outline-none"
             />
           </div>
-          <div className="flex items-center gap-1">
-            {(['all', 'wechat', 'qqnt'] as const).map((src) => (
-              <button
-                key={src}
-                type="button"
-                onClick={() => setSourceFilter(src)}
-                className={`flex-1 rounded-md py-1 text-[11px] font-medium transition-colors cursor-pointer ${
-                  sourceFilter === src
-                    ? 'bg-[var(--surface-selected)] text-[var(--text-primary)]'
-                    : 'text-[var(--text-muted)] hover:bg-[var(--surface-hover)]'
-                }`}
-              >
-                {src === 'all' ? '全部' : src === 'wechat' ? '微信' : 'QQ NT'}
-              </button>
-            ))}
+          <div className="flex items-center justify-between gap-1.5">
+            <div className="inline-flex flex-1 items-center gap-0.5 rounded-full border border-[var(--divider)] bg-[var(--bg-card-elevated)] p-0.5">
+              {(['all', 'wechat', 'qqnt'] as const).map((src) => (
+                <button
+                  key={src}
+                  type="button"
+                  onClick={() => setSourceFilter(src)}
+                  className={`flex-1 rounded-full py-1 text-[11px] font-medium transition-colors cursor-pointer ${
+                    sourceFilter === src
+                      ? 'bg-[var(--bg-card)] text-[var(--text-primary)] shadow-xs'
+                      : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  {src === 'all' ? '全部' : src === 'wechat' ? '微信' : 'QQ'}
+                </button>
+              ))}
+            </div>
+            <span className="shrink-0 font-mono-code text-[10px] tabular-nums-strict text-[var(--text-muted)]">
+              {formatCount(filteredSessions.length)}
+            </span>
           </div>
           <div className="flex flex-wrap gap-1">
             {(
@@ -583,10 +580,10 @@ export function ChatView({
                 key={k}
                 type="button"
                 onClick={() => setKindFilter(k)}
-                className={`rounded-md px-2 py-0.5 text-[11px] transition-colors cursor-pointer ${
+                className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium transition-colors cursor-pointer ${
                   kindFilter === k
                     ? 'bg-[var(--accent-action)] text-white'
-                    : 'bg-[var(--bg-card)] text-[var(--text-secondary)] hover:bg-[var(--surface-hover)]'
+                    : 'bg-[var(--bg-card)]/80 text-[var(--text-secondary)] hover:bg-[var(--surface-hover)]'
                 }`}
               >
                 {label}
@@ -595,7 +592,7 @@ export function ChatView({
           </div>
         </div>
 
-        <div ref={sessionListRef} className="flex-1 overflow-y-auto">
+        <div ref={sessionListRef} className="flex-1 overflow-y-auto px-2 py-2">
           {filteredSessions.length === 0 ? (
             <div className="p-6 text-center text-xs text-[var(--text-muted)]">没有匹配的会话</div>
           ) : (
@@ -618,13 +615,13 @@ export function ChatView({
                       top: 0,
                       left: 0,
                       width: '100%',
-                      height: `${vRow.size}px`,
+                      height: `${vRow.size - 4}px`,
                       transform: `translateY(${vRow.start}px)`,
                     }}
-                    className={`flex items-center gap-2.5 border-b border-[var(--divider)]/45 px-3 text-left transition-colors cursor-pointer ${
+                    className={`flex items-center gap-2.5 rounded-xl px-2.5 text-left transition-[background-color,box-shadow] duration-150 cursor-pointer ${
                       isSelected
-                        ? 'bg-[var(--surface-selected)]'
-                        : 'hover:bg-[var(--surface-hover)]'
+                        ? 'bg-[var(--bg-card)] shadow-xs ring-1 ring-[var(--accent-primary)]/28'
+                        : 'hover:bg-[var(--bg-card)]/60'
                     }`}
                   >
                     <ContactAvatar
@@ -642,7 +639,7 @@ export function ChatView({
                           )}
                           <span className="truncate">{displayTitle}</span>
                         </span>
-                        <span className="shrink-0 font-mono-code text-[10px] text-[var(--text-muted)]">
+                        <span className="shrink-0 font-mono-code text-[10px] tabular-nums-strict text-[var(--text-muted)]">
                           {formatShortTime(sess.last_message_ts_ms)}
                         </span>
                       </div>
@@ -652,7 +649,12 @@ export function ChatView({
                             ? maskContent(sess.last_message_preview, demoMode)
                             : `${formatCount(sess.message_count)} 条消息`}
                         </span>
-                        <span className="shrink-0 text-[10px] font-medium text-[var(--text-muted)]">
+                        <span
+                          className="shrink-0 text-[10px] font-medium"
+                          style={{
+                            color: isWechat ? 'var(--brand-wechat)' : 'var(--brand-qq)',
+                          }}
+                        >
                           {isWechat ? '微信' : 'QQ'}
                         </span>
                       </div>
@@ -669,16 +671,26 @@ export function ChatView({
       <section className="flex min-w-0 flex-1 flex-col bg-[var(--bg-canvas)]">
         {activeSession ? (
           <>
-            {/* Conversation Top Bar */}
-            <header className="flex h-13 shrink-0 items-center justify-between gap-2 border-b border-[var(--divider)] bg-[var(--bg-card)] px-4">
+            {/* Sleek Integrated Conversation Bar */}
+            <header className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-[var(--divider-subtle)] bg-[var(--bg-canvas)]/90 px-5 backdrop-blur-xs">
               <div className="flex min-w-0 items-center gap-2.5">
-                <SourceBadge source={activeSession.source} />
+                <ContactAvatar
+                  source={activeSession.source}
+                  username={activeSession.id}
+                  name={activeSession.title}
+                  demoMode={demoMode}
+                  size="sm"
+                  tone={activeSession.source === 'qqnt' ? 'qqnt' : 'wechat'}
+                />
                 <div className="min-w-0">
-                  <h2 className="truncate text-sm font-semibold text-[var(--text-primary)]">
-                    {maskName(activeSession.title, demoMode)}
-                  </h2>
-                  <div className="text-[11px] text-[var(--text-muted)]">
-                    已显示 {formatCount(messages.length)} / {formatCount(totalMessages)} 条
+                  <div className="flex items-center gap-2">
+                    <h2 className="truncate text-sm font-semibold text-[var(--text-primary)]">
+                      {maskName(activeSession.title, demoMode)}
+                    </h2>
+                    <SourceBadge source={activeSession.source} compact />
+                  </div>
+                  <div className="text-[11px] tabular-nums-strict text-[var(--text-muted)]">
+                    已载入 {formatCount(messages.length)} / {formatCount(totalMessages)} 条
                     {usingDemoFallback ? ' · 演示数据' : ''}
                   </div>
                 </div>
@@ -839,10 +851,45 @@ export function ChatView({
                   {messageVirtualizer.getVirtualItems().map((vItem) => {
                     const msg = messages[vItem.index];
                     const prev = vItem.index > 0 ? messages[vItem.index - 1] : null;
+                    const next = vItem.index + 1 < messages.length ? messages[vItem.index + 1] : null;
                     const showDateDivider =
                       !prev ||
                       formatDateKey(prev.timestamp_ms) !== formatDateKey(msg.timestamp_ms);
+                    const sameSenderPrev =
+                      !showDateDivider &&
+                      Boolean(prev) &&
+                      prev!.kind !== 'system' &&
+                      msg.kind !== 'system' &&
+                      prev!.is_self === msg.is_self &&
+                      (prev!.sender_id || prev!.sender_name) ===
+                        (msg.sender_id || msg.sender_name) &&
+                      Math.abs(msg.timestamp_ms - prev!.timestamp_ms) <= 180_000;
+                    const sameSenderNext =
+                      Boolean(next) &&
+                      next!.kind !== 'system' &&
+                      msg.kind !== 'system' &&
+                      formatDateKey(next!.timestamp_ms) === formatDateKey(msg.timestamp_ms) &&
+                      next!.is_self === msg.is_self &&
+                      (next!.sender_id || next!.sender_name) ===
+                        (msg.sender_id || msg.sender_name) &&
+                      Math.abs(next!.timestamp_ms - msg.timestamp_ms) <= 180_000;
                     const isHighlighted = highlightMsgId === msg.id;
+
+                    const bubbleRadiusClass = msg.is_self
+                      ? sameSenderPrev && sameSenderNext
+                        ? 'rounded-2xl rounded-r-md'
+                        : sameSenderPrev
+                          ? 'rounded-2xl rounded-tr-md'
+                          : sameSenderNext
+                            ? 'rounded-2xl rounded-br-md'
+                            : 'rounded-2xl rounded-tr-sm'
+                      : sameSenderPrev && sameSenderNext
+                        ? 'rounded-2xl rounded-l-md'
+                        : sameSenderPrev
+                          ? 'rounded-2xl rounded-tl-md'
+                          : sameSenderNext
+                            ? 'rounded-2xl rounded-bl-md'
+                            : 'rounded-2xl rounded-tl-sm';
 
                     return (
                       <div
@@ -856,13 +903,15 @@ export function ChatView({
                           width: '100%',
                           transform: `translateY(${vItem.start}px)`,
                         }}
-                        className="pb-2.5"
+                        className={sameSenderNext ? 'pb-1' : 'pb-3.5'}
                       >
                         {showDateDivider && (
-                          <div className="my-2 flex justify-center">
-                            <span className="rounded-full bg-[var(--bg-card-elevated)] px-3 py-0.5 font-mono-code text-[11px] text-[var(--text-muted)]">
+                          <div className="my-3 flex items-center gap-3 px-4">
+                            <span className="h-px flex-1 bg-[var(--divider-subtle)]" />
+                            <span className="rounded-full border border-[var(--divider-subtle)] bg-[var(--bg-card)] px-3 py-0.5 font-mono-code text-[11px] tabular-nums-strict text-[var(--text-muted)]">
                               {formatDateKey(msg.timestamp_ms)}
                             </span>
+                            <span className="h-px flex-1 bg-[var(--divider-subtle)]" />
                           </div>
                         )}
 
@@ -896,32 +945,38 @@ export function ChatView({
                               />
                             )}
 
-                            <ContactAvatar
-                              source={msg.source}
-                              username={msg.is_self ? null : msg.sender_id || activeSession.id}
-                              name={msg.sender_name || activeSession.title}
-                              demoMode={demoMode}
-                              size="sm"
-                              isSelf={msg.is_self}
-                              tone={msg.source === 'qqnt' ? 'qqnt' : 'neutral'}
-                            />
+                            {sameSenderPrev ? (
+                              <div className="w-8 shrink-0" aria-hidden="true" />
+                            ) : (
+                              <ContactAvatar
+                                source={msg.source}
+                                username={msg.is_self ? null : msg.sender_id || activeSession.id}
+                                name={msg.sender_name || activeSession.title}
+                                demoMode={demoMode}
+                                size="sm"
+                                isSelf={msg.is_self}
+                                tone={msg.source === 'qqnt' ? 'qqnt' : 'neutral'}
+                              />
+                            )}
 
                             <div
                               className={`flex max-w-[74%] flex-col ${
                                 msg.is_self ? 'items-end' : 'items-start'
                               }`}
                             >
-                              <div className="mb-1 flex items-center gap-2 text-[11px] text-[var(--text-muted)]">
-                                <span>
-                                  {msg.is_self ? '我' : maskName(msg.sender_name, demoMode)}
-                                </span>
-                                <span className="font-mono-code">
-                                  {formatDateTime(msg.timestamp_ms).slice(11)}
-                                </span>
-                              </div>
+                              {!sameSenderPrev && (
+                                <div className="mb-1 flex items-center gap-2 text-[11px] text-[var(--text-muted)]">
+                                  <span className="font-medium text-[var(--text-secondary)]">
+                                    {msg.is_self ? '我' : maskName(msg.sender_name, demoMode)}
+                                  </span>
+                                  <span className="font-mono-code tabular-nums-strict">
+                                    {formatDateTime(msg.timestamp_ms).slice(11)}
+                                  </span>
+                                </div>
+                              )}
 
                               <div
-                                className={`relative rounded-2xl px-3.5 py-2.5 text-[14px] leading-relaxed select-text ${
+                                className={`relative px-3.5 py-2.5 text-[14px] leading-relaxed select-text ${bubbleRadiusClass} ${
                                   isHighlighted ? 'msg-highlight-pulse' : ''
                                 }`}
                                 style={{
@@ -932,8 +987,9 @@ export function ChatView({
                                     ? 'var(--bubble-self-text)'
                                     : 'var(--bubble-other-text)',
                                   border: msg.is_self
-                                    ? '1px solid color-mix(in srgb, var(--accent-primary) 18%, transparent)'
-                                    : '1px solid var(--divider)',
+                                    ? '1px solid color-mix(in srgb, var(--accent-primary) 20%, transparent)'
+                                    : '1px solid var(--divider-subtle)',
+                                  boxShadow: 'var(--shadow-subtle)',
                                 }}
                               >
                                 <MessageBody
@@ -1035,17 +1091,20 @@ export function ChatView({
               )}
             </div>
 
-            {/* Bottom Draft Composer */}
-            <footer className="border-t border-[var(--divider)] bg-[var(--bg-card)] px-4 py-2.5">
-              <div className="flex items-end gap-2">
+            {/* Floating Glass-Paper Draft Composer Island */}
+            <footer className="px-4 pb-3 pt-1">
+              <div
+                className="flex items-end gap-2.5 rounded-2xl border border-[var(--divider)] bg-[var(--bg-card)]/95 p-2.5 backdrop-blur-sm transition-colors focus-within:border-[var(--accent-primary)]"
+                style={{ boxShadow: 'var(--shadow-elevated)' }}
+              >
                 <textarea
                   rows={2}
                   value={draft}
                   onChange={(e) => setDraft(e.target.value)}
                   placeholder="在此拟写本地草稿，或点击右侧「回复建议」让 AI 按你的风格起草（仅本地保存，绝不自动发送）…"
-                  className="max-h-28 flex-1 resize-none rounded-lg border border-[var(--divider)] bg-[var(--bg-input)] px-3 py-2 text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-primary)] focus:outline-none"
+                  className="max-h-28 flex-1 resize-none bg-transparent px-2 py-1 text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
                 />
-                <div className="flex flex-col gap-1.5">
+                <div className="flex shrink-0 items-center gap-1.5 pb-0.5">
                   <Button
                     variant="secondary"
                     size="xs"

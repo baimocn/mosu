@@ -716,52 +716,275 @@ impl ApiProtocol {
     }
 }
 
-/// A model entry discovered from an endpoint's model-listing API.
+/// A model entry discovered from an endpoint's model-listing API (3008 gateway,
+/// OpenAI-compatible, OpenRouter, Anthropic, Gemini) with real capability and
+/// context-window metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DetectedModel {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub family: Option<ModelFamilyId>,
+    #[serde(default)]
     pub display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owned_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_vision: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_tool_calls: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_reasoning: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasoning_efforts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credits: Option<String>,
 }
 
-/// Parses model IDs from OpenAI (`/v1/models`), Anthropic (`/v1/models`), or Gemini (`/v1beta/models`) JSON payloads.
+/// Infers realistic `(context_window_tokens, max_output_tokens)` defaults from
+/// a 2026 `models.dev`-style catalog when a provider does not advertise limits.
+#[must_use]
+pub fn infer_model_limits(model_id: &str) -> (usize, usize) {
+    let lower = model_id.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return (128_000, 16_384);
+    }
+    if lower.contains("gemini-2.5")
+        || lower.contains("gemini-3")
+        || lower.contains("gemini-2.0")
+        || lower.contains("gemini-1.5")
+        || lower.contains("deepseek-v4")
+        || lower.contains("glm-5.2")
+        || lower.contains("glm-5.3")
+        || lower.contains("kimi-k3")
+        || lower.contains("gpt-4.1")
+    {
+        return (1_000_000, 32_768);
+    }
+    if lower.contains("gpt-5") {
+        return (400_000, 32_768);
+    }
+    if lower.contains("kimi-k2") || lower.contains("kimi-") {
+        return (256_000, 32_768);
+    }
+    if lower.contains("claude")
+        || lower.contains("opus")
+        || lower.contains("sonnet")
+        || lower.contains("haiku")
+        || lower.contains("glm-5")
+        || lower.contains("minimax")
+    {
+        return (200_000, 32_768);
+    }
+    if lower.contains("deepseek")
+        || lower.contains("qwen")
+        || lower.contains("gpt-4o")
+        || lower.contains("o1")
+        || lower.contains("o3")
+        || lower.contains("o4")
+        || lower.contains("doubao")
+        || lower.contains("grok")
+        || lower.contains("glm-4")
+    {
+        return (128_000, 16_384);
+    }
+    (128_000, 16_384)
+}
+
+fn json_usize(item: &serde_json::Value, keys: &[&str]) -> Option<usize> {
+    for key in keys {
+        if let Some(v) = item.get(*key).and_then(|v| v.as_u64())
+            && v > 0
+        {
+            return usize::try_from(v).ok();
+        }
+    }
+    if let Some(limit) = item.get("limit") {
+        for key in keys {
+            if let Some(v) = limit.get(*key).and_then(|v| v.as_u64())
+                && v > 0
+            {
+                return usize::try_from(v).ok();
+            }
+        }
+    }
+    None
+}
+
+fn json_bool(item: &serde_json::Value, direct: &[&str], nested: &[(&str, &str)]) -> Option<bool> {
+    for key in direct {
+        if let Some(b) = item.get(*key).and_then(|v| v.as_bool()) {
+            return Some(b);
+        }
+    }
+    for (parent, key) in nested {
+        if let Some(b) = item
+            .get(*parent)
+            .and_then(|p| p.get(*key))
+            .and_then(|v| v.as_bool())
+        {
+            return Some(b);
+        }
+    }
+    None
+}
+
+fn detected_from_value(item: &serde_json::Value, id: String) -> DetectedModel {
+    let owned_by = item
+        .get("owned_by")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let display_name = item
+        .get("name")
+        .or_else(|| item.get("displayName"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&id)
+        .to_string();
+    let description = item
+        .get("description_zh")
+        .or_else(|| item.get("description"))
+        .or_else(|| item.get("description_en"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let (fallback_ctx, fallback_out) = infer_model_limits(&id);
+    let context_window = json_usize(
+        item,
+        &[
+            "context_length",
+            "max_input_tokens",
+            "context_window",
+            "inputTokenLimit",
+            "context",
+            "input",
+        ],
+    )
+    .or(Some(fallback_ctx));
+    let max_output_tokens = json_usize(
+        item,
+        &[
+            "max_output_tokens",
+            "max_completion_tokens",
+            "outputTokenLimit",
+            "output",
+        ],
+    )
+    .or(Some(fallback_out));
+
+    let supports_vision = json_bool(
+        item,
+        &["supports_vision", "supports_images", "vision", "multimodal"],
+        &[("capabilities", "vision"), ("abilities", "vision")],
+    )
+    .or_else(|| {
+        item.get("input_modalities")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().any(|m| m.as_str() == Some("image")))
+    });
+    let supports_tool_calls = json_bool(
+        item,
+        &["supports_tool_calls", "tool_calls"],
+        &[
+            ("capabilities", "tool_calls"),
+            ("abilities", "functionCall"),
+            ("abilities", "function_call"),
+        ],
+    );
+    let supports_reasoning = json_bool(
+        item,
+        &["supports_reasoning", "always_reasoning", "reasoning"],
+        &[("capabilities", "reasoning"), ("abilities", "reasoning")],
+    );
+
+    let reasoning_efforts = item
+        .get("reasoning_efforts")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let default_reasoning_effort = item
+        .get("reasoning_default_effort")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let credits = item
+        .get("credits")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let family = classify_model_family(owned_by.as_deref().unwrap_or(""), &id, &display_name)
+        .map(|info| info.id);
+
+    DetectedModel {
+        id,
+        family,
+        display_name,
+        owned_by,
+        description,
+        context_window,
+        max_output_tokens,
+        supports_vision,
+        supports_tool_calls,
+        supports_reasoning,
+        reasoning_efforts,
+        default_reasoning_effort,
+        credits,
+    }
+}
+
+/// Parses models from OpenAI (`/v1/models`, including 3008 gateway & OpenRouter rich
+/// metadata), Anthropic (`/v1/models`), or Gemini (`/v1beta/models`) JSON payloads.
 #[must_use]
 pub fn parse_detected_models_json(body: &str) -> Vec<DetectedModel> {
     let Ok(val) = serde_json::from_str::<serde_json::Value>(body) else {
         return Vec::new();
     };
-    let mut ids: Vec<String> = Vec::new();
+    let mut seen: BTreeMap<String, DetectedModel> = BTreeMap::new();
 
     if let Some(arr) = val.get("data").and_then(|v| v.as_array()) {
         for item in arr {
-            if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
-                ids.push(id.to_string());
+            if let Some(id) = item.get("id").and_then(|v| v.as_str()).map(str::trim)
+                && !id.is_empty()
+            {
+                seen.entry(id.to_string())
+                    .or_insert_with(|| detected_from_value(item, id.to_string()));
             }
         }
     } else if let Some(arr) = val.get("models").and_then(|v| v.as_array()) {
         for item in arr {
-            if let Some(name) = item.get("name").and_then(|v| v.as_str()) {
-                let clean = name.strip_prefix("models/").unwrap_or(name);
-                ids.push(clean.to_string());
-            } else if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
-                ids.push(id.to_string());
+            let raw = item
+                .get("id")
+                .and_then(|v| v.as_str())
+                .or_else(|| item.get("name").and_then(|v| v.as_str()));
+            if let Some(name) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+                let clean = name.strip_prefix("models/").unwrap_or(name).to_string();
+                seen.entry(clean.clone())
+                    .or_insert_with(|| detected_from_value(item, clean));
             }
         }
     }
 
-    ids.sort();
-    ids.dedup();
-    ids.into_iter()
-        .map(|id| {
-            let family = classify_model_family("", &id, "").map(|info| info.id);
-            let display_name = id.clone();
-            DetectedModel {
-                id,
-                family,
-                display_name,
-            }
-        })
-        .collect()
+    seen.into_values().collect()
 }
 
 /// Queries a remote endpoint for available models using the selected [`ApiProtocol`].
@@ -829,4 +1052,57 @@ pub async fn detect_models_from_endpoint(
         return Err("接口返回成功，但未解析到可用模型列表".to_string());
     }
     Ok(models)
+}
+
+#[cfg(test)]
+mod detected_model_tests {
+    use super::*;
+
+    #[test]
+    fn parse_detected_models_extracts_3008_and_gemini_metadata() {
+        let gateway_3008 = r#"{
+            "object": "list",
+            "data": [{
+                "id": "deepseek-v4.1-flash",
+                "owned_by": "workbuddy",
+                "name": "DeepSeek-V4.1-Flash",
+                "description_zh": "支持1M上下文窗口",
+                "capabilities": {"vision": true, "tool_calls": true, "reasoning": true},
+                "context_length": 1000000,
+                "max_output_tokens": 128000,
+                "reasoning_efforts": ["low", "high", "max"],
+                "reasoning_default_effort": "high",
+                "credits": "x0.11"
+            }]
+        }"#;
+        let parsed = parse_detected_models_json(gateway_3008);
+        assert_eq!(parsed.len(), 1);
+        let m = &parsed[0];
+        assert_eq!(m.id, "deepseek-v4.1-flash");
+        assert_eq!(m.family, Some(ModelFamilyId::DeepSeek));
+        assert_eq!(m.owned_by.as_deref(), Some("workbuddy"));
+        assert_eq!(m.context_window, Some(1_000_000));
+        assert_eq!(m.max_output_tokens, Some(128_000));
+        assert_eq!(m.supports_vision, Some(true));
+        assert_eq!(m.supports_tool_calls, Some(true));
+        assert_eq!(m.supports_reasoning, Some(true));
+        assert_eq!(m.reasoning_efforts, vec!["low", "high", "max"]);
+        assert_eq!(m.default_reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(m.credits.as_deref(), Some("x0.11"));
+
+        let gemini = r#"{"models":[{"name":"models/gemini-2.5-pro","displayName":"Gemini 2.5 Pro","inputTokenLimit":1048576,"outputTokenLimit":65536}]}"#;
+        let g = parse_detected_models_json(gemini);
+        assert_eq!(g.len(), 1);
+        assert_eq!(g[0].id, "gemini-2.5-pro");
+        assert_eq!(g[0].context_window, Some(1_048_576));
+        assert_eq!(g[0].max_output_tokens, Some(65_536));
+    }
+
+    #[test]
+    fn infer_model_limits_reflects_modern_windows() {
+        assert_eq!(infer_model_limits("deepseek-v4.1-flash").0, 1_000_000);
+        assert_eq!(infer_model_limits("claude-sonnet-4-5").0, 200_000);
+        assert_eq!(infer_model_limits("deepseek-chat").0, 128_000);
+        assert_eq!(infer_model_limits("gpt-5.4").0, 400_000);
+    }
 }

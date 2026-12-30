@@ -36,7 +36,7 @@ export function LaunchSplash({
 
   return (
     <div
-      className={`fixed inset-0 z-[100] flex flex-col items-center justify-center overflow-hidden select-none transition-all duration-[420ms] ease-[cubic-bezier(0.22,1,0.36,1)] ${
+      className={`fixed inset-0 z-[100] flex flex-col items-center justify-center overflow-hidden select-none transition-[opacity,transform] duration-[420ms] ease-[cubic-bezier(0.22,1,0.36,1)] ${
         exiting ? 'pointer-events-none scale-[1.028] opacity-0' : 'scale-100 opacity-100'
       }`}
       style={{
@@ -121,11 +121,11 @@ export function LaunchSplash({
           />
 
           {/* Floating V2 "砚池飞鸿" Brand Icon */}
-          <div className="mosu-splash-emblem relative flex h-[92px] w-[92px] items-center justify-center rounded-[22px] shadow-[0_18px_42px_rgba(16,43,34,0.22)] ring-1 ring-black/5 dark:ring-white/10">
+          <div className="mosu-splash-emblem relative flex h-24 w-24 items-center justify-center rounded-2xl shadow-[0_18px_42px_rgba(18,38,32,0.22)] ring-1 ring-black/5 dark:ring-white/10">
             <img
               src="/mosu-128.png"
               alt="墨溯 Mosu"
-              className="h-[92px] w-[92px] rounded-[22px] object-contain"
+              className="h-24 w-24 rounded-2xl object-contain"
             />
           </div>
         </div>
@@ -159,7 +159,7 @@ export function LaunchSplash({
               style={{
                 width: `${clamped}%`,
                 background:
-                  'linear-gradient(90deg, #173C2F 0%, var(--accent-primary) 62%, var(--rail-accent) 100%)',
+                  'linear-gradient(90deg, var(--bg-hero) 0%, var(--accent-primary) 62%, var(--rail-accent) 100%)',
               }}
             >
               <span

@@ -89,11 +89,15 @@ struct ResolvedLlm {
     write_base_url: Option<String>,
     write_api_key: Option<String>,
     write_model: String,
+    write_protocol: ApiProtocol,
     bot_model: String,
     reply_model: String,
     analytics_model: String,
     clone_model: String,
     protocol: ApiProtocol,
+    context_window_tokens: Option<usize>,
+    max_output_tokens: Option<u32>,
+    reasoning_effort: Option<String>,
 }
 
 fn load_llm_params() -> Result<ResolvedLlm, String> {
@@ -101,19 +105,50 @@ fn load_llm_params() -> Result<ResolvedLlm, String> {
     let llm = cfg
         .llm
         .ok_or_else(|| "请先在「系统设置 → 模型接入」配置模型端点与 API Key。".to_string())?;
-    let base_url = llm.base_url.unwrap_or_default().trim().to_string();
-    let api_key = llm.api_key.unwrap_or_default().trim().to_string();
-    let default_model = llm.model.unwrap_or_default().trim().to_string();
-    let write_base_url = llm
-        .write_base_url
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let write_api_key = llm
-        .write_api_key
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+
+    let find_provider = |pid: &str| {
+        llm.providers
+            .iter()
+            .find(|p| p.id == pid && p.enabled && !p.base_url.trim().is_empty())
+    };
+    let active_provider = llm
+        .active_provider_id
+        .as_deref()
+        .and_then(find_provider)
+        .or_else(|| {
+            llm.providers
+                .iter()
+                .find(|p| p.enabled && !p.base_url.trim().is_empty())
+        });
+    let resolve_role_endpoint = |role: &str| -> (String, String, ApiProtocol) {
+        if let Some(pid) = llm.role_providers.get(role)
+            && let Some(p) = find_provider(pid)
+        {
+            return (
+                p.base_url.trim().to_string(),
+                p.api_key.trim().to_string(),
+                p.protocol,
+            );
+        }
+        if let Some(p) = active_provider {
+            return (
+                p.base_url.trim().to_string(),
+                p.api_key.trim().to_string(),
+                p.protocol,
+            );
+        }
+        (
+            llm.base_url.clone().unwrap_or_default().trim().to_string(),
+            llm.api_key.clone().unwrap_or_default().trim().to_string(),
+            llm.protocol,
+        )
+    };
+
+    let (base_url, api_key, protocol) = resolve_role_endpoint("model");
+    let default_model = llm.model.clone().unwrap_or_default().trim().to_string();
     let write_model = llm
         .write_model
+        .clone()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| default_model.clone());
@@ -122,26 +157,92 @@ fn load_llm_params() -> Result<ResolvedLlm, String> {
     } else {
         default_model.clone()
     };
+
+    let (write_base_url, write_api_key, write_protocol) = if let Some(pid) =
+        llm.role_providers.get("write_model")
+        && let Some(p) = find_provider(pid)
+    {
+        (
+            Some(p.base_url.trim().to_string()),
+            Some(p.api_key.trim().to_string()),
+            p.protocol,
+        )
+    } else {
+        (
+            llm.write_base_url
+                .clone()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            llm.write_api_key
+                .clone()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            protocol,
+        )
+    };
+
     let bot_model = llm
         .bot_model
+        .clone()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| collect_model.clone());
     let reply_model = llm
         .reply_model
+        .clone()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| write_model.clone());
     let analytics_model = llm
         .analytics_model
+        .clone()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| write_model.clone());
     let clone_model = llm
         .clone_model
+        .clone()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| bot_model.clone());
+
+    let lookup_detected = |model_id: &str| {
+        llm.providers
+            .iter()
+            .flat_map(|p| p.models.iter())
+            .chain(llm.detected_models.iter())
+            .find(|m| m.id == model_id)
+    };
+    let collect_meta = lookup_detected(&collect_model);
+    let write_meta = lookup_detected(&write_model);
+    let collect_ctx = collect_meta
+        .and_then(|m| m.context_window)
+        .unwrap_or_else(|| mosu_agent::infer_model_limits(&collect_model).0);
+    let write_ctx = write_meta
+        .and_then(|m| m.context_window)
+        .unwrap_or_else(|| mosu_agent::infer_model_limits(&write_model).0);
+    let context_window_tokens = llm
+        .context_window
+        .filter(|&v| v >= 8_192)
+        .or_else(|| Some(collect_ctx.min(write_ctx)));
+
+    let detected_out = collect_meta
+        .and_then(|m| m.max_output_tokens)
+        .into_iter()
+        .chain(write_meta.and_then(|m| m.max_output_tokens))
+        .max()
+        .and_then(|v| u32::try_from(v).ok())
+        .map(|v| v.clamp(4_096, 65_536));
+    let max_output_tokens = llm
+        .max_output_tokens
+        .filter(|&v| v >= 1_024)
+        .or(detected_out);
+    let reasoning_effort = llm
+        .reasoning_effort
+        .clone()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
     Ok(ResolvedLlm {
         base_url,
         api_key,
@@ -149,11 +250,15 @@ fn load_llm_params() -> Result<ResolvedLlm, String> {
         write_base_url,
         write_api_key,
         write_model,
+        write_protocol,
         bot_model,
         reply_model,
         analytics_model,
         clone_model,
-        protocol: llm.protocol,
+        protocol,
+        context_window_tokens,
+        max_output_tokens,
+        reasoning_effort,
     })
 }
 
@@ -455,6 +560,37 @@ pub async fn open_media_external(
 }
 
 #[tauri::command]
+pub async fn open_external_url(
+    state: State<'_, AppRuntimeState>,
+    url: String,
+) -> Result<(), String> {
+    if state.demo_mode() {
+        return Err("演示脱敏模式已阻止打开外部链接。".to_string());
+    }
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return Err("仅允许在系统浏览器中打开 http(s) 链接。".to_string());
+    }
+    #[cfg(target_os = "linux")]
+    let status = std::process::Command::new("xdg-open")
+        .arg(trimmed)
+        .spawn()
+        .map_err(|e| format!("无法调用系统浏览器打开链接：{e}"))?;
+    #[cfg(target_os = "macos")]
+    let status = std::process::Command::new("open")
+        .arg(trimmed)
+        .spawn()
+        .map_err(|e| format!("无法调用系统浏览器打开链接：{e}"))?;
+    #[cfg(target_os = "windows")]
+    let status = std::process::Command::new("cmd")
+        .args(["/C", "start", "", trimmed])
+        .spawn()
+        .map_err(|e| format!("无法调用系统浏览器打开链接：{e}"))?;
+    let _ = status;
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn execute_readonly_sql(
     state: State<'_, AppRuntimeState>,
     sql: String,
@@ -545,6 +681,29 @@ pub fn rename_agent_conversation(conversation_id: String, title: String) -> Resu
     store
         .set_title(&conversation_id, title.trim())
         .map_err(|e| format!("重命名会话失败：{e}"))
+}
+
+#[tauri::command]
+pub fn set_agent_conversation_archived(
+    conversation_id: String,
+    archived: bool,
+) -> Result<Conversation, String> {
+    let store = open_ai_store()?;
+    store
+        .set_archived(&conversation_id, archived)
+        .map_err(|e| format!("更新会话归档状态失败：{e}"))
+}
+
+#[tauri::command]
+pub fn delete_agent_conversation(
+    state: State<'_, AppRuntimeState>,
+    conversation_id: String,
+) -> Result<(), String> {
+    let _ = state.cancel_conversation(&conversation_id);
+    let store = open_ai_store()?;
+    store
+        .delete_conversation(&conversation_id)
+        .map_err(|e| format!("删除管家会话失败：{e}"))
 }
 
 #[tauri::command]
@@ -670,7 +829,7 @@ fn launch_agent_stream(
     });
 
     tauri::async_runtime::spawn(async move {
-        backend::stream_agent_ask_routed(
+        backend::stream_agent_ask_with_runtime(
             db_path,
             rdir,
             aidb,
@@ -681,6 +840,12 @@ fn launch_agent_stream(
             llm.write_api_key,
             llm.write_model,
             llm.protocol,
+            backend::AgentLlmRuntimeOptions {
+                write_protocol: Some(llm.write_protocol),
+                context_window_tokens: llm.context_window_tokens,
+                max_output_tokens: llm.max_output_tokens,
+                reasoning_effort: llm.reasoning_effort,
+            },
             request,
             cancel,
             tx,

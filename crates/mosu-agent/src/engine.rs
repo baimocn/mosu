@@ -182,6 +182,8 @@ pub struct OpenAiAgentLlm {
     api_key: String,
     model: String,
     protocol: mosu_ai::Protocol,
+    max_tokens: Option<u32>,
+    reasoning_effort: Option<String>,
 }
 
 impl OpenAiAgentLlm {
@@ -197,6 +199,8 @@ impl OpenAiAgentLlm {
             api_key: api_key.into(),
             model: model.into(),
             protocol: mosu_ai::Protocol::OpenAiChat,
+            max_tokens: None,
+            reasoning_effort: None,
         }
     }
 
@@ -204,6 +208,20 @@ impl OpenAiAgentLlm {
     #[must_use]
     pub fn with_protocol(mut self, protocol: mosu_ai::Protocol) -> Self {
         self.protocol = protocol;
+        self
+    }
+
+    /// Overrides the max output token ceiling sent per completion request.
+    #[must_use]
+    pub fn with_max_tokens(mut self, max_tokens: Option<u32>) -> Self {
+        self.max_tokens = max_tokens;
+        self
+    }
+
+    /// Sets an optional reasoning depth (`low`, `medium`, `high`, `max`, `xhigh`).
+    #[must_use]
+    pub fn with_reasoning_effort(mut self, effort: Option<String>) -> Self {
+        self.reasoning_effort = effort.filter(|s| !s.trim().is_empty());
         self
     }
 }
@@ -290,7 +308,8 @@ impl AgentLlm for OpenAiAgentLlm {
             messages,
             tools,
             temperature: request.temperature,
-            max_tokens: Some(4096),
+            max_tokens: Some(self.max_tokens.unwrap_or(16_384)),
+            reasoning_effort: self.reasoning_effort.clone(),
         };
         let response = if let Some(event_tx) = event_tx {
             client

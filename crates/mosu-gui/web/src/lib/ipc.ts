@@ -18,6 +18,7 @@ import type {
   ConversationDetail,
   CopyExecutionReport,
   CopyPlanPreview,
+  DetectedModel,
   DetachedWindowRequest,
   DiagnosticReport,
   DuoInteractionReport,
@@ -93,6 +94,7 @@ export const api = {
     invoke<GlobalUiState>('toggle_privacy_lock', { locked: locked ?? null }),
   openDetachedWindow: (request: DetachedWindowRequest) =>
     invoke<string>('open_detached_window', { request }),
+  openExternalUrl: (url: string) => invoke<void>('open_external_url', { url }),
   quitApp: () => invoke<void>('quit_app'),
 
   // Chat & search
@@ -171,6 +173,10 @@ export const api = {
     invoke<void>('update_agent_scope', { conversationId, scope }),
   renameAgentConversation: (conversationId: string, title: string) =>
     invoke<void>('rename_agent_conversation', { conversationId, title }),
+  setAgentConversationArchived: (conversationId: string, archived: boolean) =>
+    invoke<Conversation>('set_agent_conversation_archived', { conversationId, archived }),
+  deleteAgentConversation: (conversationId: string) =>
+    invoke<void>('delete_agent_conversation', { conversationId }),
   sendAgentTurn: (
     conversationId: string,
     question: string,
@@ -373,7 +379,7 @@ export const api = {
   getConfig: () => invoke<GuiConfig>('get_config'),
   saveConfig: (config: GuiConfig) => invoke<GlobalUiState>('save_config', { config }),
   detectLlmModels: (baseUrl: string, apiKey: string, protocol: string) =>
-    invoke<{ id: string; family?: string }[]>('detect_llm_models', { baseUrl, apiKey, protocol }),
+    invoke<DetectedModel[]>('detect_llm_models', { baseUrl, apiKey, protocol }),
   getMcpInfo: () => invoke<McpInfoPayload>('get_mcp_info'),
 
   // Diagnostics, Cache, Media Gallery & Duo Report

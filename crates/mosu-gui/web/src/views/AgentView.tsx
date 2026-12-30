@@ -2,12 +2,15 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {
+  Archive,
+  ArchiveRestore,
   ArrowUpRight,
+  Brain,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   Clock,
-  Copy,
+  Cpu,
   Download,
   ExternalLink,
   FolderArchive,
@@ -20,6 +23,7 @@ import {
   SlidersHorizontal,
   Sparkles,
   Square,
+  Trash2,
   XCircle,
 } from 'lucide-react';
 import type {
@@ -27,6 +31,8 @@ import type {
   AttachmentEntry,
   ChatMessage,
   Conversation,
+  GlobalUiState,
+  GuiConfig,
   RunRecord,
   RunSummary,
   Scope,
@@ -35,6 +41,7 @@ import type {
   TaskRecord,
   Turn,
 } from '@/types/mosu';
+import { formatTokenBudget } from '@/views/SettingsView';
 import { api, onAgentStream } from '@/lib/ipc';
 import {
   formatDateKey,
@@ -46,6 +53,8 @@ import {
 import { maskContent, maskName } from '@/lib/demo';
 import {
   Button,
+  CopyActionButton,
+  DialogModal,
   Input,
   PillBadge,
   SessionCombobox,
@@ -98,6 +107,9 @@ export function AgentView({
   demoMode,
   defaultExportDir,
   seedRequest,
+  config,
+  onConfigUpdated,
+  onOpenModelSettings,
   detached = false,
   onJumpToMessage,
   onAppendToDiary,
@@ -108,6 +120,9 @@ export function AgentView({
   demoMode: boolean;
   defaultExportDir: string;
   seedRequest: AgentSeedRequest | null;
+  config?: GuiConfig | null;
+  onConfigUpdated?: (cfg: GuiConfig, nextUi?: GlobalUiState) => void;
+  onOpenModelSettings?: () => void;
   detached?: boolean;
   onJumpToMessage: (source: SourceKind, sessionId: string, messageId: string) => void;
   onAppendToDiary?: (text: string) => void;
@@ -134,6 +149,9 @@ export function AgentView({
   const [selectedRun, setSelectedRun] = useState<RunRecord | null>(null);
   const [legacyRunsOpen, setLegacyRunsOpen] = useState(false);
   const [legacyRuns, setLegacyRuns] = useState<RunSummary[]>([]);
+  const [listFilter, setListFilter] = useState<'active' | 'archived'>('active');
+  const [deleteTarget, setDeleteTarget] = useState<Conversation | null>(null);
+  const [deleting, setDeleting] = useState(false);
   const [scopeAttachments, setScopeAttachments] = useState<AttachmentEntry[]>([]);
   const [loadingScopeAttachments, setLoadingScopeAttachments] = useState(false);
   const [copyDialogOpen, setCopyDialogOpen] = useState(false);
@@ -160,19 +178,26 @@ export function AgentView({
     return () => window.clearInterval(t);
   }, [hasAnyStream]);
 
-  const refreshConversations = useCallback(async (selectId?: string) => {
-    try {
-      const list = await api.listAgentConversations();
-      setConversations(list);
-      if (selectId) {
-        setActiveId(selectId);
-      } else if (list.length > 0) {
-        setActiveId((prev) => (prev && list.some((c) => c.id === prev) ? prev : list[0].id));
+  const refreshConversations = useCallback(
+    async (selectId?: string) => {
+      try {
+        const list = await api.listAgentConversations();
+        setConversations(list);
+        if (selectId) {
+          setActiveId(selectId);
+        } else {
+          setActiveId((prev) => {
+            if (prev && list.some((c) => c.id === prev)) return prev;
+            const firstActive = list.find((c) => !c.archived_at_ms);
+            return firstActive?.id ?? list[0]?.id ?? null;
+          });
+        }
+      } catch (e) {
+        onToast(`加载管家会话失败：${String(e)}`);
       }
-    } catch (e) {
-      onToast(`加载管家会话失败：${String(e)}`);
-    }
-  }, [onToast]);
+    },
+    [onToast]
+  );
 
   const loadDetail = useCallback(
     async (convId: string) => {
@@ -208,6 +233,13 @@ export function AgentView({
   useEffect(() => {
     if (activeId) {
       void loadDetail(activeId);
+    } else {
+      setTurns([]);
+      setTasks([]);
+      setDraft('');
+      setScope({});
+      setScopeDirty(false);
+      setSelectedRun(null);
     }
   }, [activeId, loadDetail]);
 
@@ -415,9 +447,71 @@ export function AgentView({
     try {
       const conv = await api.createAgentConversation('新会话', {}, '');
       setPreviewMessages([]);
+      setListFilter('active');
       await refreshConversations(conv.id);
     } catch (e) {
       onToast(`新建会话失败：${String(e)}`);
+    }
+  };
+
+  const getConversationDisplayLabel = useCallback(
+    (conv: Conversation) => {
+      const subject =
+        conv.scope?.session_id && conv.scope?.source
+          ? sessions.find(
+              (s) => s.source === conv.scope.source && s.id === conv.scope.session_id
+            )?.title
+          : null;
+      return conv.title === '新会话' && subject ? subject : conv.title;
+    },
+    [sessions]
+  );
+
+  const handleToggleArchive = async (conv: Conversation) => {
+    const nextArchived = !conv.archived_at_ms;
+    try {
+      await api.setAgentConversationArchived(conv.id, nextArchived);
+      const list = await api.listAgentConversations();
+      setConversations(list);
+      if (activeId === conv.id && nextArchived && listFilter === 'active') {
+        const nextActive = list.find((c) => !c.archived_at_ms);
+        setActiveId(nextActive?.id ?? null);
+      } else if (activeId === conv.id && !nextArchived && listFilter === 'archived') {
+        const nextArch = list.find((c) => Boolean(c.archived_at_ms));
+        setActiveId(nextArch?.id ?? null);
+      }
+      onToast(nextArchived ? `已归档会话「${getConversationDisplayLabel(conv)}」` : `已恢复会话「${getConversationDisplayLabel(conv)}」到进行中`);
+    } catch (e) {
+      onToast(String(e));
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!deleteTarget) return;
+    setDeleting(true);
+    const target = deleteTarget;
+    try {
+      await api.deleteAgentConversation(target.id);
+      setStreams((prev) => {
+        if (!prev[target.id]) return prev;
+        const next = { ...prev };
+        delete next[target.id];
+        return next;
+      });
+      const list = await api.listAgentConversations();
+      setConversations(list);
+      if (activeId === target.id) {
+        const pool = listFilter === 'archived'
+          ? list.filter((c) => Boolean(c.archived_at_ms))
+          : list.filter((c) => !c.archived_at_ms);
+        setActiveId(pool[0]?.id ?? list[0]?.id ?? null);
+      }
+      setDeleteTarget(null);
+      onToast(`已删除管家会话「${getConversationDisplayLabel(target)}」`);
+    } catch (e) {
+      onToast(String(e));
+    } finally {
+      setDeleting(false);
     }
   };
 
@@ -532,6 +626,113 @@ export function AgentView({
     return parts.join(' · ');
   }, [scope, scopeSessionObj, demoMode]);
 
+  const quickModels = useMemo(() => {
+    const llm = config?.llm;
+    if (!llm) return [];
+    const seen = new Map<
+      string,
+      { id: string; providerId?: string; providerName?: string; contextWindow?: number | null }
+    >();
+    for (const p of llm.providers ?? []) {
+      if (!p.enabled) continue;
+      for (const m of p.models ?? []) {
+        const key = `${p.id}::${m.id}`;
+        if (!seen.has(key)) {
+          seen.set(key, {
+            id: m.id,
+            providerId: p.id,
+            providerName: p.name,
+            contextWindow: m.context_window,
+          });
+        }
+      }
+    }
+    if (seen.size === 0) {
+      for (const m of llm.detected_models ?? []) {
+        seen.set(m.id, { id: m.id, contextWindow: m.context_window });
+      }
+    }
+    return Array.from(seen.values());
+  }, [config]);
+
+  const currentModelId = config?.llm?.model?.trim() || '';
+  const currentModelEntry = useMemo(
+    () => quickModels.find((m) => m.id === currentModelId) ?? null,
+    [quickModels, currentModelId]
+  );
+  const effectiveContextWindow =
+    (config?.llm?.context_window && config.llm.context_window >= 8192
+      ? config.llm.context_window
+      : currentModelEntry?.contextWindow) ?? null;
+
+  const handleQuickModelChange = async (rawValue: string) => {
+    if (!config || !onConfigUpdated || !rawValue) return;
+    const [provId, modelId] = rawValue.includes('::')
+      ? rawValue.split('::', 2)
+      : [undefined, rawValue];
+    const targetProv = provId
+      ? (config.llm?.providers ?? []).find((p) => p.id === provId)
+      : undefined;
+    const nextRoleProviders = { ...(config.llm?.role_providers ?? {}) };
+    if (provId) {
+      nextRoleProviders.model = provId;
+      nextRoleProviders.write_model = provId;
+    }
+    const nextCfg: GuiConfig = {
+      ...config,
+      llm: {
+        ...config.llm,
+        base_url: targetProv?.base_url ?? config.llm?.base_url,
+        api_key: targetProv?.api_key ?? config.llm?.api_key,
+        protocol: targetProv?.protocol ?? config.llm?.protocol,
+        model: modelId,
+        write_model: modelId,
+        active_provider_id: provId ?? config.llm?.active_provider_id,
+        role_providers: nextRoleProviders,
+      },
+    };
+    try {
+      const nextUi = await api.saveConfig(nextCfg);
+      onConfigUpdated(nextCfg, nextUi);
+      onToast(`已切换 IM 管家模型为 ${modelId}`);
+    } catch (e) {
+      onToast(String(e));
+    }
+  };
+
+  const handleQuickEffortChange = async (effort: string) => {
+    if (!config || !onConfigUpdated) return;
+    const nextCfg: GuiConfig = {
+      ...config,
+      llm: {
+        ...config.llm,
+        reasoning_effort: effort || null,
+      },
+    };
+    try {
+      const nextUi = await api.saveConfig(nextCfg);
+      onConfigUpdated(nextCfg, nextUi);
+      onToast(effort ? `推理深度已切换为 ${effort}` : '推理深度已恢复跟随模型默认');
+    } catch (e) {
+      onToast(String(e));
+    }
+  };
+
+  const activeConversations = useMemo(
+    () => conversations.filter((c) => !c.archived_at_ms),
+    [conversations]
+  );
+  const archivedConversations = useMemo(
+    () => conversations.filter((c) => Boolean(c.archived_at_ms)),
+    [conversations]
+  );
+  const visibleConversations =
+    listFilter === 'archived' ? archivedConversations : activeConversations;
+  const activeConversation = useMemo(
+    () => conversations.find((c) => c.id === activeId) ?? null,
+    [conversations, activeId]
+  );
+
   if (demoMode) {
     return (
       <div className="flex h-full flex-col items-center justify-center gap-3 p-8 text-center">
@@ -547,59 +748,136 @@ export function AgentView({
   return (
     <div className="relative flex h-full w-full overflow-hidden bg-[var(--bg-canvas)]">
       {/* Left: Durable Conversation List */}
-      <aside className="flex w-[196px] lg:w-[248px] shrink-0 flex-col border-r border-[var(--divider)] bg-[var(--bg-sidebar)]">
-        <div className="flex items-center justify-between border-b border-[var(--divider)] px-3.5 py-3">
-          <span className="font-serif-cjk text-sm font-semibold text-[var(--text-primary)]">
-            管家会话
-          </span>
-          <Button variant="secondary" size="xs" onClick={() => void handleCreateNew()}>
-            <Plus className="h-3.5 w-3.5" />
-            新建
-          </Button>
+      <aside className="flex w-[212px] lg:w-[260px] shrink-0 flex-col border-r border-[var(--divider)] bg-[var(--bg-sidebar)]">
+        <div className="space-y-2 border-b border-[var(--divider)] px-3 py-3">
+          <div className="flex items-center justify-between">
+            <span className="font-serif-cjk text-sm font-semibold text-[var(--text-primary)]">
+              管家会话
+            </span>
+            <Button variant="secondary" size="xs" onClick={() => void handleCreateNew()}>
+              <Plus className="h-3.5 w-3.5" />
+              新建
+            </Button>
+          </div>
+          <div className="grid grid-cols-2 gap-1 rounded-lg border border-[var(--divider)] bg-[var(--bg-card-elevated)] p-0.5 text-[11px]">
+            <button
+              type="button"
+              onClick={() => {
+                setListFilter('active');
+                if (activeConversation?.archived_at_ms) {
+                  setActiveId(activeConversations[0]?.id ?? null);
+                }
+              }}
+              className={`inline-flex h-6 items-center justify-center gap-1 rounded-md font-medium transition-colors cursor-pointer ${
+                listFilter === 'active'
+                  ? 'bg-[var(--bg-card)] text-[var(--text-primary)] shadow-xs'
+                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              <span>进行中</span>
+              <span className="font-mono-code text-[10px] tabular-nums-strict text-[var(--text-muted)]">
+                {activeConversations.length}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setListFilter('archived');
+                if (activeConversation && !activeConversation.archived_at_ms) {
+                  setActiveId(archivedConversations[0]?.id ?? null);
+                }
+              }}
+              className={`inline-flex h-6 items-center justify-center gap-1 rounded-md font-medium transition-colors cursor-pointer ${
+                listFilter === 'archived'
+                  ? 'bg-[var(--bg-card)] text-[var(--text-primary)] shadow-xs'
+                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              <span>已归档</span>
+              <span className="font-mono-code text-[10px] tabular-nums-strict text-[var(--text-muted)]">
+                {archivedConversations.length}
+              </span>
+            </button>
+          </div>
         </div>
         <div className="flex-1 overflow-y-auto p-2 space-y-1">
-          {conversations.map((conv) => {
+          {visibleConversations.map((conv) => {
             const active = conv.id === activeId;
             const running = Boolean(streams[conv.id]);
-            const subject =
-              conv.scope?.session_id && conv.scope?.source
-                ? sessions.find(
-                    (s) => s.source === conv.scope.source && s.id === conv.scope.session_id
-                  )?.title
-                : null;
-            const label = conv.title === '新会话' && subject ? subject : conv.title;
+            const isArchived = Boolean(conv.archived_at_ms);
+            const label = getConversationDisplayLabel(conv);
             return (
-              <button
+              <div
                 key={conv.id}
-                type="button"
-                onClick={() => setActiveId(conv.id)}
-                className={`w-full rounded-lg px-3 py-2 text-left transition-colors cursor-pointer ${
+                className={`group relative flex items-center gap-1 rounded-lg transition-colors ${
                   active
                     ? 'bg-[var(--surface-selected)] text-[var(--text-primary)]'
                     : 'hover:bg-[var(--surface-hover)] text-[var(--text-secondary)]'
                 }`}
               >
-                <div className="flex items-center justify-between gap-1.5">
-                  <span className="truncate text-[13px] font-medium text-[var(--text-primary)]">
-                    {label}
-                  </span>
-                  {running && (
-                    <span className="h-2 w-2 shrink-0 rounded-full bg-[var(--accent-primary)] animate-pulse" />
-                  )}
+                <button
+                  type="button"
+                  onClick={() => setActiveId(conv.id)}
+                  className="min-w-0 flex-1 px-2.5 py-2 text-left cursor-pointer"
+                >
+                  <div className="flex items-center justify-between gap-1.5">
+                    <span className="truncate text-[13px] font-medium text-[var(--text-primary)]">
+                      {label}
+                    </span>
+                    {running && (
+                      <span className="h-2 w-2 shrink-0 rounded-full bg-[var(--accent-primary)] animate-pulse" />
+                    )}
+                  </div>
+                  <div className="mt-0.5 truncate text-[11px] text-[var(--text-muted)]">
+                    {running
+                      ? streams[conv.id].progress
+                      : conv.draft?.trim()
+                        ? `草稿：${conv.draft}`
+                        : formatDateTime(conv.updated_at_ms)}
+                  </div>
+                </button>
+                <div
+                  className={`flex shrink-0 items-center gap-0.5 pr-1.5 transition-opacity ${
+                    active ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 focus-within:opacity-100'
+                  }`}
+                >
+                  <button
+                    type="button"
+                    title={isArchived ? '恢复到进行中' : '归档会话'}
+                    aria-label={isArchived ? '恢复到进行中' : '归档会话'}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void handleToggleArchive(conv);
+                    }}
+                    className="rounded-md p-1 text-[var(--text-muted)] hover:bg-[var(--bg-card)] hover:text-[var(--accent-primary)] cursor-pointer"
+                  >
+                    {isArchived ? (
+                      <ArchiveRestore className="h-3.5 w-3.5" />
+                    ) : (
+                      <Archive className="h-3.5 w-3.5" />
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    title="彻底删除会话"
+                    aria-label="彻底删除会话"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setDeleteTarget(conv);
+                    }}
+                    className="rounded-md p-1 text-[var(--text-muted)] hover:bg-[var(--bg-card)] hover:text-[var(--status-err)] cursor-pointer"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
                 </div>
-                <div className="mt-0.5 truncate text-[11px] text-[var(--text-muted)]">
-                  {running
-                    ? streams[conv.id].progress
-                    : conv.draft?.trim()
-                      ? `草稿：${conv.draft}`
-                      : formatDateTime(conv.updated_at_ms)}
-                </div>
-              </button>
+              </div>
             );
           })}
-          {conversations.length === 0 && (
+          {visibleConversations.length === 0 && (
             <div className="p-4 text-center text-xs text-[var(--text-muted)]">
-              暂无持久化会话，点击上方「新建」开始追问
+              {listFilter === 'archived'
+                ? '暂无已归档会话'
+                : '暂无进行中会话，点击上方「新建」开始追问'}
             </div>
           )}
         </div>
@@ -643,6 +921,37 @@ export function AgentView({
             </span>
           </button>
           <div className="flex items-center gap-1.5">
+            {activeConversation && (
+              <>
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  title={activeConversation.archived_at_ms ? '恢复此会话到进行中' : '归档此会话'}
+                  onClick={() => void handleToggleArchive(activeConversation)}
+                >
+                  {activeConversation.archived_at_ms ? (
+                    <>
+                      <ArchiveRestore className="h-3.5 w-3.5" />
+                      <span className="hidden sm:inline">恢复</span>
+                    </>
+                  ) : (
+                    <>
+                      <Archive className="h-3.5 w-3.5" />
+                      <span className="hidden sm:inline">归档</span>
+                    </>
+                  )}
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  title="删除当前管家会话"
+                  className="hover:text-[var(--status-err)]"
+                  onClick={() => setDeleteTarget(activeConversation)}
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </Button>
+              </>
+            )}
             {onDetachAgent && !detached && (
               <Button
                 variant="ghost"
@@ -664,6 +973,23 @@ export function AgentView({
             </Button>
           </div>
         </header>
+
+        {activeConversation?.archived_at_ms && (
+          <div className="flex items-center justify-between gap-2 border-b border-[var(--divider)] bg-[var(--bg-card-elevated)]/75 px-4 py-2 text-xs text-[var(--text-secondary)]">
+            <span className="flex items-center gap-1.5">
+              <Archive className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+              该会话已于 {formatDateTime(activeConversation.archived_at_ms)} 归档（历史问答与证据完整保留）
+            </span>
+            <Button
+              variant="secondary"
+              size="xs"
+              onClick={() => void handleToggleArchive(activeConversation)}
+            >
+              <ArchiveRestore className="h-3.5 w-3.5" />
+              恢复到进行中
+            </Button>
+          </div>
+        )}
 
         {/* Legacy Runs Banner if opened */}
         {legacyRunsOpen && (
@@ -706,23 +1032,30 @@ export function AgentView({
         )}
 
         {/* Turn Stream */}
-        <div className="flex-1 overflow-y-auto px-6 py-5">
-          <div className="mx-auto max-w-3xl space-y-5">
+        <div className="flex-1 overflow-y-auto px-6 py-6">
+          <div className="mx-auto max-w-3xl space-y-6">
             {turns.length === 0 && (
-              <div className="rounded-2xl border border-[var(--divider)] bg-[var(--bg-card)] p-6">
-                <div className="flex items-center gap-2 text-xs text-[var(--accent-primary)]">
-                  <Sparkles className="h-4 w-4" />
+              <div className="flex flex-col items-center py-6 text-center">
+                <img
+                  src="/mosu-128.png"
+                  alt="墨溯 IM 管家"
+                  className="h-14 w-14 rounded-2xl shadow-md ring-1 ring-black/8 dark:ring-white/12"
+                />
+                <div className="mt-4 inline-flex items-center gap-1.5 rounded-full border border-[var(--divider)] bg-[var(--bg-card)] px-3 py-1 text-[11px] font-medium text-[var(--accent-primary)]">
+                  <Sparkles className="h-3.5 w-3.5" />
                   <span>程序硬锁定范围 · 只读 SQL 沙盒 · 原文证据可溯源</span>
                 </div>
-                <h2 className="font-serif-cjk mt-2 text-2xl font-semibold text-[var(--text-primary)]">
-                  {scopeSessionObj ? `回顾「${scopeSessionObj.title}」` : '想从聊天里查证或整理什么？'}
+                <h2 className="font-serif-cjk mt-4 text-[26px] font-semibold tracking-tight text-[var(--text-primary)]">
+                  {scopeSessionObj
+                    ? `今天想从「${scopeSessionObj.title}」里查证什么？`
+                    : '今天想从聊天记忆里查证什么？'}
                 </h2>
-                <p className="mt-1.5 text-xs text-[var(--text-secondary)]">
-                  在同一会话里连续追问，管家会保留前文与你锁定的对象和日期；你也可以直接让管家列出范围内的课件、文件或链接清单。
+                <p className="mt-2 max-w-lg text-xs leading-relaxed text-[var(--text-secondary)]">
+                  在同一会话内连续追问，管家会保留前文与锁定范围；所有统计数字与原话引用均来自本地只读数据库。
                 </p>
 
                 {previewMessages.length > 0 && (
-                  <div className="mt-4 space-y-2">
+                  <div className="mt-5 w-full space-y-2 text-left">
                     <div className="text-[11px] font-medium text-[var(--text-muted)]">
                       带入的原文线索（点击可回到聊天定位）
                     </div>
@@ -731,11 +1064,13 @@ export function AgentView({
                         key={pm.id}
                         type="button"
                         onClick={() => onJumpToMessage(pm.source, pm.session_id, pm.id)}
-                        className="w-full rounded-xl border border-[var(--divider)] bg-[var(--bg-card-elevated)]/70 px-3.5 py-2.5 text-left text-xs hover:border-[var(--accent-primary)] cursor-pointer"
+                        className="w-full rounded-xl border border-[var(--divider)] bg-[var(--bg-card)] px-3.5 py-2.5 text-left text-xs transition-colors hover:border-[var(--accent-primary)] cursor-pointer"
                       >
                         <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)]">
                           <span>{pm.is_self ? '我' : pm.sender_name}</span>
-                          <span className="font-mono-code">{formatDateTime(pm.timestamp_ms)}</span>
+                          <span className="font-mono-code tabular-nums-strict">
+                            {formatDateTime(pm.timestamp_ms)}
+                          </span>
                         </div>
                         <div className="mt-1 line-clamp-2 text-[var(--text-primary)]">
                           {pm.content}
@@ -745,19 +1080,38 @@ export function AgentView({
                   </div>
                 )}
 
-                <div className="mt-4 flex flex-wrap gap-2">
+                <div className="mt-6 grid w-full grid-cols-1 gap-2.5 text-left sm:grid-cols-2">
                   {[
-                    '整理这个范围最近讨论的事项，列出尚未解决的问题并附原文',
-                    '列出这个范围内发送过的所有文件、课件和链接清单',
-                    '总结双方近期关注的重点和时间约定，全部给出原话依据',
-                  ].map((prompt) => (
+                    {
+                      title: '梳理待办与未决事项',
+                      prompt: '整理这个范围最近讨论的事项，列出尚未解决的问题并附原文',
+                    },
+                    {
+                      title: '提取文件与链接清单',
+                      prompt: '列出这个范围内发送过的所有文件、课件和链接清单',
+                    },
+                    {
+                      title: '提炼关键时间与约定',
+                      prompt: '总结双方近期关注的重点和时间约定，全部给出原话依据',
+                    },
+                    {
+                      title: '按月统计互动趋势',
+                      prompt: '统计这个范围最近几个月的消息频率变化与高频讨论主题',
+                    },
+                  ].map((item) => (
                     <button
-                      key={prompt}
+                      key={item.title}
                       type="button"
-                      onClick={() => handleDraftChange(prompt)}
-                      className="rounded-lg border border-[var(--divider)] bg-[var(--bg-card-elevated)] px-3 py-1.5 text-left text-xs text-[var(--text-secondary)] hover:border-[var(--accent-primary)] hover:text-[var(--text-primary)] cursor-pointer"
+                      onClick={() => handleDraftChange(item.prompt)}
+                      className="group rounded-2xl border border-[var(--divider)] bg-[var(--bg-card)] p-3.5 text-left transition-[border-color,background-color] duration-150 hover:border-[var(--accent-primary)] cursor-pointer"
+                      style={{ boxShadow: 'var(--shadow-subtle)' }}
                     >
-                      {prompt}
+                      <div className="text-[13px] font-semibold text-[var(--text-primary)] group-hover:text-[var(--accent-primary)]">
+                        {item.title}
+                      </div>
+                      <div className="mt-1 line-clamp-2 text-[11px] leading-relaxed text-[var(--text-muted)]">
+                        {item.prompt}
+                      </div>
                     </button>
                   ))}
                 </div>
@@ -815,27 +1169,39 @@ export function AgentView({
                 <div key={`${turn.id}:${turn.generation}`} className="space-y-3">
                   {/* User prompt */}
                   <div className="flex justify-end">
-                    <div className="max-w-[82%] rounded-2xl bg-[var(--bubble-self)] px-4 py-2.5 text-sm text-[var(--bubble-self-text)] select-text">
+                    <div
+                      className="max-w-[80%] rounded-2xl rounded-tr-sm bg-[var(--bubble-self)] px-4 py-2.5 text-sm text-[var(--bubble-self-text)] select-text"
+                      style={{
+                        border: '1px solid color-mix(in srgb, var(--accent-primary) 20%, transparent)',
+                        boxShadow: 'var(--shadow-subtle)',
+                      }}
+                    >
                       {turn.user_text}
                     </div>
                   </div>
 
-                  {/* Assistant Markdown Card (Antigravity-inspired Harness presentation) */}
-                  <div className="rounded-2xl border border-[var(--divider)] bg-[var(--bg-card)] p-4">
-                    <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  {/* Open Editorial Assistant Response (Claude / Antigravity reading flow) */}
+                  <div className="px-1 py-2">
+                    <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-xs">
                       <div className="flex items-center gap-2 min-w-0">
-                        <Sparkles className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
-                        <span className="font-medium text-[var(--text-primary)]">IM 管家</span>
+                        <img
+                          src="/mosu-128.png"
+                          alt=""
+                          className="h-5 w-5 shrink-0 rounded-md ring-1 ring-black/10"
+                        />
+                        <span className="font-serif-cjk text-[13px] font-semibold text-[var(--text-primary)]">
+                          墨溯管家
+                        </span>
                         {isStreamingThis ? (
                           <span className="inline-flex items-center gap-1.5 rounded-full border border-[var(--accent-primary)]/30 bg-[var(--surface-selected)]/70 px-2.5 py-0.5 text-[11px] font-medium text-[var(--accent-primary)]">
                             <span className="h-1.5 w-1.5 rounded-full bg-[var(--accent-primary)] animate-pulse" />
                             <span className="truncate max-w-[280px]">{activeStream.progress}</span>
-                            <span className="font-mono-code opacity-75">
+                            <span className="font-mono-code tabular-nums-strict opacity-75">
                               {formatElapsedSec(elapsedMs)}
                             </span>
                           </span>
                         ) : elapsedMs > 0 ? (
-                          <span className="font-mono-code text-[11px] text-[var(--text-muted)]">
+                          <span className="font-mono-code text-[11px] tabular-nums-strict text-[var(--text-muted)]">
                             · 耗时 {formatElapsedSec(elapsedMs)}
                           </span>
                         ) : null}
@@ -1032,17 +1398,13 @@ export function AgentView({
                         </Button>
                       )}
                       {assistantText && (
-                        <Button
-                          variant="ghost"
+                        <CopyActionButton
+                          text={assistantText}
+                          label="复制回答"
+                          copiedLabel="已复制"
                           size="xs"
-                          onClick={async () => {
-                            await navigator.clipboard.writeText(assistantText);
-                            onToast('已复制管家回答');
-                          }}
-                        >
-                          <Copy className="h-3 w-3" />
-                          复制
-                        </Button>
+                          onCopied={() => onToast('已复制管家回答')}
+                        />
                       )}
                       {assistantText && onAppendToDiary && (
                         <Button
@@ -1105,9 +1467,12 @@ export function AgentView({
           </div>
         </div>
 
-        {/* Bottom Prompt Composer */}
-        <footer className="border-t border-[var(--divider)] bg-[var(--bg-card)] px-5 py-3">
-          <div className="mx-auto flex max-w-3xl items-end gap-2.5">
+        {/* Unified Floating AI Composer Island (Claude Desktop / DeepSeek Harness style) */}
+        <footer className="px-5 pb-4 pt-1">
+          <div
+            className="mx-auto max-w-3xl rounded-2xl border border-[var(--divider)] bg-[var(--bg-card)] p-3 transition-colors focus-within:border-[var(--accent-primary)]"
+            style={{ boxShadow: 'var(--shadow-elevated)' }}
+          >
             <textarea
               rows={2}
               value={draft}
@@ -1121,25 +1486,103 @@ export function AgentView({
                   handleDraftChange(turns[turns.length - 1].user_text);
                 }
               }}
-              placeholder="继续追问或整理附件…（Enter 发送，Shift+Enter 换行，空行按 ↑ 召回上一条）"
-              className="max-h-36 flex-1 resize-none rounded-xl border border-[var(--divider)] bg-[var(--bg-input)] px-3.5 py-2.5 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-primary)] focus:outline-none"
+              placeholder="向墨溯管家提问或整理聊天证据…（Enter 发送，Shift+Enter 换行，空行按 ↑ 召回）"
+              className="max-h-40 w-full resize-none bg-transparent px-1 py-1 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
             />
-            {activeStream ? (
-              <Button variant="danger" size="md" onClick={() => void handleStop()}>
-                <Square className="h-3.5 w-3.5" />
-                停止
-              </Button>
-            ) : (
-              <Button
-                variant="primary"
-                size="md"
-                disabled={!draft.trim()}
-                onClick={() => void handleSend()}
-              >
-                <Send className="h-3.5 w-3.5" />
-                发送
-              </Button>
-            )}
+
+            <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--divider-subtle)] pt-2.5">
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                {config && (
+                  <>
+                    <span className="inline-flex items-center gap-1 text-[var(--text-muted)]">
+                      <Cpu className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+                    </span>
+                    {quickModels.length > 0 ? (
+                      <select
+                        aria-label="切换 IM 管家模型"
+                        value={
+                          currentModelEntry?.providerId
+                            ? `${currentModelEntry.providerId}::${currentModelEntry.id}`
+                            : currentModelId
+                        }
+                        onChange={(e) => void handleQuickModelChange(e.target.value)}
+                        className="h-7 max-w-[230px] rounded-lg border border-[var(--divider)] bg-[var(--bg-card-elevated)]/70 px-2 py-0 text-xs leading-none text-[var(--text-primary)] font-mono-code cursor-pointer"
+                      >
+                        {!currentModelEntry && currentModelId && (
+                          <option value={currentModelId}>{currentModelId}</option>
+                        )}
+                        {quickModels.map((m) => {
+                          const val = m.providerId ? `${m.providerId}::${m.id}` : m.id;
+                          const ctxTag = m.contextWindow
+                            ? ` (${formatTokenBudget(m.contextWindow)})`
+                            : '';
+                          return (
+                            <option key={val} value={val}>
+                              {m.id}
+                              {ctxTag}
+                            </option>
+                          );
+                        })}
+                      </select>
+                    ) : (
+                      <span className="font-mono-code text-[var(--text-primary)]">
+                        {currentModelId || '未配置模型'}
+                      </span>
+                    )}
+                    {effectiveContextWindow && (
+                      <span className="rounded-md bg-[var(--accent-primary)]/12 px-1.5 py-0.5 font-mono-code text-[10px] tabular-nums-strict text-[var(--accent-primary)]">
+                        {formatTokenBudget(effectiveContextWindow)}
+                      </span>
+                    )}
+                    <span className="inline-flex items-center pl-1 text-[var(--text-muted)]">
+                      <Brain className="h-3.5 w-3.5" />
+                    </span>
+                    <select
+                      aria-label="推理深度"
+                      value={config.llm?.reasoning_effort ?? ''}
+                      onChange={(e) => void handleQuickEffortChange(e.target.value)}
+                      className="h-7 rounded-lg border border-[var(--divider)] bg-[var(--bg-card-elevated)]/70 px-2 py-0 text-xs leading-none text-[var(--text-secondary)] cursor-pointer"
+                    >
+                      <option value="">推理: 默认</option>
+                      <option value="off">推理: 关</option>
+                      <option value="low">推理: 低</option>
+                      <option value="medium">推理: 中</option>
+                      <option value="high">推理: 高</option>
+                      <option value="max">推理: 极高</option>
+                    </select>
+                    {onOpenModelSettings && (
+                      <button
+                        type="button"
+                        onClick={onOpenModelSettings}
+                        className="px-1 text-[11px] text-[var(--text-muted)] hover:text-[var(--accent-primary)] hover:underline cursor-pointer"
+                      >
+                        服务商 →
+                      </button>
+                    )}
+                  </>
+                )}
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                {activeStream ? (
+                  <Button variant="danger" size="sm" onClick={() => void handleStop()}>
+                    <Square className="h-3.5 w-3.5" />
+                    停止生成
+                  </Button>
+                ) : (
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    disabled={!draft.trim()}
+                    onClick={() => void handleSend()}
+                    className="rounded-xl px-4"
+                  >
+                    <Send className="h-3.5 w-3.5" />
+                    发送
+                  </Button>
+                )}
+              </div>
+            </div>
           </div>
         </footer>
       </section>
@@ -1569,6 +2012,50 @@ export function AgentView({
         defaultDir={defaultExportDir}
         onCopied={(r) => onToast(`已整理复制 ${r.copied_count} 个文件到 ${r.target_dir}`)}
       />
+
+      <DialogModal
+        open={Boolean(deleteTarget)}
+        onClose={() => {
+          if (!deleting) setDeleteTarget(null);
+        }}
+        title="确认删除该管家会话？"
+        subtitle="仅删除本地 AI 管家对话记录，不会影响微信 / QQ NT 原始聊天档案。"
+        maxWidthClass="max-w-md"
+        footer={
+          <>
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={deleting}
+              onClick={() => setDeleteTarget(null)}
+            >
+              取消
+            </Button>
+            <Button
+              variant="danger"
+              size="sm"
+              disabled={deleting}
+              onClick={() => void handleConfirmDelete()}
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              {deleting ? '删除中…' : '彻底删除'}
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-2 text-xs text-[var(--text-secondary)]">
+          <p>
+            即将永久删除会话「
+            <span className="font-semibold text-[var(--text-primary)]">
+              {deleteTarget ? getConversationDisplayLabel(deleteTarget) : ''}
+            </span>
+            」及其全部多轮问答、压缩摘要与步骤记录，此操作不可撤销。
+          </p>
+          <p className="text-[var(--text-muted)]">
+            如果只是暂时收起列表，建议改用「归档」以便日后随时恢复查阅。
+          </p>
+        </div>
+      </DialogModal>
     </div>
   );
 }

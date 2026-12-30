@@ -56,7 +56,7 @@ export function CompanionView({
 
   return (
     <div className="flex h-full flex-col overflow-hidden bg-[var(--bg-canvas)]">
-      <div className="flex shrink-0 items-center justify-between border-b border-[var(--divider)] bg-[var(--bg-card)] px-6 py-2.5">
+      <div className="flex shrink-0 items-center justify-between px-6 pt-4 pb-1">
         <SubTabs
           value={subTab}
           onChange={setSubTab}

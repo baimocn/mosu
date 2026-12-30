@@ -300,7 +300,29 @@ export interface NotebookLoadResult {
 
 export interface DetectedModel {
   id: string;
-  family?: string;
+  family?: string | null;
+  display_name?: string;
+  owned_by?: string | null;
+  description?: string | null;
+  context_window?: number | null;
+  max_output_tokens?: number | null;
+  supports_vision?: boolean | null;
+  supports_tool_calls?: boolean | null;
+  supports_reasoning?: boolean | null;
+  reasoning_efforts?: string[];
+  default_reasoning_effort?: string | null;
+  credits?: string | null;
+}
+
+export interface LlmProviderProfile {
+  id: string;
+  name: string;
+  preset?: string | null;
+  base_url: string;
+  api_key: string;
+  protocol: string;
+  enabled: boolean;
+  models: DetectedModel[];
 }
 
 export interface GuiLlmConfig {
@@ -316,6 +338,12 @@ export interface GuiLlmConfig {
   analytics_model?: string | null;
   clone_model?: string | null;
   detected_models?: DetectedModel[];
+  providers?: LlmProviderProfile[];
+  active_provider_id?: string | null;
+  role_providers?: Record<string, string>;
+  context_window?: number | null;
+  max_output_tokens?: number | null;
+  reasoning_effort?: string | null;
   [key: string]: unknown;
 }
 
@@ -400,6 +428,7 @@ export interface Conversation {
   scope: Scope;
   created_at_ms: number;
   updated_at_ms: number;
+  archived_at_ms?: number | null;
 }
 
 export interface Turn {

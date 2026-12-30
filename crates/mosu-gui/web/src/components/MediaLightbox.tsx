@@ -87,8 +87,8 @@ export function MediaLightbox({
     <div
       className={
         detached
-          ? 'flex h-screen w-screen flex-col bg-[#0b1310] text-[#edf4ef]'
-          : 'fixed inset-0 z-50 flex flex-col bg-black/84 text-white backdrop-blur-xs'
+          ? 'flex h-screen w-screen flex-col bg-[var(--bg-overlay)] text-[var(--text-on-overlay)]'
+          : 'fixed inset-0 z-50 flex flex-col bg-black/84 text-[var(--text-on-overlay)] backdrop-blur-xs'
       }
     >
       <div className="flex h-12 shrink-0 items-center justify-between border-b border-white/10 px-4">
@@ -151,7 +151,7 @@ export function MediaLightbox({
             <Button
               variant="ghost"
               size="xs"
-              className="text-[#70DBAE] hover:bg-white/10 hover:text-[#98f2cd]"
+              className="text-[var(--rail-accent)] hover:bg-white/10 hover:text-[var(--text-on-overlay)]"
               onClick={() => onJumpToOrigin(currentItem)}
             >
               <ArrowUpRight className="h-3.5 w-3.5" />

@@ -1,0 +1,169 @@
+/* ==========================================================================
+   墨溯 Mosu · 宣纸松烟 (Xuan-Paper & Pine-Smoke) Design Tokens
+   Single Source of Truth aligned with DESIGN.md (S3: Fluent 2 + Atlassian)
+   ========================================================================== */
+
+:root {
+  /* --- Surface & Paper Hierarchy (Arc/Craft Floating Sheet Architecture) --- */
+  --bg-shell: #0E1F1A;
+  --bg-canvas: #F6F3EC;
+  --bg-sidebar: #EFECE2;
+  --bg-rail: #0E1F1A;
+  --rail-hover: rgba(255, 255, 255, 0.07);
+  --rail-selected: rgba(122, 219, 181, 0.14);
+  --text-on-rail: #F4F1E8;
+  --text-on-rail-muted: #93ADA0;
+  --rail-accent: #7ADBB5;
+
+  --bg-hero: #15332A;
+  --bg-hero-deep: #0F261F;
+  --text-on-hero: #F6F2E7;
+  --text-on-hero-muted: #C2D4CA;
+
+  --bg-card: #FCFBF7;
+  --bg-card-elevated: #F0ECE0;
+  --bg-input: #FDFCF9;
+  --bg-overlay: #0C1512;
+  --text-on-overlay: #EEF3EE;
+  --text-on-overlay-muted: #A9BCB2;
+
+  --surface-hover: #EAE4D6;
+  --surface-selected: #DFECE4;
+  --surface-header: rgba(245, 242, 234, 0.88);
+
+  /* --- Typography Ink Hierarchy (WCAG AA/AAA Verified) --- */
+  --text-primary: #17221E;
+  --text-secondary: #475A52;
+  --text-muted: #5F7068;
+
+  /* --- Brand, Seal & Platform Identity (10% Accent) --- */
+  --accent-primary: #176B52;
+  --accent-action: #176B52;
+  --accent-action-hover: #115541;
+  --accent-seal: #C64B38;
+  --accent-seal-soft: rgba(198, 75, 56, 0.12);
+
+  --brand-wechat: #176B52;
+  --brand-qq: #186B8C;
+
+  /* --- Semantic Status --- */
+  --status-ok: #176B52;
+  --status-warn: #9E5A0E;
+  --status-err: #B8383D;
+
+  /* --- Borders & Dividers (Fluent 2 Stroke-first) --- */
+  --divider: #DDD7C8;
+  --divider-subtle: #E8E2D4;
+  --focus-ring: rgba(23, 107, 82, 0.34);
+
+  /* --- Chat Message Bubbles --- */
+  --bubble-self: #DCF1E5;
+  --bubble-self-text: #10271E;
+  --bubble-other: #FCFBF7;
+  --bubble-other-text: #17221E;
+
+  /* --- Elevation Shadows --- */
+  --shadow-subtle: 0 1px 2px rgba(18, 38, 32, 0.04), 0 3px 10px rgba(18, 38, 32, 0.03);
+  --shadow-elevated: 0 6px 20px rgba(18, 38, 32, 0.08), 0 1px 3px rgba(18, 38, 32, 0.05);
+  --shadow-popover: 0 14px 36px rgba(18, 38, 32, 0.15), 0 2px 6px rgba(18, 38, 32, 0.06);
+  --shadow-sheet: 0 20px 50px rgba(6, 15, 12, 0.34), 0 2px 10px rgba(6, 15, 12, 0.18);
+
+  /* --- Aliases for ui-craft motion-kit compatibility --- */
+  --bg-surface: var(--bg-card);
+  --bg-surface-subtle: var(--bg-card-elevated);
+  --border-subtle: var(--divider);
+  --brand-accent: var(--accent-primary);
+  --status-success: var(--status-ok);
+
+  /* --- Typography Scale --- */
+  --font-sans: "Noto Sans CJK SC", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+  --font-serif: "Noto Serif CJK SC", "Source Han Serif SC", "Songti SC", "SimSun", Georgia, serif;
+  --font-mono: "JetBrains Mono", "Fira Code", "Cascadia Mono", ui-monospace, SFMono-Regular, monospace;
+
+  /* --- Spacing Scale (4px / 8px strict rhythm) --- */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-10: 40px;
+  --space-12: 48px;
+
+  /* --- Concentric Radii --- */
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-xl: 16px;
+  --radius-pill: 9999px;
+
+  /* --- Golden Bézier Motion Curves & Durations --- */
+  --ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --ease-enter: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-exit: cubic-bezier(0.4, 0, 1, 1);
+  --ease-micro: cubic-bezier(0.22, 1, 0.36, 1);
+  --duration-fast: 140ms;
+  --duration-normal: 200ms;
+  --duration-slow: 280ms;
+}
+
+.dark {
+  --bg-shell: #060B09;
+  --bg-canvas: #0E1613;
+  --bg-sidebar: #121D18;
+  --bg-rail: #060B09;
+  --rail-hover: rgba(255, 255, 255, 0.06);
+  --rail-selected: rgba(104, 214, 170, 0.14);
+  --text-on-rail: #ECECE4;
+  --text-on-rail-muted: #7F9A8D;
+  --rail-accent: #68D6AA;
+
+  --bg-hero: #143227;
+  --bg-hero-deep: #0E241C;
+  --text-on-hero: #F2EFE6;
+  --text-on-hero-muted: #B6CEC2;
+
+  --bg-card: #16221D;
+  --bg-card-elevated: #1E2E27;
+  --bg-input: #192721;
+  --bg-overlay: #070C0A;
+  --text-on-overlay: #ECECE4;
+  --text-on-overlay-muted: #9AB1A5;
+
+  --surface-hover: #21332B;
+  --surface-selected: #193C2E;
+  --surface-header: rgba(13, 20, 17, 0.88);
+
+  --text-primary: #ECECE4;
+  --text-secondary: #B8C7BE;
+  --text-muted: #8FA59A;
+
+  --accent-primary: #5FD0A4;
+  --accent-action: #167A5A;
+  --accent-action-hover: #1A906A;
+  --accent-seal: #E06B58;
+  --accent-seal-soft: rgba(224, 107, 88, 0.16);
+
+  --brand-wechat: #5FD0A4;
+  --brand-qq: #5CBCE0;
+
+  --status-ok: #5FD0A4;
+  --status-warn: #E8A64D;
+  --status-err: #E66D76;
+
+  --divider: #2A3B33;
+  --divider-subtle: #202E27;
+  --focus-ring: rgba(95, 208, 164, 0.36);
+
+  --bubble-self: #1A5E42;
+  --bubble-self-text: #F2FAF5;
+  --bubble-other: #1C2A24;
+  --bubble-other-text: #ECECE4;
+
+  --shadow-subtle: 0 1px 3px rgba(0, 0, 0, 0.28);
+  --shadow-elevated: 0 6px 18px rgba(0, 0, 0, 0.36);
+  --shadow-popover: 0 14px 36px rgba(0, 0, 0, 0.48);
+  --shadow-sheet: 0 22px 54px rgba(0, 0, 0, 0.62);
+}

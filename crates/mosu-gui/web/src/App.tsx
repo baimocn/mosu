@@ -1,12 +1,17 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { motion } from 'motion/react';
+import { SPRING_SNAPPY } from '@/components/motion-kit/motion-primitives/springs';
 import {
   BarChart3,
   Bot,
+  Command,
   Database,
   Home,
   Lock,
   MessageSquare,
   Moon,
+  PanelLeftClose,
+  PanelLeftOpen,
   RefreshCw,
   Search,
   Settings,
@@ -114,6 +119,24 @@ export function App() {
   });
   const [splashVisible, setSplashVisible] = useState(!initialWindow.windowKind);
   const [splashExiting, setSplashExiting] = useState(false);
+  const [railCollapsed, setRailCollapsed] = useState<boolean>(() => {
+    try {
+      const saved = window.localStorage.getItem('mosu.railCollapsed.v1');
+      if (saved === '1') return true;
+      if (saved === '0') return false;
+      return window.innerWidth < 1024;
+    } catch {
+      return false;
+    }
+  });
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('mosu.railCollapsed.v1', railCollapsed ? '1' : '0');
+    } catch {
+      // ignore
+    }
+  }, [railCollapsed]);
 
   // Navigation state (remember last active workspace tab across restarts)
   const [activeTab, setActiveTab] = useState<PrimaryWorkspace>(() => {
@@ -341,6 +364,23 @@ export function App() {
     };
   }, [showToast]);
 
+  // Prevent any rendered <a> http(s) link from hijacking the Tauri WebView; open in system browser.
+  useEffect(() => {
+    const onLinkClick = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      const anchor = target?.closest('a[href]') as HTMLAnchorElement | null;
+      if (!anchor) return;
+      const href = anchor.getAttribute('href')?.trim() ?? '';
+      if (href.startsWith('http://') || href.startsWith('https://')) {
+        e.preventDefault();
+        e.stopPropagation();
+        void api.openExternalUrl(href).catch((err) => showToast(String(err)));
+      }
+    };
+    document.addEventListener('click', onLinkClick, true);
+    return () => document.removeEventListener('click', onLinkClick, true);
+  }, [showToast]);
+
   // Global keyboard shortcuts (Ctrl/Cmd + K / F / L)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -559,251 +599,378 @@ export function App() {
     );
   }
 
-  // Main Workbench Shell: 64px Deep Pine Green Rail + 52px Header + 6 Workspaces
+  // Main Workbench Shell: Arc/Craft Floating Xuan-Paper Sheet inside Deep Pine-Smoke Frame
   const nowSecs = Math.floor(Date.now() / 1000);
   const dueReminders = notebook.book.reminders.filter((r) => r.when <= nowSecs).length;
+  const totalSessionsCount = boot.snapshot.sessions.length;
 
-  const railItems: { id: PrimaryWorkspace; label: string; icon: React.ReactNode }[] = [
-    { id: 'home', label: '总览', icon: <Home className="h-[18px] w-[18px]" /> },
-    { id: 'chat', label: '聊天', icon: <MessageSquare className="h-[18px] w-[18px]" /> },
-    { id: 'agent', label: '管家', icon: <Sparkles className="h-[18px] w-[18px]" /> },
-    { id: 'insights', label: '洞察', icon: <BarChart3 className="h-[18px] w-[18px]" /> },
-    { id: 'companion', label: '分身', icon: <Bot className="h-[18px] w-[18px]" /> },
-    { id: 'data', label: '数据', icon: <Database className="h-[18px] w-[18px]" /> },
+  const navGroups: {
+    heading: string;
+    items: {
+      id: PrimaryWorkspace;
+      label: string;
+      icon: React.ReactNode;
+      badge?: string | number;
+      sealDot?: boolean;
+    }[];
+  }[] = [
+    {
+      heading: '核心工作',
+      items: [
+        { id: 'home', label: '总览书页', icon: <Home className="h-4 w-4 shrink-0" /> },
+        {
+          id: 'chat',
+          label: '聊天档案',
+          icon: <MessageSquare className="h-4 w-4 shrink-0" />,
+          badge: totalSessionsCount > 0 ? totalSessionsCount : undefined,
+        },
+        { id: 'agent', label: 'IM 管家', icon: <Sparkles className="h-4 w-4 shrink-0" /> },
+      ],
+    },
+    {
+      heading: '记忆沉淀',
+      items: [
+        { id: 'insights', label: '记忆洞察', icon: <BarChart3 className="h-4 w-4 shrink-0" /> },
+        {
+          id: 'companion',
+          label: '分身提醒',
+          icon: <Bot className="h-4 w-4 shrink-0" />,
+          badge: dueReminders > 0 && !ui.demo_mode ? dueReminders : undefined,
+          sealDot: dueReminders > 0 && !ui.demo_mode,
+        },
+      ],
+    },
+    {
+      heading: '系统底座',
+      items: [
+        { id: 'data', label: '数据同步', icon: <Database className="h-4 w-4 shrink-0" /> },
+        { id: 'settings', label: '系统设置', icon: <Settings className="h-4 w-4 shrink-0" /> },
+      ],
+    },
   ];
 
   const workspaceTitles: Record<PrimaryWorkspace, string> = {
-    home: '总览首页',
-    chat: '聊天与检索',
+    home: '总览书页',
+    chat: '聊天档案',
     agent: 'IM 管家',
-    insights: '记忆与洞察',
+    insights: '记忆洞察',
     companion: '分身与提醒',
     data: '数据与附件',
     settings: '系统设置',
   };
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+    <div className="mosu-shell-frame flex h-screen w-screen overflow-hidden text-[var(--text-primary)]">
       {splashVisible && <LaunchSplash stage={bootStage} exiting={splashExiting} />}
       {ui.privacy_locked && <PrivacyOverlay onUnlock={() => void api.togglePrivacyLock(false)} />}
 
-      {/* Left 64px Deep Pine Green Navigation Rail */}
-      <nav className="flex w-16 shrink-0 flex-col items-center bg-[var(--bg-rail)] py-3 text-[var(--text-on-rail)] select-none">
-        <button
-          type="button"
-          onClick={() => setActiveTab('home')}
-          title="墨溯 Mosu"
-          className="mb-4 flex h-10 w-10 items-center justify-center rounded-xl transition-transform hover:scale-105 cursor-pointer"
+      {/* Left Collapsible Pine-Smoke Studio Sidebar (216px expanded / 64px collapsed) */}
+      <nav
+        aria-label="主工作区导航"
+        className={`flex shrink-0 flex-col py-3 text-[var(--text-on-rail)] transition-[width] duration-200 select-none ${
+          railCollapsed ? 'w-16 px-2' : 'w-[212px] px-3'
+        }`}
+      >
+        {/* Brand Masthead + Collapse Button */}
+        <div
+          className={`mb-3 flex items-center ${
+            railCollapsed ? 'flex-col gap-2' : 'justify-between px-1'
+          }`}
         >
-          <img src="/mosu-128.png" alt="Mosu" className="h-9 w-9 rounded-lg shadow-sm" />
-        </button>
-
-        <div className="flex flex-1 flex-col items-center gap-1.5 w-full px-1.5">
-          {railItems.map((item) => {
-            const active = activeTab === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setActiveTab(item.id)}
-                className="flex h-12 w-full flex-col items-center justify-center gap-0.5 rounded-xl text-[11px] transition-colors cursor-pointer"
-                style={{
-                  backgroundColor: active ? 'var(--rail-selected)' : 'transparent',
-                  color: active ? 'var(--text-on-rail)' : 'var(--text-on-rail-muted)',
-                }}
-              >
-                <span style={{ color: active ? 'var(--rail-accent)' : 'inherit' }}>
-                  {item.icon}
-                </span>
-                <span>{item.label}</span>
-              </button>
-            );
-          })}
-        </div>
-
-        <div className="flex w-full flex-col items-center gap-2 px-1.5 pt-2">
           <button
             type="button"
-            onClick={() => setActiveTab('settings')}
-            className="flex h-11 w-full flex-col items-center justify-center gap-0.5 rounded-xl text-[11px] transition-colors cursor-pointer"
-            style={{
-              backgroundColor: activeTab === 'settings' ? 'var(--rail-selected)' : 'transparent',
-              color:
-                activeTab === 'settings' ? 'var(--text-on-rail)' : 'var(--text-on-rail-muted)',
-            }}
+            onClick={() => setActiveTab('home')}
+            title="墨溯 Mosu · 返回总览书页"
+            aria-label="墨溯 Mosu 返回总览书页"
+            className="flex items-center gap-2.5 rounded-xl text-left transition-opacity hover:opacity-90 cursor-pointer"
           >
-            <Settings
-              className="h-[18px] w-[18px]"
-              style={{ color: activeTab === 'settings' ? 'var(--rail-accent)' : 'inherit' }}
+            <img
+              src="/mosu-128.png"
+              alt="墨溯 Mosu"
+              className="h-9 w-9 shrink-0 rounded-xl shadow-sm ring-1 ring-white/15"
             />
-            <span>设置</span>
+            {!railCollapsed && (
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5">
+                  <span className="font-serif-cjk text-[15px] font-semibold tracking-wider text-[var(--text-on-rail)]">
+                    墨溯
+                  </span>
+                  <span className="rounded bg-white/10 px-1 py-0.5 font-mono-code text-[9px] tracking-widest text-[var(--rail-accent)]">
+                    MOSU
+                  </span>
+                </div>
+                <div className="text-[10px] text-[var(--text-on-rail-muted)]">个人记忆工作台</div>
+              </div>
+            )}
           </button>
-          <div
-            title="原始微信与 QQ NT 数据库严格只读"
-            className="flex flex-col items-center gap-0.5 pt-1 text-[10px] text-[var(--text-on-rail-muted)] opacity-80"
+          <button
+            type="button"
+            onClick={() => setRailCollapsed((v) => !v)}
+            title={railCollapsed ? '展开侧栏' : '收起侧栏'}
+            aria-label={railCollapsed ? '展开侧栏' : '收起侧栏'}
+            className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-on-rail-muted)] transition-colors hover:bg-[var(--rail-hover)] hover:text-[var(--text-on-rail)] cursor-pointer"
           >
-            <Shield className="h-3.5 w-3.5" />
-            <span>只读</span>
+            {railCollapsed ? (
+              <PanelLeftOpen className="h-4 w-4" />
+            ) : (
+              <PanelLeftClose className="h-4 w-4" />
+            )}
+          </button>
+        </div>
+
+        {/* Integrated Command Palette Trigger */}
+        <button
+          type="button"
+          onClick={() => setCmdOpen(true)}
+          title="快捷命令与工作区跳转 (Ctrl+K)"
+          className={`mb-4 flex h-8 items-center rounded-lg border border-white/10 bg-white/6 text-xs text-[var(--text-on-rail-muted)] transition-colors hover:border-white/20 hover:bg-white/10 hover:text-[var(--text-on-rail)] cursor-pointer ${
+            railCollapsed ? 'justify-center px-0' : 'justify-between px-2.5'
+          }`}
+        >
+          <span className="flex items-center gap-2">
+            <Command className="h-3.5 w-3.5 shrink-0 text-[var(--rail-accent)]" />
+            {!railCollapsed && <span>快捷命令…</span>}
+          </span>
+          {!railCollapsed && (
+            <kbd className="rounded bg-black/25 px-1.5 py-0.5 font-mono-code text-[10px] text-[var(--text-on-rail-muted)]">
+              Ctrl K
+            </kbd>
+          )}
+        </button>
+
+        {/* Grouped Navigation Items */}
+        <div className="flex-1 space-y-4 overflow-y-auto">
+          {navGroups.map((group) => (
+            <div key={group.heading} className="space-y-1">
+              {!railCollapsed && (
+                <div className="px-2.5 pb-0.5 text-[10px] font-medium tracking-wider text-[var(--text-on-rail-muted)] opacity-65">
+                  {group.heading}
+                </div>
+              )}
+              {group.items.map((item) => {
+                const active = activeTab === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    aria-current={active ? 'page' : undefined}
+                    title={railCollapsed ? item.label : undefined}
+                    onClick={() => setActiveTab(item.id)}
+                    className={`relative flex w-full items-center rounded-xl text-[13px] font-medium transition-colors duration-150 hover:bg-[var(--rail-hover)] cursor-pointer ${
+                      railCollapsed
+                        ? 'h-10 justify-center px-0'
+                        : 'h-9 justify-between gap-2 px-2.5'
+                    }`}
+                    style={{
+                      color: active ? 'var(--text-on-rail)' : 'var(--text-on-rail-muted)',
+                    }}
+                  >
+                    {active && (
+                      <motion.span
+                        layoutId="mosu-rail-active"
+                        transition={SPRING_SNAPPY}
+                        className="absolute inset-0 rounded-xl bg-[var(--rail-selected)] ring-1 ring-white/12"
+                      />
+                    )}
+                    {active && (
+                      <motion.span
+                        layoutId="mosu-rail-bar"
+                        transition={SPRING_SNAPPY}
+                        className="absolute left-0 top-2 bottom-2 w-[3px] rounded-r-full bg-[var(--rail-accent)]"
+                      />
+                    )}
+                    <span className="relative z-10 flex items-center gap-2.5 truncate">
+                      <span style={{ color: active ? 'var(--rail-accent)' : 'inherit' }}>
+                        {item.icon}
+                      </span>
+                      {!railCollapsed && <span className="truncate">{item.label}</span>}
+                    </span>
+                    {!railCollapsed && item.badge !== undefined && (
+                      <span
+                        className={`relative z-10 rounded-full px-1.5 py-0.5 font-mono-code text-[10px] tabular-nums-strict ${
+                          item.sealDot
+                            ? 'bg-[var(--accent-seal)] text-white'
+                            : 'bg-white/10 text-[var(--text-on-rail-muted)]'
+                        }`}
+                      >
+                        {item.badge}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          ))}
+        </div>
+
+        {/* Bottom Dock: Live WAL Sync + Read-Only Trust Seal */}
+        <div className="mt-3 space-y-2 border-t border-white/10 pt-3">
+          {liveSync && liveSync.state !== 'unconfigured' && (
+            <button
+              type="button"
+              disabled={liveSync.state === 'syncing'}
+              title={
+                liveSync.last_error
+                  ? `最近实时同步异常：${liveSync.last_error}（点击重试）`
+                  : liveSync.last_sync_at_ms
+                    ? `微信 WAL 增量监听（每 ${liveSync.interval_secs}s）· 上次同步 ${formatDateTime(liveSync.last_sync_at_ms)}（点击立即同步）`
+                    : `微信 WAL 实时增量监听中（点击立即同步）`
+              }
+              onClick={async () => {
+                try {
+                  const next = await api.triggerLiveSyncNow();
+                  setLiveSync(next);
+                  showToast(
+                    `增量同步完成：+${next.last_new_messages} 消息 · +${next.last_new_moments} 朋友圈${
+                      next.last_archived_media > 0
+                        ? ` · 固化 ${next.last_archived_media} 项媒体`
+                        : ''
+                    }`
+                  );
+                } catch (e) {
+                  showToast(String(e));
+                }
+              }}
+              className={`flex w-full items-center rounded-xl border border-white/10 bg-white/5 text-[11px] text-[var(--text-on-rail)] transition-colors hover:bg-white/10 cursor-pointer ${
+                railCollapsed ? 'h-9 justify-center px-0' : 'justify-between gap-2 px-2.5 py-2'
+              }`}
+            >
+              <span className="flex items-center gap-2 truncate">
+                {liveSync.state === 'syncing' ? (
+                  <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--rail-accent)]" />
+                ) : (
+                  <span
+                    className={`h-2 w-2 shrink-0 rounded-full ${
+                      liveSync.state === 'watching'
+                        ? 'bg-[var(--rail-accent)] animate-pulse'
+                        : liveSync.state === 'error'
+                          ? 'bg-[var(--accent-seal)]'
+                          : 'bg-white/40'
+                    }`}
+                  />
+                )}
+                {!railCollapsed && (
+                  <span className="truncate">
+                    {liveSync.state === 'syncing'
+                      ? '增量解密中…'
+                      : liveSync.state === 'error'
+                        ? '同步异常 · 重试'
+                        : liveSync.state === 'paused'
+                          ? '实时同步已暂停'
+                          : 'WAL 实时监听中'}
+                  </span>
+                )}
+              </span>
+              {!railCollapsed && (
+                <RefreshCw className="h-3 w-3 shrink-0 opacity-60" />
+              )}
+            </button>
+          )}
+
+          <div
+            title="原始微信与 QQ NT 数据库严格只读，绝不写回或注入客户端"
+            className={`flex items-center text-[10px] text-[var(--text-on-rail-muted)] opacity-80 ${
+              railCollapsed ? 'justify-center py-1' : 'gap-2 px-2 py-1'
+            }`}
+          >
+            <Shield className="h-3.5 w-3.5 shrink-0 text-[var(--rail-accent)]" />
+            {!railCollapsed && <span className="truncate">本地只读 · 零写回原始库</span>}
           </div>
         </div>
       </nav>
 
-      {/* Main Content Shell */}
-      <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        {/* Top 52px Global Header */}
-        <header className="flex h-[52px] shrink-0 items-center justify-between gap-3 border-b border-[var(--divider)] bg-[var(--bg-card)] px-5">
-          <div className="flex min-w-0 items-center gap-2.5">
-            <h1 className="font-serif-cjk text-lg font-semibold text-[var(--text-primary)]">
-              {workspaceTitles[activeTab]}
-            </h1>
-            {ui.archive_error ? (
-              <PillBadge tone="err">索引读取异常</PillBadge>
-            ) : ui.using_demo_fallback ? (
-              <PillBadge tone="warn">演示数据</PillBadge>
-            ) : (
-              <PillBadge tone="ok">本地索引</PillBadge>
-            )}
-            {liveSync && liveSync.state !== 'unconfigured' && (
+      {/* Right Inset Floating Xuan-Paper Workspace Sheet */}
+      <div className="flex min-w-0 flex-1 py-2 pr-2">
+        <div className="mosu-floating-sheet flex min-w-0 flex-1 flex-col overflow-hidden rounded-2xl ring-1 ring-white/12">
+          {/* Minimal Unified Top Bar blended into the floating canvas */}
+          <header
+            className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-[var(--divider-subtle)] px-5 backdrop-blur-md"
+            style={{ backgroundColor: 'var(--surface-header)' }}
+          >
+            <div className="flex min-w-0 items-center gap-2.5">
+              <h1 className="font-serif-cjk truncate text-[17px] font-semibold tracking-tight text-[var(--text-primary)]">
+                {workspaceTitles[activeTab]}
+              </h1>
+              {ui.archive_error ? (
+                <PillBadge tone="err">索引异常</PillBadge>
+              ) : ui.using_demo_fallback ? (
+                <PillBadge tone="warn">演示数据</PillBadge>
+              ) : null}
+              {dueReminders > 0 && !ui.demo_mode && (
+                <button
+                  type="button"
+                  onClick={() => handleNavigate('companion', 'reminders')}
+                  className="mosu-seal-chip inline-flex h-6 items-center gap-1 rounded-full px-2.5 text-[11px] font-medium transition-opacity hover:opacity-85 cursor-pointer"
+                >
+                  <span className="h-1.5 w-1.5 rounded-full bg-[var(--accent-seal)]" />
+                  <span>{dueReminders} 项提醒到期</span>
+                </button>
+              )}
+            </div>
+
+            <div className="flex items-center gap-1.5">
               <button
                 type="button"
-                disabled={liveSync.state === 'syncing'}
-                title={
-                  liveSync.last_error
-                    ? `最近实时同步异常：${liveSync.last_error}（点击重试）`
-                    : liveSync.last_sync_at_ms
-                      ? `微信 WAL 实时增量同步（每 ${liveSync.interval_secs}s 检查）· 上次更新 ${formatDateTime(liveSync.last_sync_at_ms)}（+${liveSync.last_new_messages} 消息 / +${liveSync.last_new_moments} 朋友圈，点击立即同步）`
-                      : `微信 WAL 实时增量监听中（每 ${liveSync.interval_secs}s 检查变化，点击立即同步）`
-                }
-                onClick={async () => {
-                  try {
-                    const next = await api.triggerLiveSyncNow();
-                    setLiveSync(next);
-                    showToast(
-                      `增量同步完成：+${next.last_new_messages} 消息 · +${next.last_new_moments} 朋友圈${
-                        next.last_archived_media > 0
-                          ? ` · 固化 ${next.last_archived_media} 项媒体`
-                          : ''
-                      }`
-                    );
-                  } catch (e) {
-                    showToast(String(e));
-                  }
+                onClick={() => {
+                  setSearchInitSession(null);
+                  setSearchOpen(true);
                 }}
-                className={`hidden sm:inline-flex h-6 items-center gap-1.5 rounded-full border px-2.5 text-[11px] font-medium transition-colors cursor-pointer ${
-                  liveSync.state === 'syncing'
-                    ? 'border-[var(--accent-primary)]/40 bg-[var(--surface-selected)] text-[var(--accent-primary)]'
-                    : liveSync.state === 'error'
-                      ? 'border-[var(--status-err)]/40 bg-[var(--status-err)]/10 text-[var(--status-err)]'
-                      : liveSync.state === 'paused'
-                        ? 'border-[var(--divider)] bg-[var(--bg-card-elevated)] text-[var(--text-muted)]'
-                        : 'border-[var(--status-ok)]/30 bg-[var(--status-ok)]/10 text-[var(--status-ok)] hover:bg-[var(--status-ok)]/15'
-                }`}
+                className="inline-flex h-8 items-center gap-2 rounded-full border border-[var(--divider)] bg-[var(--bg-card)] px-3 text-xs text-[var(--text-secondary)] transition-colors hover:border-[var(--accent-primary)] hover:text-[var(--text-primary)] cursor-pointer"
               >
-                {liveSync.state === 'syncing' ? (
-                  <RefreshCw className="h-3 w-3 animate-spin" />
-                ) : (
-                  <span
-                    className={`h-1.5 w-1.5 rounded-full ${
-                      liveSync.state === 'watching'
-                        ? 'bg-[var(--status-ok)] animate-pulse'
-                        : liveSync.state === 'error'
-                          ? 'bg-[var(--status-err)]'
-                          : 'bg-[var(--text-muted)]'
-                    }`}
-                  />
-                )}
-                <span>
-                  {liveSync.state === 'syncing'
-                    ? '实时解密同步中…'
-                    : liveSync.state === 'error'
-                      ? '同步异常 · 重试'
-                      : liveSync.state === 'paused'
-                        ? '实时同步已暂停'
-                        : 'WAL 实时监听'}
-                </span>
+                <Search className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                <span className="hidden sm:inline">检索全部记忆…</span>
+                <kbd className="rounded-full bg-[var(--bg-card-elevated)] px-1.5 py-0.5 font-mono-code text-[10px] text-[var(--text-muted)]">
+                  Ctrl F
+                </kbd>
               </button>
-            )}
-            {dueReminders > 0 && !ui.demo_mode && (
+
               <Button
-                variant="primary"
-                size="xs"
-                onClick={() => handleNavigate('companion', 'reminders')}
+                variant="ghost"
+                size="sm"
+                className="w-8 rounded-full px-0"
+                aria-label="一键遮挡全部窗口"
+                title="一键遮挡全部窗口 (Ctrl+L)"
+                onClick={() => void api.togglePrivacyLock(true)}
               >
-                {dueReminders} 项提醒到期
+                <Lock className="h-3.5 w-3.5" />
               </Button>
-            )}
-          </div>
 
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => {
-                setSearchInitSession(null);
-                setSearchOpen(true);
-              }}
-              className="inline-flex h-8 items-center gap-2 rounded-lg border border-[var(--divider)] bg-[var(--bg-input)] px-2.5 text-xs text-[var(--text-secondary)] hover:border-[var(--accent-primary)] cursor-pointer"
-            >
-              <Search className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-              <span className="hidden sm:inline">全文检索</span>
-              <kbd className="rounded bg-[var(--bg-card-elevated)] px-1.5 py-0.5 font-mono-code text-[10px] text-[var(--text-muted)]">
-                Ctrl F
-              </kbd>
-            </button>
+              <Button
+                variant="ghost"
+                size="sm"
+                className="w-8 rounded-full px-0"
+                aria-label="切换明暗主题"
+                title="切换明暗主题"
+                onClick={() => void api.setThemeMode(ui.theme === 'dark' ? 'light' : 'dark')}
+              >
+                {ui.theme === 'dark' ? (
+                  <Sun className="h-4 w-4" />
+                ) : (
+                  <Moon className="h-4 w-4" />
+                )}
+              </Button>
 
-            <button
-              type="button"
-              onClick={() => setCmdOpen(true)}
-              className="inline-flex h-8 items-center gap-2 rounded-lg border border-[var(--divider)] bg-[var(--bg-input)] px-2.5 text-xs text-[var(--text-secondary)] hover:border-[var(--accent-primary)] cursor-pointer"
-            >
-              <span className="hidden md:inline">切换工作区</span>
-              <kbd className="rounded bg-[var(--bg-card-elevated)] px-1.5 py-0.5 font-mono-code text-[10px] text-[var(--text-muted)]">
-                Ctrl K
-              </kbd>
-            </button>
-
-            <Button
-              variant="ghost"
-              size="xs"
-              title="一键遮挡全部窗口 (Ctrl+L)"
-              onClick={() => void api.togglePrivacyLock(true)}
-            >
-              <Lock className="h-3.5 w-3.5" />
-            </Button>
-
-            <Button
-              variant="ghost"
-              size="xs"
-              title="切换明暗主题"
-              onClick={() => void api.setThemeMode(ui.theme === 'dark' ? 'light' : 'dark')}
-            >
-              {ui.theme === 'dark' ? (
-                <Sun className="h-4 w-4" />
-              ) : (
-                <Moon className="h-4 w-4" />
-              )}
-            </Button>
-
-            <button
-              type="button"
-              onClick={() => void api.setDemoMode(!ui.demo_mode)}
-              className={`inline-flex h-8 items-center gap-1.5 rounded-full px-3 text-xs font-medium transition-colors cursor-pointer ${
-                ui.demo_mode
-                  ? 'bg-[var(--accent-action)] text-white'
-                  : 'border border-[var(--divider)] bg-[var(--bg-card)] text-[var(--text-secondary)] hover:bg-[var(--surface-hover)]'
-              }`}
-            >
-              <span
-                className={`h-1.5 w-1.5 rounded-full ${
-                  ui.demo_mode ? 'bg-white' : 'bg-[var(--text-muted)]'
+              <button
+                type="button"
+                onClick={() => void api.setDemoMode(!ui.demo_mode)}
+                className={`inline-flex h-8 items-center gap-1.5 rounded-full px-3 text-xs font-medium transition-colors cursor-pointer ${
+                  ui.demo_mode
+                    ? 'bg-[var(--accent-action)] text-white hover:bg-[var(--accent-action-hover)]'
+                    : 'border border-[var(--divider)] bg-[var(--bg-card)] text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]'
                 }`}
-              />
-              {ui.demo_mode ? '脱敏开启' : '原样显示'}
-            </button>
-          </div>
-        </header>
+              >
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    ui.demo_mode ? 'bg-white' : 'bg-[var(--text-muted)]'
+                  }`}
+                />
+                {ui.demo_mode ? '脱敏开启' : '原样显示'}
+              </button>
+            </div>
+          </header>
 
-        {/* Active Workspace Surface */}
-        <main className="relative min-h-0 flex-1 overflow-hidden">
+          {/* Active Workspace Surface */}
+          <main className="relative min-h-0 flex-1 overflow-hidden">
           {activeTab === 'home' && (
             <HomeView
               snapshot={boot.snapshot}
@@ -860,6 +1027,12 @@ export function App() {
               demoMode={ui.demo_mode}
               defaultExportDir={defaultExportDir}
               seedRequest={agentSeed}
+              config={config}
+              onConfigUpdated={(cfg, nextUi) => {
+                setConfig(cfg);
+                if (nextUi) setUi(nextUi);
+              }}
+              onOpenModelSettings={() => setActiveTab('settings')}
               onJumpToMessage={handleJumpToMessage}
               onAppendToDiary={async (text) => {
                 const today = new Date().toISOString().slice(0, 10);
@@ -982,7 +1155,8 @@ export function App() {
               </button>
             </div>
           )}
-        </main>
+          </main>
+        </div>
       </div>
 
       {/* Overlays */}

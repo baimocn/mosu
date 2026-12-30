@@ -116,10 +116,43 @@ pub struct VoiceVerificationReport {
     pub errors: Vec<String>,
 }
 
+/// Multi-provider LLM endpoint profile (OpenCode / DeepSeek Harness style).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LlmProviderProfile {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default)]
+    pub protocol: ApiProtocol,
+    #[serde(default = "default_provider_enabled")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<DetectedModel>,
+}
+
+fn default_provider_enabled() -> bool {
+    true
+}
+
+/// Runtime context window, output limit, and reasoning options for an IM Butler run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentLlmRuntimeOptions {
+    pub write_protocol: Option<ApiProtocol>,
+    pub context_window_tokens: Option<usize>,
+    pub max_output_tokens: Option<u32>,
+    pub reasoning_effort: Option<String>,
+}
+
 /// LLM configuration section stored under `"llm"` in `~/.mosu/config.json`.
 ///
-/// Compatible with `mosu-cli` while adding dsh-style `protocol`, `bot_model`,
-/// `detected_models`, and preserving unknown fields via `extra`.
+/// Compatible with `mosu-cli` while adding OpenCode/dsh-style multi-provider profiles,
+/// real model metadata (`context_window` / `max_output_tokens` / `reasoning_efforts`),
+/// per-role routing, and explicit context/reasoning overrides.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuiLlmConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -146,6 +179,23 @@ pub struct GuiLlmConfig {
     pub clone_model: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub detected_models: Vec<DetectedModel>,
+    /// Multi-provider endpoints (e.g. 3008 gateway, DeepSeek official, OpenAI, Anthropic, Ollama).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub providers: Vec<LlmProviderProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_provider_id: Option<String>,
+    /// Maps role field (`model`, `write_model`, `reply_model`, ...) -> provider id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub role_providers: BTreeMap<String, String>,
+    /// Explicit context window override in tokens (`None` = auto from detected model / catalog).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<usize>,
+    /// Explicit max output tokens override (`None` = auto from detected model / catalog).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u32>,
+    /// Optional reasoning depth (`auto` / `off` / `low` / `medium` / `high` / `max` / `xhigh`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -1194,6 +1244,44 @@ pub async fn stream_agent_ask_routed(
     cancellation: CancellationHandle,
     update_tx: mpsc::UnboundedSender<AgentStreamUpdate>,
 ) {
+    stream_agent_ask_with_runtime(
+        db_path,
+        runs_dir,
+        ai_db_path,
+        base_url,
+        api_key,
+        collect_model,
+        write_base_url,
+        write_api_key,
+        write_model,
+        protocol,
+        AgentLlmRuntimeOptions::default(),
+        request,
+        cancellation,
+        update_tx,
+    )
+    .await;
+}
+
+/// Runs the streaming IM Butler with explicit runtime context window, output limit,
+/// cross-provider write protocol, and reasoning effort options.
+#[allow(clippy::too_many_arguments)]
+pub async fn stream_agent_ask_with_runtime(
+    db_path: PathBuf,
+    runs_dir: PathBuf,
+    ai_db_path: PathBuf,
+    base_url: String,
+    api_key: String,
+    collect_model: String,
+    write_base_url: Option<String>,
+    write_api_key: Option<String>,
+    write_model: String,
+    protocol: ApiProtocol,
+    runtime: AgentLlmRuntimeOptions,
+    request: AgentConversationRequest,
+    cancellation: CancellationHandle,
+    update_tx: mpsc::UnboundedSender<AgentStreamUpdate>,
+) {
     let secrets = [api_key.clone(), write_api_key.clone().unwrap_or_default()];
     let result = run_agent_streaming(
         db_path,
@@ -1206,6 +1294,7 @@ pub async fn stream_agent_ask_routed(
         write_api_key,
         write_model,
         protocol,
+        runtime,
         &request,
         cancellation,
         &update_tx,
@@ -1230,6 +1319,7 @@ async fn run_agent_streaming(
     write_api_key: Option<String>,
     write_model: String,
     protocol: ApiProtocol,
+    runtime: AgentLlmRuntimeOptions,
     request: &AgentConversationRequest,
     cancellation: CancellationHandle,
     update_tx: &mpsc::UnboundedSender<AgentStreamUpdate>,
@@ -1339,11 +1429,41 @@ async fn run_agent_streaming(
         )?;
         return Err(error);
     }
+    let (inferred_collect_ctx, inferred_collect_out) =
+        mosu_agent::infer_model_limits(&collect_model);
+    let effective_write_name = if write_model.trim().is_empty() {
+        collect_model.as_str()
+    } else {
+        write_model.as_str()
+    };
+    let (inferred_write_ctx, inferred_write_out) =
+        mosu_agent::infer_model_limits(effective_write_name);
+    let effective_window = runtime
+        .context_window_tokens
+        .filter(|&w| w >= 8_192)
+        .unwrap_or_else(|| inferred_collect_ctx.min(inferred_write_ctx));
+    let effective_output_tokens = runtime
+        .max_output_tokens
+        .filter(|&m| m >= 1_024)
+        .unwrap_or_else(|| {
+            u32::try_from(inferred_collect_out.max(inferred_write_out))
+                .unwrap_or(16_384)
+                .clamp(4_096, 65_536)
+        });
+    let output_reserve = (effective_output_tokens as usize)
+        .min(effective_window / 4)
+        .max(4_096);
+    let context_budget = ContextBudget {
+        model_window_tokens: Some(effective_window),
+        output_reserve_tokens: output_reserve,
+        tool_reserve_tokens: 4_096,
+    };
+
     let context = match assemble_context(ContextInput {
         current_question: &question,
         turns: &prior_terminal,
         scope: &effective_scope,
-        budget: ContextBudget::default(),
+        budget: context_budget,
         summary: summary.as_ref(),
         stale_prior_conclusions,
     }) {
@@ -1378,7 +1498,10 @@ async fn run_agent_streaming(
     let collect = collect_model.trim().to_string();
     let secrets = [api_key.clone(), write_api_key.clone().unwrap_or_default()];
     let collect_llm = Arc::new(
-        OpenAiAgentLlm::new(&base_url, &api_key, &collect).with_protocol(protocol.ai_protocol()),
+        OpenAiAgentLlm::new(&base_url, &api_key, &collect)
+            .with_protocol(protocol.ai_protocol())
+            .with_max_tokens(Some(effective_output_tokens))
+            .with_reasoning_effort(runtime.reasoning_effort.clone()),
     );
     let mut engine =
         AgentEngine::new(toolbox, collect_llm).with_run_store(RunStore::new(&runs_dir));
@@ -1393,10 +1516,15 @@ async fn run_agent_streaming(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(&api_key);
-    let routing = if !write.is_empty() && write != collect {
+    let write_protocol = runtime.write_protocol.unwrap_or(protocol);
+    let routing = if !write.is_empty()
+        && (write != collect || effective_write_url != base_url || write_protocol != protocol)
+    {
         engine = engine.with_write_llm(Arc::new(
             OpenAiAgentLlm::new(effective_write_url, effective_write_key, &write)
-                .with_protocol(protocol.ai_protocol()),
+                .with_protocol(write_protocol.ai_protocol())
+                .with_max_tokens(Some(effective_output_tokens))
+                .with_reasoning_effort(runtime.reasoning_effort.clone()),
         ));
         StageModelRouting::dual_stage(StageModelSpec::new(&collect), StageModelSpec::new(&write))
     } else {
@@ -1414,6 +1542,7 @@ async fn run_agent_streaming(
             &effective_scope,
             &data_revision,
             context.history,
+            context_budget,
             routing,
             cancellation,
             update_tx,
@@ -1426,6 +1555,7 @@ async fn run_agent_streaming(
             scope: Some(effective_scope.clone()),
             model_routing: Some(routing),
             cancellation: Some(cancellation),
+            context_budget,
             persist: true,
             source: "gui-conversation".to_string(),
             ..AskOptions::default()
@@ -1582,6 +1712,7 @@ async fn run_task_turn(
     effective_scope: &Scope,
     data_revision: &str,
     history: Vec<LlmMessage>,
+    context_budget: ContextBudget,
     routing: StageModelRouting,
     cancellation: CancellationHandle,
     update_tx: &mpsc::UnboundedSender<AgentStreamUpdate>,
@@ -1632,6 +1763,7 @@ async fn run_task_turn(
     let executor = GuiTaskExecutor {
         engine: Arc::new(engine),
         history,
+        context_budget,
         routing: routing.clone(),
         cancellation,
         update_tx: update_tx.clone(),
@@ -1822,6 +1954,7 @@ fn fallback_task_record(question: &str, routing: StageModelRouting) -> RunRecord
 struct GuiTaskExecutor {
     engine: Arc<AgentEngine>,
     history: Vec<LlmMessage>,
+    context_budget: ContextBudget,
     routing: StageModelRouting,
     cancellation: CancellationHandle,
     update_tx: mpsc::UnboundedSender<AgentStreamUpdate>,
@@ -1873,6 +2006,7 @@ impl TaskExecutor for GuiTaskExecutor {
             scope: Some(self.scope.clone()),
             model_routing: Some(self.routing.clone()),
             cancellation: Some(self.cancellation.clone()),
+            context_budget: self.context_budget,
             persist: true,
             source: "gui-conversation".to_string(),
             ..AskOptions::default()
