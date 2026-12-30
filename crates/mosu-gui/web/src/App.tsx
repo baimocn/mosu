@@ -172,6 +172,21 @@ export function App() {
     title: string;
   } | null>(null);
 
+  // Keep in-progress agent work alive while inspecting sources or editing settings.
+  const [visitedAgent, setVisitedAgent] = useState(false);
+  const [returnToAgent, setReturnToAgent] = useState(false);
+  const [showModels, setShowModels] = useState(0);
+  const [chatDrafts, setChatDrafts] = useState<Record<string, string>>({});
+  useEffect(() => {
+    if (activeTab === 'agent') setVisitedAgent(true);
+    if (activeTab !== 'chat' && activeTab !== 'settings' && activeTab !== 'data')
+      setReturnToAgent(false);
+  }, [activeTab]);
+  const openModelSettings = useCallback(() => {
+    setShowModels((n) => n + 1);
+    setActiveTab('settings');
+  }, []);
+
   // Cross-workspace deep links
   const [chatJump, setChatJump] = useState<ChatJumpTarget | null>(
     initialWindow.source && initialWindow.sessionId
@@ -218,6 +233,7 @@ export function App() {
   const loadBootstrap = useCallback(async () => {
     try {
       const payload = await api.bootstrap();
+      setBootError(null);
       setBoot(payload);
       setUi(payload.ui);
       setNotebook(payload.notebook);
@@ -351,6 +367,15 @@ export function App() {
         .catch(() => {});
     }).then((u) => unlisteners.push(u));
     onWindowNavigate((req) => {
+      if (req.kind === 'settings') {
+        openModelSettings();
+        return;
+      }
+      if (req.kind === 'data') {
+        setDataSub('sync');
+        setActiveTab('data');
+        return;
+      }
       if (req.kind === 'chat' && req.source && req.session_id) {
         setChatJump({
           source: req.source,
@@ -461,9 +486,24 @@ export function App() {
 
   const handleAskAgentAboutSession = useCallback(
     (session: Session, previewMessages: ChatMessage[], seedMsg?: ChatMessage) => {
+      if (ui?.demo_mode) {
+        showToast('关闭脱敏后可带入会话。');
+        return;
+      }
       const draftText = seedMsg
         ? `围绕这条消息「${seedMsg.content.slice(0, 60)}」，结合前后文帮我整理来龙去脉并附原文。`
         : '整理这个会话最近讨论的事项，列出尚未解决的问题并附原文。';
+      if (initialWindow.windowKind === 'chat') {
+        void api
+          .createAgentConversation(
+            session.title,
+            { source: session.source, session_id: session.id },
+            draftText
+          )
+          .then((c) => api.openDetachedWindow({ kind: 'agent', conversation_id: c.id }))
+          .catch((e) => showToast(String(e)));
+        return;
+      }
       setActiveTab('agent');
       setAgentSeed({
         title: session.title,
@@ -473,7 +513,7 @@ export function App() {
         nonce: Date.now(),
       });
     },
-    []
+    [ui?.demo_mode, initialWindow.windowKind, showToast]
   );
 
   if (bootError) {
@@ -504,10 +544,20 @@ export function App() {
 
   const defaultExportDir = `${ui.mosu_home}/exports`;
 
+  const notice =
+    toast && !ui.privacy_locked ? (
+      <div className="window-notice" role="status">
+        {toast}
+        <button aria-label="关闭提示" onClick={() => setToast(null)}>
+          <X size={16} />
+        </button>
+      </div>
+    ) : null;
   // Detached Window Modes (4 core detached windows)
   if (initialWindow.windowKind === 'reminder') {
     return (
       <div className="h-screen w-screen overflow-hidden bg-[var(--bg-canvas)]">
+        {notice}
         {ui.privacy_locked && <PrivacyOverlay onUnlock={() => void api.togglePrivacyLock(false)} />}
         <ReminderPanel
           compact
@@ -522,6 +572,7 @@ export function App() {
   if (initialWindow.windowKind === 'media') {
     return (
       <div className="h-screen w-screen overflow-hidden">
+        {notice}
         {ui.privacy_locked && <PrivacyOverlay onUnlock={() => void api.togglePrivacyLock(false)} />}
         <MediaLightbox
           detached
@@ -536,8 +587,11 @@ export function App() {
   if (initialWindow.windowKind === 'chat') {
     return (
       <div className="h-screen w-screen overflow-hidden">
+        {notice}
         {ui.privacy_locked && <PrivacyOverlay onUnlock={() => void api.togglePrivacyLock(false)} />}
         <ChatView
+          drafts={chatDrafts}
+          onDraftsChange={setChatDrafts}
           detached
           sessions={boot.snapshot.sessions}
           demoMode={ui.demo_mode}
@@ -548,9 +602,7 @@ export function App() {
             setSearchInitSession({ source: src, id: sid });
             setSearchOpen(true);
           }}
-          onAskAgentAboutSession={(sess) => {
-            void api.openDetachedWindow({ kind: 'agent', title: `管家 · ${sess.title}` });
-          }}
+          onAskAgentAboutSession={handleAskAgentAboutSession}
           onClipMessage={handleClipMessage}
           onOpenLightbox={(url, title, meta) => setLightbox({ url, title, meta })}
           onToast={showToast}
@@ -587,6 +639,7 @@ export function App() {
   if (initialWindow.windowKind === 'agent') {
     return (
       <div className="h-screen w-screen overflow-hidden">
+        {notice}
         {ui.privacy_locked && <PrivacyOverlay onUnlock={() => void api.togglePrivacyLock(false)} />}
         <AgentView
           detached
@@ -594,6 +647,18 @@ export function App() {
           demoMode={ui.demo_mode}
           defaultExportDir={defaultExportDir}
           seedRequest={agentSeed}
+          config={config}
+          sample={ui.using_demo_fallback}
+          onConfigUpdated={(cfg, state) => {
+            setConfig(cfg);
+            if (state) setUi(state);
+          }}
+          onOpenModelSettings={() =>
+            void api.openDetachedWindow({ kind: 'settings' }).catch((e) => showToast(String(e)))
+          }
+          onOpenData={() =>
+            void api.openDetachedWindow({ kind: 'data' }).catch((e) => showToast(String(e)))
+          }
           onJumpToMessage={handleJumpToMessage}
           onToast={showToast}
         />
@@ -909,7 +974,11 @@ export function App() {
               <h1 className="font-serif-cjk truncate text-lg font-semibold tracking-tight text-[var(--text-primary)]">
                 {workspaceTitles[activeTab]}
               </h1>
-              {ui.archive_error ? (
+              {returnToAgent && ['settings', 'chat', 'data'].includes(activeTab) ? (
+                <button className="back-agent" onClick={() => setActiveTab('agent')}>
+                  返回管家
+                </button>
+              ) : ui.archive_error ? (
                 <PillBadge tone="err">索引异常</PillBadge>
               ) : ui.using_demo_fallback ? (
                 <PillBadge tone="warn">演示数据</PillBadge>
@@ -1007,6 +1076,8 @@ export function App() {
 
             {activeTab === 'chat' && (
               <ChatView
+                drafts={chatDrafts}
+                onDraftsChange={setChatDrafts}
                 sessions={boot.snapshot.sessions}
                 demoMode={ui.demo_mode}
                 usingDemoFallback={ui.using_demo_fallback}
@@ -1036,37 +1107,51 @@ export function App() {
               />
             )}
 
-            {activeTab === 'agent' && (
-              <AgentView
-                sessions={boot.snapshot.sessions}
-                demoMode={ui.demo_mode}
-                defaultExportDir={defaultExportDir}
-                seedRequest={agentSeed}
-                config={config}
-                onConfigUpdated={(cfg, nextUi) => {
-                  setConfig(cfg);
-                  if (nextUi) setUi(nextUi);
-                }}
-                onOpenModelSettings={() => setActiveTab('settings')}
-                onJumpToMessage={handleJumpToMessage}
-                onAppendToDiary={async (text) => {
-                  const today = new Date().toISOString().slice(0, 10);
-                  const prev = notebook.book.notes[today] || '';
-                  const next = await api.saveDiaryNote(
-                    today,
-                    prev.trim() ? `${prev}\n\n${text}` : text
-                  );
-                  setNotebook(next);
-                  showToast(`已追加到 ${today} 日记`);
-                }}
-                onDetachAgent={(cid) =>
-                  void api.openDetachedWindow({
-                    kind: 'agent',
-                    conversation_id: cid,
-                  })
-                }
-                onToast={showToast}
-              />
+            {(activeTab === 'agent' || visitedAgent) && (
+              <div className="h-full" hidden={activeTab !== 'agent'}>
+                <AgentView
+                  sample={ui.using_demo_fallback}
+                  onOpenData={() => {
+                    setReturnToAgent(true);
+                    setDataSub('sync');
+                    setActiveTab('data');
+                  }}
+                  sessions={boot.snapshot.sessions}
+                  demoMode={ui.demo_mode}
+                  defaultExportDir={defaultExportDir}
+                  seedRequest={agentSeed}
+                  config={config}
+                  onConfigUpdated={(cfg, nextUi) => {
+                    setConfig(cfg);
+                    if (nextUi) setUi(nextUi);
+                  }}
+                  onOpenModelSettings={() => {
+                    setReturnToAgent(true);
+                    openModelSettings();
+                  }}
+                  onJumpToMessage={(...args) => {
+                    setReturnToAgent(true);
+                    handleJumpToMessage(...args);
+                  }}
+                  onAppendToDiary={async (text) => {
+                    const today = new Date().toISOString().slice(0, 10);
+                    const prev = notebook.book.notes[today] || '';
+                    const next = await api.saveDiaryNote(
+                      today,
+                      prev.trim() ? `${prev}\n\n${text}` : text
+                    );
+                    setNotebook(next);
+                    showToast(`已追加到 ${today} 日记`);
+                  }}
+                  onDetachAgent={(cid) =>
+                    void api.openDetachedWindow({
+                      kind: 'agent',
+                      conversation_id: cid,
+                    })
+                  }
+                  onToast={showToast}
+                />
+              </div>
             )}
 
             {activeTab === 'insights' && (
@@ -1141,6 +1226,7 @@ export function App() {
 
             <div hidden={activeTab !== 'settings'} className="h-full">
               <SettingsView
+                showModels={showModels}
                 ui={ui}
                 config={config}
                 onConfigUpdated={(cfg, nextUi) => {
@@ -1154,24 +1240,7 @@ export function App() {
               />
             </div>
 
-            {/* Global Toast */}
-            {toast && (
-              <div
-                role="status"
-                className="fixed top-16 left-1/2 -translate-x-1/2 pointer-events-none z-40 flex max-w-[min(28rem,90vw)] items-center gap-2.5 rounded-xl border border-[var(--divider)] bg-[var(--bg-hero)] px-4 py-2.5 text-xs text-[var(--text-on-hero)]"
-                style={{ boxShadow: 'var(--shadow-popover)' }}
-              >
-                <span className="flex-1 break-words">{toast}</span>
-                <button
-                  type="button"
-                  onClick={() => setToast(null)}
-                  aria-label="关闭提示"
-                  className="pointer-events-auto opacity-70 hover:opacity-100 cursor-pointer"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              </div>
-            )}
+            {notice}
           </main>
         </div>
       </div>

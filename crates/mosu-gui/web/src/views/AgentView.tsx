@@ -5,12 +5,12 @@ import {
   Archive,
   ArchiveRestore,
   ArrowUpRight,
-  Brain,
+  PanelLeft,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   Clock,
-  Cpu,
+  X,
   Download,
   ExternalLink,
   FolderArchive,
@@ -21,7 +21,7 @@ import {
   Send,
   ShieldCheck,
   SlidersHorizontal,
-  Sparkles,
+  MessagesSquare,
   Square,
   Trash2,
   XCircle,
@@ -29,6 +29,7 @@ import {
 import type {
   AgentStreamUpdate,
   AttachmentEntry,
+  AttachmentDirection,
   ChatMessage,
   Conversation,
   GlobalUiState,
@@ -41,7 +42,7 @@ import type {
   TaskRecord,
   Turn,
 } from '@/types/mosu';
-import { formatTokenBudget } from '@/lib/models';
+import { useAgentModels } from './AgentModels';
 import { api, onAgentStream } from '@/lib/ipc';
 import {
   formatDateKey,
@@ -105,6 +106,8 @@ function formatElapsedSec(ms: number): string {
 export function AgentView({
   sessions,
   demoMode,
+  sample = false,
+  onOpenData,
   defaultExportDir,
   seedRequest,
   config,
@@ -118,6 +121,8 @@ export function AgentView({
 }: {
   sessions: Session[];
   demoMode: boolean;
+  sample?: boolean;
+  onOpenData?: () => void;
   defaultExportDir: string;
   seedRequest: AgentSeedRequest | null;
   config?: GuiConfig | null;
@@ -136,13 +141,31 @@ export function AgentView({
   const [draft, setDraft] = useState('');
   const [scope, setScope] = useState<Scope>({});
   const [scopeDirty, setScopeDirty] = useState(false);
-  const [previewMessages, setPreviewMessages] = useState<ChatMessage[]>([]);
-  const [streams, setStreams] = useState<Record<string, LiveStreamBuffer>>({});
-
-  // Right inspector drawer (default collapsed on narrow windows < 1080px)
-  const [drawerOpen, setDrawerOpen] = useState(() =>
-    typeof window !== 'undefined' ? window.innerWidth >= 1080 : true
+  const [seedPreview, setSeedPreview] = useState<{ id: string; messages: ChatMessage[] } | null>(
+    null
   );
+  const previewMessages = seedPreview?.id === activeId ? seedPreview.messages : [];
+  const [streams, renderStreams] = useState<Record<string, LiveStreamBuffer>>({});
+  // Tauri can send a delta or finish before the IPC response or next React render.
+  const latestStreams = useRef(streams);
+  const completed = useRef(new Map<string, number>());
+  const setStreams = useCallback((apply: (prev: typeof streams) => typeof streams) => {
+    latestStreams.current = apply(latestStreams.current);
+    renderStreams(latestStreams.current);
+  }, []);
+  const activeRef = useRef(activeId);
+  activeRef.current = activeId;
+  const loaded = useRef(0);
+  const [loading, setLoading] = useState(false);
+  const [sending, setSending] = useState(false);
+  const submitting = useRef(false);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [failure, setFailure] = useState('');
+  const [direction, setDirection] = useState<AttachmentDirection>('all');
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const model = useAgentModels({ config, demoMode, onConfigUpdated, onOpenModelSettings, onToast });
+  const seenSeed = useRef<number | null>(null);
   const [drawerTab, setDrawerTab] = useState<'scope' | 'task' | 'evidence' | 'attachments'>(
     'scope'
   );
@@ -157,7 +180,9 @@ export function AgentView({
   const [copyDialogOpen, setCopyDialogOpen] = useState(false);
 
   // Explicit outbound action approval form
-  const [actionChannel, setActionChannel] = useState<'i_link_we_chat' | 'one_bot_qq'>('i_link_we_chat');
+  const [actionChannel, setActionChannel] = useState<'i_link_we_chat' | 'one_bot_qq'>(
+    'i_link_we_chat'
+  );
   const [actionTarget, setActionTarget] = useState('');
   const [actionText, setActionText] = useState('');
   const [actionApproved, setActionApproved] = useState(false);
@@ -168,7 +193,30 @@ export function AgentView({
   const [completedMeta, setCompletedMeta] = useState<Record<string, CompletedHarnessMeta>>({});
   const [nowTick, setNowTick] = useState(() => Date.now());
   const messagesEndRef = useRef<HTMLDivElement>(null);
-  const draftTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const drafts = useRef(new Map<string, { text: string; timer: ReturnType<typeof setTimeout> }>());
+  const pending = useRef(new Map<string, Promise<void>>());
+  const persistDraft = useCallback(
+    (id: string) => {
+      const entry = drafts.current.get(id);
+      if (!entry) return;
+      clearTimeout(entry.timer);
+      drafts.current.delete(id);
+      const task = (pending.current.get(id) ?? Promise.resolve())
+        .then(() => api.updateAgentDraft(id, entry.text))
+        .catch((e) => onToast('草稿保存失败，' + String(e)))
+        .finally(() => {
+          if (pending.current.get(id) === task) pending.current.delete(id);
+        });
+      pending.current.set(id, task);
+    },
+    [onToast]
+  );
+  useEffect(
+    () => () => {
+      if (activeId) persistDraft(activeId);
+    },
+    [activeId, persistDraft]
+  );
 
   // Live 250ms ticker only while at least one turn is streaming (for live focus & thinking timers)
   const hasAnyStream = Object.keys(streams).length > 0;
@@ -200,52 +248,79 @@ export function AgentView({
   );
 
   const loadDetail = useCallback(
-    async (convId: string) => {
+    async (convId: string, refreshOnly = false) => {
+      const sequence = ++loaded.current;
+      const current = () => sequence === loaded.current && convId === activeRef.current;
+      if (!refreshOnly) {
+        setLoading(true);
+        setLoadFailed(false);
+      }
       try {
+        await pending.current.get(convId);
         const detail = await api.getAgentConversationDetail(convId);
+        if (!current()) return;
         setTurns(detail.turns);
         setTasks(detail.tasks);
-        setDraft(detail.conversation.draft || '');
-        setScope(detail.conversation.scope || {});
-        setScopeDirty(false);
+        if (!refreshOnly) {
+          setDraft(detail.conversation.draft || '');
+          setScope(detail.conversation.scope || {});
+          setScopeDirty(false);
+        }
 
         // Load latest completed run evidence automatically
         const latestWithRun = [...detail.turns].reverse().find((t) => t.run_id);
         if (latestWithRun?.run_id) {
           api
             .loadAgentRunRecord(latestWithRun.run_id)
-            .then((rec) => setSelectedRun(rec))
+            .then((rec) => {
+              if (current()) setSelectedRun(rec);
+            })
             .catch(() => {});
         } else {
           setSelectedRun(null);
         }
       } catch (e) {
-        onToast(`读取管家会话详情失败：${String(e)}`);
+        if (current()) {
+          setLoadFailed(true);
+          setFailure('读取会话失败，' + String(e));
+        }
+      } finally {
+        if (current()) setLoading(false);
       }
     },
     [onToast]
   );
 
   useEffect(() => {
-    void refreshConversations();
-  }, [refreshConversations]);
+    if (!demoMode) void refreshConversations();
+  }, [refreshConversations, demoMode]);
 
   useEffect(() => {
-    if (activeId) {
-      void loadDetail(activeId);
-    } else {
-      setTurns([]);
-      setTasks([]);
-      setDraft('');
-      setScope({});
-      setScopeDirty(false);
-      setSelectedRun(null);
-    }
-  }, [activeId, loadDetail]);
+    setLoadFailed(false);
+    setTurns([]);
+    setTasks([]);
+    setDraft('');
+    setScope({});
+    setScopeDirty(false);
+    setSelectedRun(null);
+    setFailure('');
+    setHistoryOpen(false);
+    setLoading(false);
+    setDrawerOpen(false);
+    setActionApproved(false);
+    setActionText('');
+    setActionTarget('');
+    if (activeId && !demoMode) void loadDetail(activeId);
+    return () => { ++loaded.current };
+  }, [activeId, loadDetail, demoMode]);
 
   // Handle incoming seed request (e.g. "问管家" from Chat or Diary)
   useEffect(() => {
-    if (!seedRequest) return;
+    if (demoMode || !seedRequest || seenSeed.current === seedRequest.nonce) return;
+    seenSeed.current = seedRequest.nonce;
+    setHistoryOpen(false);
+    setDrawerOpen(false);
+    setListFilter('active');
     if (seedRequest.conversationId) {
       setActiveId(seedRequest.conversationId);
       return;
@@ -257,22 +332,29 @@ export function AgentView({
           seedRequest.scope,
           seedRequest.draft
         );
-        setPreviewMessages(seedRequest.previewMessages ?? []);
+        if (seenSeed.current !== seedRequest.nonce) return;
+        setSeedPreview({ id: created.id, messages: seedRequest.previewMessages ?? [] });
         await refreshConversations(created.id);
-        setDrawerOpen(true);
         setDrawerTab('scope');
       } catch (e) {
         onToast(`创建管家会话失败：${String(e)}`);
       }
     })();
-  }, [seedRequest, refreshConversations, onToast]);
+  }, [seedRequest, refreshConversations, onToast, demoMode]);
 
   // Subscribe to Tauri streaming updates across all windows
   useEffect(() => {
+    if (demoMode) {
+      setStreams(() => ({}));
+      return;
+    }
+    let disposed = false;
     let unlisten: (() => void) | null = null;
     onAgentStream((update: AgentStreamUpdate) => {
       const { conversation_id, turn_id, generation, event } = update;
+      if (disposed || (completed.current.get(turn_id) ?? -1) >= generation) return;
       if (event.kind === 'completed') {
+        completed.current.set(turn_id, generation);
         let shouldHandleResult = true;
         let finishedBuf: LiveStreamBuffer | undefined;
         setStreams((prev) => {
@@ -308,7 +390,7 @@ export function AgentView({
         }
         if (event.payload.Ok) {
           const rec = event.payload.Ok;
-          setSelectedRun(rec);
+          if (activeRef.current === conversation_id) setSelectedRun(rec);
           if (rec.status === 'failed' && rec.error) {
             onToast(`管家执行失败：${rec.error}`);
           }
@@ -316,10 +398,7 @@ export function AgentView({
           onToast(event.payload.Err);
         }
         void refreshConversations();
-        setActiveId((cur) => {
-          if (cur === conversation_id) void loadDetail(conversation_id);
-          return cur;
-        });
+        if (activeRef.current === conversation_id) void loadDetail(conversation_id, true);
         return;
       }
 
@@ -399,16 +478,19 @@ export function AgentView({
         return prev;
       });
     }).then((fn) => {
-      unlisten = fn;
+      if (disposed) fn();
+      else unlisten = fn;
     });
     return () => {
+      disposed = true;
       unlisten?.();
     };
-  }, [loadDetail, refreshConversations, onToast]);
+  }, [loadDetail, refreshConversations, onToast, demoMode, setStreams]);
 
   // Load scoped attachments when switching drawer to attachments
   useEffect(() => {
-    if (!drawerOpen || drawerTab !== 'attachments') return;
+    if (demoMode || !drawerOpen || drawerTab !== 'attachments') return;
+    setScopeAttachments([]);
     let cancelled = false;
     setLoadingScopeAttachments(true);
     api
@@ -417,6 +499,7 @@ export function AgentView({
         session_id: scope.session_id ?? null,
         start_ts_ms: scope.start_at_ms ?? null,
         end_ts_ms: scope.end_at_ms ?? null,
+        direction,
         limit: 200,
       })
       .then((res) => {
@@ -431,22 +514,22 @@ export function AgentView({
     return () => {
       cancelled = true;
     };
-  }, [drawerOpen, drawerTab, scope, sessions, onToast]);
+  }, [drawerOpen, drawerTab, scope, sessions, onToast, direction, demoMode]);
 
   const handleDraftChange = (val: string) => {
     setDraft(val);
     if (!activeId) return;
-    if (draftTimerRef.current) clearTimeout(draftTimerRef.current);
     const id = activeId;
-    draftTimerRef.current = setTimeout(() => {
-      void api.updateAgentDraft(id, val);
-    }, 350);
+    clearTimeout(drafts.current.get(id)?.timer);
+    drafts.current.set(id, { text: val, timer: setTimeout(() => persistDraft(id), 350) });
   };
 
   const handleCreateNew = async () => {
     try {
       const conv = await api.createAgentConversation('新会话', {}, '');
-      setPreviewMessages([]);
+      setSeedPreview(null);
+      setDrawerOpen(false);
+      setHistoryOpen(false);
       setListFilter('active');
       await refreshConversations(conv.id);
     } catch (e) {
@@ -458,9 +541,8 @@ export function AgentView({
     (conv: Conversation) => {
       const subject =
         conv.scope?.session_id && conv.scope?.source
-          ? sessions.find(
-              (s) => s.source === conv.scope.source && s.id === conv.scope.session_id
-            )?.title
+          ? sessions.find((s) => s.source === conv.scope.source && s.id === conv.scope.session_id)
+              ?.title
           : null;
       return conv.title === '新会话' && subject ? subject : conv.title;
     },
@@ -480,7 +562,11 @@ export function AgentView({
         const nextArch = list.find((c) => Boolean(c.archived_at_ms));
         setActiveId(nextArch?.id ?? null);
       }
-      onToast(nextArchived ? `已归档会话「${getConversationDisplayLabel(conv)}」` : `已恢复会话「${getConversationDisplayLabel(conv)}」到进行中`);
+      onToast(
+        nextArchived
+          ? `已归档会话「${getConversationDisplayLabel(conv)}」`
+          : `已恢复会话「${getConversationDisplayLabel(conv)}」到进行中`
+      );
     } catch (e) {
       onToast(String(e));
     }
@@ -501,9 +587,10 @@ export function AgentView({
       const list = await api.listAgentConversations();
       setConversations(list);
       if (activeId === target.id) {
-        const pool = listFilter === 'archived'
-          ? list.filter((c) => Boolean(c.archived_at_ms))
-          : list.filter((c) => !c.archived_at_ms);
+        const pool =
+          listFilter === 'archived'
+            ? list.filter((c) => Boolean(c.archived_at_ms))
+            : list.filter((c) => !c.archived_at_ms);
         setActiveId(pool[0]?.id ?? list[0]?.id ?? null);
       }
       setDeleteTarget(null);
@@ -529,26 +616,57 @@ export function AgentView({
 
   const handleSend = async () => {
     const q = draft.trim();
-    if (!q) return;
+    if (
+      !q ||
+      submitting.current ||
+      activeStream ||
+      loading ||
+      loadFailed ||
+      model.blocked ||
+      sample ||
+      activeConversation?.archived_at_ms
+    )
+      return;
+    submitting.current = true;
+    setSending(true);
+    setFailure('');
     let convId = activeId;
-    if (!convId) {
-      const created = await api.createAgentConversation(q.slice(0, 18), scope, '');
-      convId = created.id;
-      await refreshConversations(convId);
-    }
     try {
+      if (!convId) {
+        const created = await api.createAgentConversation(q.slice(0, 18), scope, q);
+        convId = created.id;
+        if (activeRef.current !== null) return;
+        setActiveId(convId);
+        activeRef.current = convId;
+        void refreshConversations();
+      }
+      persistDraft(convId);
+      await pending.current.get(convId);
       const turn = await api.sendAgentTurn(convId, q, scope, scopeDirty);
-      setDraft('');
-      setScopeDirty(false);
-      setTurns((prev) =>
-        prev.some((t) => t.id === turn.id)
-          ? prev.map((t) => (t.id === turn.id ? turn : t))
-          : [...prev, turn]
-      );
+      if (activeRef.current === convId) {
+        ++loaded.current;
+        setLoading(false);
+        setDraft('');
+        setScopeDirty(false);
+        if ((completed.current.get(turn.id) ?? -1) >= turn.generation) {
+          void loadDetail(convId, true);
+          return;
+        }
+        setTurns((prev) =>
+          prev.some((t) => t.id === turn.id)
+            ? prev.map((t) => (t.id === turn.id ? turn : t))
+            : [...prev, turn]
+        );
+      }
+      if (
+        latestStreams.current[convId]?.turnId === turn.id ||
+        (completed.current.get(turn.id) ?? -1) >= turn.generation
+      )
+        return;
       const now = Date.now();
       setStreams((prev) => ({
         ...prev,
-        [convId]: {
+        [turn.conversation_id]: {
           turnId: turn.id,
           generation: turn.generation,
           startedAtMs: now,
@@ -560,21 +678,28 @@ export function AgentView({
       }));
       requestAnimationFrame(() => messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' }));
     } catch (e) {
-      onToast(String(e));
+      if (activeRef.current === convId) {
+        setDraft(q);
+        setFailure(String(e));
+      } else onToast(String(e));
+    } finally {
+      submitting.current = false;
+      setSending(false);
     }
   };
 
   const handleRetry = async (turn: Turn, resume: boolean) => {
     if (!activeId) return;
     try {
-      const nextTurn = await api.retryAgentTurn(
-        activeId,
-        turn.id,
-        turn.generation,
-        scope,
-        resume
-      );
-      setTurns((prev) => prev.map((t) => (t.id === nextTurn.id ? nextTurn : t)));
+      const nextTurn = await api.retryAgentTurn(activeId, turn.id, turn.generation, scope, resume);
+      if ((completed.current.get(nextTurn.id) ?? -1) >= nextTurn.generation) return;
+      if (activeRef.current === activeId)
+        setTurns((prev) => prev.map((t) => (t.id === nextTurn.id ? nextTurn : t)));
+      if (
+        latestStreams.current[activeId]?.turnId === nextTurn.id &&
+        latestStreams.current[activeId]?.generation === nextTurn.generation
+      )
+        return;
       const now = Date.now();
       const initLabel = resume ? '从检查点继续执行…' : '重新检索并生成中…';
       setStreams((prev) => ({
@@ -605,9 +730,7 @@ export function AgentView({
 
   const scopeSessionObj = useMemo(() => {
     if (!scope.source || !scope.session_id) return null;
-    return (
-      sessions.find((s) => s.source === scope.source && s.id === scope.session_id) ?? null
-    );
+    return sessions.find((s) => s.source === scope.source && s.id === scope.session_id) ?? null;
   }, [sessions, scope]);
 
   const scopeSummaryText = useMemo(() => {
@@ -625,98 +748,6 @@ export function AgentView({
     }
     return parts.join(' · ');
   }, [scope, scopeSessionObj, demoMode]);
-
-  const quickModels = useMemo(() => {
-    const llm = config?.llm;
-    if (!llm) return [];
-    const seen = new Map<
-      string,
-      { id: string; providerId?: string; providerName?: string; contextWindow?: number | null }
-    >();
-    for (const p of llm.providers ?? []) {
-      if (!p.enabled) continue;
-      for (const m of p.models ?? []) {
-        const key = `${p.id}::${m.id}`;
-        if (!seen.has(key)) {
-          seen.set(key, {
-            id: m.id,
-            providerId: p.id,
-            providerName: p.name,
-            contextWindow: m.context_window,
-          });
-        }
-      }
-    }
-    if (seen.size === 0) {
-      for (const m of llm.detected_models ?? []) {
-        seen.set(m.id, { id: m.id, contextWindow: m.context_window });
-      }
-    }
-    return Array.from(seen.values());
-  }, [config]);
-
-  const currentModelId = config?.llm?.model?.trim() || '';
-  const currentModelEntry = useMemo(
-    () => quickModels.find((m) => m.id === currentModelId) ?? null,
-    [quickModels, currentModelId]
-  );
-  const effectiveContextWindow =
-    (config?.llm?.context_window && config.llm.context_window >= 8192
-      ? config.llm.context_window
-      : currentModelEntry?.contextWindow) ?? null;
-
-  const handleQuickModelChange = async (rawValue: string) => {
-    if (!config || !onConfigUpdated || !rawValue) return;
-    const [provId, modelId] = rawValue.includes('::')
-      ? rawValue.split('::', 2)
-      : [undefined, rawValue];
-    const targetProv = provId
-      ? (config.llm?.providers ?? []).find((p) => p.id === provId)
-      : undefined;
-    const nextRoleProviders = { ...(config.llm?.role_providers ?? {}) };
-    if (provId) {
-      nextRoleProviders.model = provId;
-      nextRoleProviders.write_model = provId;
-    }
-    const nextCfg: GuiConfig = {
-      ...config,
-      llm: {
-        ...config.llm,
-        base_url: targetProv?.base_url ?? config.llm?.base_url,
-        api_key: targetProv?.api_key ?? config.llm?.api_key,
-        protocol: targetProv?.protocol ?? config.llm?.protocol,
-        model: modelId,
-        write_model: modelId,
-        active_provider_id: provId ?? config.llm?.active_provider_id,
-        role_providers: nextRoleProviders,
-      },
-    };
-    try {
-      const nextUi = await api.saveConfig(nextCfg);
-      onConfigUpdated(nextCfg, nextUi);
-      onToast(`已切换 IM 管家模型为 ${modelId}`);
-    } catch (e) {
-      onToast(String(e));
-    }
-  };
-
-  const handleQuickEffortChange = async (effort: string) => {
-    if (!config || !onConfigUpdated) return;
-    const nextCfg: GuiConfig = {
-      ...config,
-      llm: {
-        ...config.llm,
-        reasoning_effort: effort || null,
-      },
-    };
-    try {
-      const nextUi = await api.saveConfig(nextCfg);
-      onConfigUpdated(nextCfg, nextUi);
-      onToast(effort ? `推理深度已切换为 ${effort}` : '推理深度已恢复跟随模型默认');
-    } catch (e) {
-      onToast(String(e));
-    }
-  };
 
   const activeConversations = useMemo(
     () => conversations.filter((c) => !c.archived_at_ms),
@@ -746,9 +777,19 @@ export function AgentView({
   }
 
   return (
-    <div className="relative flex h-full w-full overflow-hidden bg-[var(--bg-canvas)]">
+    <div className="agent-space relative flex h-full w-full overflow-hidden bg-[var(--bg-canvas)]">
       {/* Left: Durable Conversation List */}
-      <aside className="flex w-[212px] lg:w-[260px] shrink-0 flex-col border-r border-[var(--divider)] bg-[var(--bg-sidebar)]">
+      {historyOpen && (
+        <button
+          aria-label="收起会话"
+          className="history-mask"
+          onClick={() => setHistoryOpen(false)}
+        />
+      )}
+      <aside
+        data-open={historyOpen}
+        className="history-pane flex w-[264px] shrink-0 flex-col border-r border-[var(--divider)] bg-[var(--bg-sidebar)]"
+      >
         <div className="space-y-2 border-b border-[var(--divider)] px-3 py-3">
           <div className="flex items-center justify-between">
             <span className="font-serif-cjk text-sm font-semibold text-[var(--text-primary)]">
@@ -817,7 +858,11 @@ export function AgentView({
               >
                 <button
                   type="button"
-                  onClick={() => setActiveId(conv.id)}
+                  onClick={() => {
+                    setActiveId(conv.id);
+                    setHistoryOpen(false);
+                    setDrawerOpen(false);
+                  }}
                   className="min-w-0 flex-1 px-2.5 py-2 text-left cursor-pointer"
                 >
                   <div className="flex items-center justify-between gap-1.5">
@@ -838,7 +883,9 @@ export function AgentView({
                 </button>
                 <div
                   className={`flex shrink-0 items-center gap-0.5 pr-1.5 transition-opacity ${
-                    active ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 focus-within:opacity-100'
+                    active
+                      ? 'opacity-100'
+                      : 'opacity-0 group-hover:opacity-100 focus-within:opacity-100'
                   }`}
                 >
                   <button
@@ -877,7 +924,7 @@ export function AgentView({
             <div className="p-4 text-center text-xs text-[var(--text-muted)]">
               {listFilter === 'archived'
                 ? '暂无已归档会话'
-                : '暂无进行中会话，点击上方「新建」开始追问'}
+                : '发送第一条问题后，会话会保存在这里。'}
             </div>
           )}
         </div>
@@ -906,7 +953,19 @@ export function AgentView({
 
       {/* Center: Multi-turn Markdown Stream */}
       <section className="flex min-w-0 flex-1 flex-col bg-[var(--bg-canvas)]">
-        <header className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-[var(--divider)] bg-[var(--bg-card)] px-4">
+        <header className="agent-top flex h-12 shrink-0 items-center justify-between gap-2 border-b border-[var(--divider)] bg-[var(--bg-card)] px-4">
+          <button
+            className="history-button"
+            type="button"
+            aria-label="管家会话"
+            aria-expanded={historyOpen}
+            onClick={() => {
+              setHistoryOpen(true);
+              setDrawerOpen(false);
+            }}
+          >
+            <PanelLeft size={18} />
+          </button>
           <button
             type="button"
             onClick={() => {
@@ -917,7 +976,7 @@ export function AgentView({
           >
             <SlidersHorizontal className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
             <span className="truncate font-medium text-[var(--text-primary)]">
-              范围：{scopeSummaryText}
+              {scopeSummaryText}
             </span>
           </button>
           <div className="flex items-center gap-1.5">
@@ -960,16 +1019,17 @@ export function AgentView({
                 onClick={() => onDetachAgent(activeId ?? undefined)}
               >
                 <ExternalLink className="h-3.5 w-3.5" />
-                独立窗口
+                <span className="hidden lg:inline">独立窗口</span>
               </Button>
             )}
             <Button
+              aria-expanded={drawerOpen}
               variant={drawerOpen ? 'secondary' : 'ghost'}
               size="xs"
               onClick={() => setDrawerOpen((v) => !v)}
             >
               <PanelRight className="h-3.5 w-3.5" />
-              工作抽屉
+              范围与证据
             </Button>
           </div>
         </header>
@@ -978,7 +1038,8 @@ export function AgentView({
           <div className="flex items-center justify-between gap-2 border-b border-[var(--divider)] bg-[var(--bg-card-elevated)]/75 px-4 py-2 text-xs text-[var(--text-secondary)]">
             <span className="flex items-center gap-1.5">
               <Archive className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-              该会话已于 {formatDateTime(activeConversation.archived_at_ms)} 归档（历史问答与证据完整保留）
+              该会话已于 {formatDateTime(activeConversation.archived_at_ms)}{' '}
+              归档（历史问答与证据完整保留）
             </span>
             <Button
               variant="secondary"
@@ -1012,6 +1073,7 @@ export function AgentView({
                   onClick={async () => {
                     try {
                       const rec = await api.loadAgentRunRecord(run.id);
+                      if (activeRef.current !== activeId) return;
                       setSelectedRun(rec);
                       setDrawerOpen(true);
                       setDrawerTab('evidence');
@@ -1032,28 +1094,20 @@ export function AgentView({
         )}
 
         {/* Turn Stream */}
-        <div className="flex-1 overflow-y-auto px-6 py-6">
+        <div className="agent-thread flex-1 overflow-y-auto px-6 py-6">
           <div className="mx-auto max-w-3xl space-y-6">
-            {turns.length === 0 && (
-              <div className="flex flex-col items-center py-6 text-center">
-                <img
-                  src="/mosu-128.png"
-                  alt="墨溯 IM 管家"
-                  className="h-14 w-14 rounded-2xl shadow-md ring-1 ring-black/8 dark:ring-white/12"
-                />
-                <div className="mt-4 inline-flex items-center gap-1.5 rounded-full border border-[var(--divider)] bg-[var(--bg-card)] px-3 py-1 text-[11px] font-medium text-[var(--accent-primary)]">
-                  <Sparkles className="h-3.5 w-3.5" />
-                  <span>程序硬锁定范围 · 只读 SQL 沙盒 · 原文证据可溯源</span>
-                </div>
-                <h2 className="font-serif-cjk mt-4 text-[26px] font-semibold tracking-tight text-[var(--text-primary)]">
+            {loading && <p role="status">正在载入会话…</p>}
+            {!loading && turns.length === 0 && (
+              <div className="agent-start">
+                <MessagesSquare size={28} className="text-[var(--accent-primary)]" />
+                <h2 className="font-serif-cjk text-2xl font-semibold">
                   {scopeSessionObj
-                    ? `今天想从「${scopeSessionObj.title}」里查证什么？`
-                    : '今天想从聊天记忆里查证什么？'}
+                    ? '继续整理与「' + scopeSessionObj.title + '」的对话'
+                    : '想从聊天记录里找什么？'}
                 </h2>
-                <p className="mt-2 max-w-lg text-xs leading-relaxed text-[var(--text-secondary)]">
-                  在同一会话内连续追问，管家会保留前文与锁定范围；所有统计数字与原话引用均来自本地只读数据库。
+                <p>
+                  可以连续追问，点击引用可回到聊天原文。提问时，相关消息会交给所选的模型服务处理。
                 </p>
-
                 {previewMessages.length > 0 && (
                   <div className="mt-5 w-full space-y-2 text-left">
                     <div className="text-[11px] font-medium text-[var(--text-muted)]">
@@ -1080,7 +1134,7 @@ export function AgentView({
                   </div>
                 )}
 
-                <div className="mt-6 grid w-full grid-cols-1 gap-2.5 text-left sm:grid-cols-2">
+                <div className="agent-starters">
                   {[
                     {
                       title: '梳理待办与未决事项',
@@ -1103,15 +1157,11 @@ export function AgentView({
                       key={item.title}
                       type="button"
                       onClick={() => handleDraftChange(item.prompt)}
-                      className="group rounded-2xl border border-[var(--divider)] bg-[var(--bg-card)] p-3.5 text-left transition-[border-color,background-color] duration-150 hover:border-[var(--accent-primary)] cursor-pointer"
-                      style={{ boxShadow: 'var(--shadow-subtle)' }}
+                      className="group"
+                      title={item.prompt}
                     >
-                      <div className="text-[13px] font-semibold text-[var(--text-primary)] group-hover:text-[var(--accent-primary)]">
-                        {item.title}
-                      </div>
-                      <div className="mt-1 line-clamp-2 text-[11px] leading-relaxed text-[var(--text-muted)]">
-                        {item.prompt}
-                      </div>
+                      <span>{item.title}</span>
+                      <ArrowUpRight size={16} />
                     </button>
                   ))}
                 </div>
@@ -1140,11 +1190,11 @@ export function AgentView({
                   : isActivelyThinking;
               const traceSteps = isStreamingThis
                 ? activeStream.traceSteps
-                : meta?.traceSteps ?? [];
+                : (meta?.traceSteps ?? []);
               const liveTask = isStreamingThis ? activeStream.task : undefined;
               const elapsedMs = isStreamingThis
                 ? Math.max(0, nowTick - activeStream.startedAtMs)
-                : meta?.durationMs ?? 0;
+                : (meta?.durationMs ?? 0);
               const thinkingElapsedMs = isStreamingThis
                 ? activeStream.thinkingStartMs
                   ? Math.max(
@@ -1152,16 +1202,13 @@ export function AgentView({
                       (activeStream.thinkingEndMs ?? nowTick) - activeStream.thinkingStartMs
                     )
                   : 0
-                : meta?.thinkingMs ?? 0;
+                : (meta?.thinkingMs ?? 0);
               const showTrace =
                 expandedTrace[turn.id] !== undefined
                   ? Boolean(expandedTrace[turn.id])
                   : Boolean(isStreamingThis);
               const inlineQuotes =
-                !isStreamingThis &&
-                selectedRun &&
-                turn.run_id &&
-                selectedRun.id === turn.run_id
+                !isStreamingThis && selectedRun && turn.run_id && selectedRun.id === turn.run_id
                   ? selectedRun.evidence.flatMap((e) => e.verbatim_quotes || []).slice(0, 4)
                   : [];
 
@@ -1172,7 +1219,8 @@ export function AgentView({
                     <div
                       className="max-w-[80%] rounded-2xl rounded-tr-sm bg-[var(--bubble-self)] px-4 py-2.5 text-sm text-[var(--bubble-self-text)] select-text"
                       style={{
-                        border: '1px solid color-mix(in srgb, var(--accent-primary) 20%, transparent)',
+                        border:
+                          '1px solid color-mix(in srgb, var(--accent-primary) 20%, transparent)',
                         boxShadow: 'var(--shadow-subtle)',
                       }}
                     >
@@ -1352,9 +1400,7 @@ export function AgentView({
                             <button
                               key={`${q.message_id}-${idx}`}
                               type="button"
-                              onClick={() =>
-                                onJumpToMessage(q.source, q.session_id, q.message_id)
-                              }
+                              onClick={() => onJumpToMessage(q.source, q.session_id, q.message_id)}
                               className="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-[var(--divider)] bg-[var(--bg-card-elevated)]/70 px-2.5 py-1 text-left text-[11px] text-[var(--text-secondary)] hover:border-[var(--accent-primary)] hover:text-[var(--text-primary)] cursor-pointer"
                             >
                               <span className="shrink-0 font-medium text-[var(--accent-primary)]">
@@ -1386,6 +1432,7 @@ export function AgentView({
                           onClick={async () => {
                             try {
                               const rec = await api.loadAgentRunRecord(turn.run_id!);
+                              if (activeRef.current !== activeId) return;
                               setSelectedRun(rec);
                               setDrawerOpen(true);
                               setDrawerTab('evidence');
@@ -1467,130 +1514,91 @@ export function AgentView({
           </div>
         </div>
 
-        {/* Unified Floating AI Composer Island (Claude Desktop / DeepSeek Harness style) */}
-        <footer className="px-5 pb-4 pt-1">
-          <div
-            className="mx-auto max-w-3xl rounded-2xl border border-[var(--divider)] bg-[var(--bg-card)] p-3 transition-colors focus-within:border-[var(--accent-primary)]"
-            style={{ boxShadow: 'var(--shadow-elevated)' }}
-          >
-            <textarea
-              rows={2}
-              value={draft}
-              onChange={(e) => handleDraftChange(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey) {
-                  e.preventDefault();
-                  if (!activeStream) void handleSend();
-                } else if (e.key === 'ArrowUp' && draft.trim() === '' && turns.length > 0) {
-                  e.preventDefault();
-                  handleDraftChange(turns[turns.length - 1].user_text);
-                }
-              }}
-              placeholder="向墨溯管家提问或整理聊天证据…（Enter 发送，Shift+Enter 换行，空行按 ↑ 召回）"
-              className="max-h-40 w-full resize-none bg-transparent px-1 py-1 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
-            />
-
-            <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--divider-subtle)] pt-2.5">
-              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                {config && (
-                  <>
-                    <span className="inline-flex items-center gap-1 text-[var(--text-muted)]">
-                      <Cpu className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-                    </span>
-                    {quickModels.length > 0 ? (
-                      <select
-                        aria-label="切换 IM 管家模型"
-                        value={
-                          currentModelEntry?.providerId
-                            ? `${currentModelEntry.providerId}::${currentModelEntry.id}`
-                            : currentModelId
-                        }
-                        onChange={(e) => void handleQuickModelChange(e.target.value)}
-                        className="h-7 max-w-[230px] rounded-lg border border-[var(--divider)] bg-[var(--bg-card-elevated)]/70 px-2 py-0 text-xs leading-none text-[var(--text-primary)] font-mono-code cursor-pointer"
-                      >
-                        {!currentModelEntry && currentModelId && (
-                          <option value={currentModelId}>{currentModelId}</option>
-                        )}
-                        {quickModels.map((m) => {
-                          const val = m.providerId ? `${m.providerId}::${m.id}` : m.id;
-                          const ctxTag = m.contextWindow
-                            ? ` (${formatTokenBudget(m.contextWindow)})`
-                            : '';
-                          return (
-                            <option key={val} value={val}>
-                              {m.id}
-                              {ctxTag}
-                            </option>
-                          );
-                        })}
-                      </select>
-                    ) : (
-                      <span className="font-mono-code text-[var(--text-primary)]">
-                        {currentModelId || '未配置模型'}
-                      </span>
-                    )}
-                    {effectiveContextWindow && (
-                      <span className="rounded-md bg-[var(--accent-primary)]/12 px-1.5 py-0.5 font-mono-code text-[10px] tabular-nums-strict text-[var(--accent-primary)]">
-                        {formatTokenBudget(effectiveContextWindow)}
-                      </span>
-                    )}
-                    <span className="inline-flex items-center pl-1 text-[var(--text-muted)]">
-                      <Brain className="h-3.5 w-3.5" />
-                    </span>
-                    <select
-                      aria-label="推理深度"
-                      value={config.llm?.reasoning_effort ?? ''}
-                      onChange={(e) => void handleQuickEffortChange(e.target.value)}
-                      className="h-7 rounded-lg border border-[var(--divider)] bg-[var(--bg-card-elevated)]/70 px-2 py-0 text-xs leading-none text-[var(--text-secondary)] cursor-pointer"
-                    >
-                      <option value="">推理: 默认</option>
-                      <option value="off">推理: 关</option>
-                      <option value="low">推理: 低</option>
-                      <option value="medium">推理: 中</option>
-                      <option value="high">推理: 高</option>
-                      <option value="max">推理: 极高</option>
-                    </select>
-                    {onOpenModelSettings && (
-                      <button
-                        type="button"
-                        onClick={onOpenModelSettings}
-                        className="px-1 text-[11px] text-[var(--text-muted)] hover:text-[var(--accent-primary)] hover:underline cursor-pointer"
-                      >
-                        服务商 →
-                      </button>
-                    )}
-                  </>
-                )}
-              </div>
-
-              <div className="flex items-center gap-1.5">
-                {activeStream ? (
-                  <Button variant="danger" size="sm" onClick={() => void handleStop()}>
-                    <Square className="h-3.5 w-3.5" />
-                    停止生成
-                  </Button>
-                ) : (
-                  <Button
-                    variant="primary"
-                    size="sm"
-                    disabled={!draft.trim()}
-                    onClick={() => void handleSend()}
-                    className="rounded-xl px-4"
+        <footer className="agent-composer">
+          <div className="mx-auto max-w-3xl">
+            {(sample || model.problem || failure) && (
+              <div role="status" className="agent-alert">
+                <span>
+                  {failure ||
+                    (sample ? '示例档案仅供浏览。接入本地聊天后即可提问。' : model.problem)}
+                </span>
+                {failure ? (
+                  <button
+                    onClick={() => {
+                      setFailure('');
+                      if (activeId && loadFailed) void loadDetail(activeId);
+                    }}
                   >
-                    <Send className="h-3.5 w-3.5" />
-                    发送
-                  </Button>
-                )}
+                    {loadFailed ? '重新载入' : '知道了'}
+                  </button>
+                ) : sample && onOpenData ? (
+                  <button onClick={onOpenData}>接入数据</button>
+                ) : null}
+              </div>
+            )}
+            <div className="agent-field">
+              <textarea
+                aria-label="向管家提问"
+                disabled={loading || sending || !!activeConversation?.archived_at_ms}
+                rows={2}
+                value={draft}
+                onChange={(e) => handleDraftChange(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
+                  if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault();
+                    if (!activeStream) void handleSend();
+                  } else if (e.key === 'ArrowUp' && draft.trim() === '' && turns.length > 0) {
+                    e.preventDefault();
+                    handleDraftChange(turns[turns.length - 1].user_text);
+                  }
+                }}
+                placeholder={
+                  turns.length ? '继续追问，或按 ↑ 取回上一条问题' : '输入问题，Shift + Enter 换行'
+                }
+                className="max-h-40 w-full resize-none bg-transparent px-1 py-1 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
+              />
+
+              <div className="agent-tools">
+                {model.controls}
+                <div>
+                  {activeStream ? (
+                    <Button variant="danger" size="sm" onClick={() => void handleStop()}>
+                      <Square className="h-3.5 w-3.5" />
+                      停止生成
+                    </Button>
+                  ) : (
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      disabled={
+                        !draft.trim() ||
+                        model.blocked ||
+                        sending ||
+                        loading ||
+                        loadFailed ||
+                        sample ||
+                        !!activeConversation?.archived_at_ms
+                      }
+                      onClick={() => void handleSend()}
+                      className="rounded-xl px-4"
+                    >
+                      <Send className="h-3.5 w-3.5" />
+                      发送
+                    </Button>
+                  )}
+                </div>
               </div>
             </div>
+            <div className="agent-limit">{model.info}</div>
           </div>
         </footer>
       </section>
 
       {/* Right Linked Inspector Drawer: overlay on narrow screens, docked on wide screens */}
       {drawerOpen && (
-        <aside className="absolute right-0 top-0 bottom-0 z-30 flex w-[320px] max-w-[85vw] shrink-0 flex-col border-l border-[var(--divider)] bg-[var(--bg-card)] shadow-xl xl:static xl:w-[356px] xl:shadow-none">
-          <div className="border-b border-[var(--divider)] px-3 py-2.5">
+        <aside className="agent-inspector absolute right-0 top-0 bottom-0 z-30 flex w-[320px] max-w-[85vw] shrink-0 flex-col border-l border-[var(--divider)] bg-[var(--bg-card)] shadow-xl xl:static xl:w-[356px] xl:shadow-none">
+          <div className="flex items-center justify-between border-b border-[var(--divider)] px-2 py-2">
             <SubTabs
               value={drawerTab}
               onChange={setDrawerTab}
@@ -1609,13 +1617,16 @@ export function AgentView({
                 },
               ]}
             />
+            <button className="p-2" aria-label="收起面板" onClick={() => setDrawerOpen(false)}>
+              <X size={16} />
+            </button>
           </div>
 
           <div className="flex-1 overflow-y-auto p-3.5 text-xs">
             {drawerTab === 'scope' && (
               <div className="space-y-3">
                 <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
-                  模型无法通过工具参数突破此处设定的范围；变更后下一轮生效，同时自动使旧统计结论失效。
+                  检索会限定在所选平台、会话和时间内。范围变更从下轮提问生效。
                 </p>
                 <div className="space-y-1.5">
                   <label className="font-medium text-[var(--text-secondary)]">数据平台</label>
@@ -1756,6 +1767,7 @@ export function AgentView({
                               type="button"
                               onClick={async () => {
                                 const rec = await api.loadAgentRunRecord(step.run_id!);
+                                if (activeRef.current !== activeId) return;
                                 setSelectedRun(rec);
                                 setDrawerTab('evidence');
                               }}
@@ -1928,9 +1940,21 @@ export function AgentView({
 
             {drawerTab === 'attachments' && (
               <div className="space-y-3">
+                <label className="flex items-center justify-between">
+                  发送方
+                  <select
+                    className="h-8 rounded-md border bg-[var(--bg-input)] px-2"
+                    value={direction}
+                    onChange={(e) => setDirection(e.target.value as AttachmentDirection)}
+                  >
+                    <option value="all">全部</option>
+                    <option value="other_only">对方发来</option>
+                    <option value="self_only">我发出</option>
+                  </select>
+                </label>
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-[var(--text-muted)]">
-                    当前范围共 {scopeAttachments.length} 项附件/链接
+                    当前显示 {scopeAttachments.length} 项，最多 200 项
                   </span>
                   <Button
                     variant="primary"

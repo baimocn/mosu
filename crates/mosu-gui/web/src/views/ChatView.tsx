@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   ArrowDown,
+  PanelLeft,
   Bookmark,
   Calendar,
   CheckSquare,
@@ -72,6 +73,8 @@ export function ChatView({
   jumpTarget,
   defaultExportDir,
   detached = false,
+  drafts,
+  onDraftsChange,
   onOpenSearchInSession,
   onAskAgentAboutSession,
   onClipMessage,
@@ -86,8 +89,14 @@ export function ChatView({
   jumpTarget: ChatJumpTarget | null;
   defaultExportDir: string;
   detached?: boolean;
+  drafts: Record<string, string>;
+  onDraftsChange: React.Dispatch<React.SetStateAction<Record<string, string>>>;
   onOpenSearchInSession: (source: SourceKind, sessionId: string) => void;
-  onAskAgentAboutSession: (session: Session, previewMessages: ChatMessage[], seedMsg?: ChatMessage) => void;
+  onAskAgentAboutSession: (
+    session: Session,
+    previewMessages: ChatMessage[],
+    seedMsg?: ChatMessage
+  ) => void;
   onClipMessage: (msg: ChatMessage) => void;
   onOpenLightbox: (url: string, title: string, meta: string) => void;
   onDetachChat?: (source: SourceKind, sessionId: string, messageId?: string) => void;
@@ -126,7 +135,19 @@ export function ChatView({
   const [copyDialogOpen, setCopyDialogOpen] = useState(false);
 
   // Composer & Reply suggestions
-  const [draft, setDraft] = useState('');
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const draftKey = JSON.stringify([demoMode, selected?.source, selected?.id]);
+  const draft = drafts[draftKey] ?? '';
+  const setDraft = (value: string) => onDraftsChange((prev) => ({ ...prev, [draftKey]: value }));
+  const replyGeneration = useRef(0);
+  useEffect(() => {
+    replyGeneration.current++;
+    setReplySuggestions([]);
+    setReplyError(null);
+    setLoadingReplies(false);
+    setHistoryOpen(false);
+    setDrawerOpen(false);
+  }, [draftKey]);
   const [replyStyle, setReplyStyle] = useState(initialPrefs.replyStyle ?? '自然');
   const [replySuggestions, setReplySuggestions] = useState<string[]>([]);
   const [loadingReplies, setLoadingReplies] = useState(false);
@@ -169,33 +190,37 @@ export function ChatView({
   const activeSession = useMemo(
     () =>
       selected
-        ? sessions.find((s) => s.source === selected.source && s.id === selected.id) ?? null
+        ? (sessions.find((s) => s.source === selected.source && s.id === selected.id) ?? null)
         : null,
     [sessions, selected]
   );
 
-  const loadLatestPage = useCallback(async (source: SourceKind, sessionId: string) => {
-    const gen = ++reqGenRef.current;
-    setLoadingMsgs(true);
-    setHighlightMsgId(null);
-    setSelectMode(false);
-    setSelectedIds(new Set());
-    try {
-      const page = await api.loadSessionMessages(sessionId, source, 0, PAGE_SIZE, 'latest');
-      if (gen !== reqGenRef.current) return;
-      setMessages(page.messages);
-      setTotalMessages(page.total);
-      requestAnimationFrame(() => {
-        if (msgListRef.current) {
-          msgListRef.current.scrollTop = msgListRef.current.scrollHeight;
-        }
-      });
-    } catch (e) {
-      if (gen === reqGenRef.current) onToast(`加载消息失败：${String(e)}`);
-    } finally {
-      if (gen === reqGenRef.current) setLoadingMsgs(false);
-    }
-  }, [onToast]);
+  const loadLatestPage = useCallback(
+    async (source: SourceKind, sessionId: string) => {
+      const gen = ++reqGenRef.current;
+      setLoadingMsgs(true);
+      setMessages([]);
+      setHighlightMsgId(null);
+      setSelectMode(false);
+      setSelectedIds(new Set());
+      try {
+        const page = await api.loadSessionMessages(sessionId, source, 0, PAGE_SIZE, 'latest');
+        if (gen !== reqGenRef.current) return;
+        setMessages(page.messages);
+        setTotalMessages(page.total);
+        requestAnimationFrame(() => {
+          if (msgListRef.current) {
+            msgListRef.current.scrollTop = msgListRef.current.scrollHeight;
+          }
+        });
+      } catch (e) {
+        if (gen === reqGenRef.current) onToast(`加载消息失败：${String(e)}`);
+      } finally {
+        if (gen === reqGenRef.current) setLoadingMsgs(false);
+      }
+    },
+    [onToast]
+  );
 
   // Auto-select and load first session if none selected
   useEffect(() => {
@@ -272,6 +297,10 @@ export function ChatView({
     const onKey = (e: KeyboardEvent) => {
       if (galleryLightboxIdx !== null) return; // handled by MediaLightbox
       if (e.key === 'Escape') {
+        if (historyOpen) {
+          setHistoryOpen(false);
+          return;
+        }
         if (contextMenu) {
           e.preventDefault();
           setContextMenu(null);
@@ -294,9 +323,7 @@ export function ChatView({
           : -1;
         const delta = e.key === 'ArrowDown' ? 1 : -1;
         const nextIdx =
-          curIdx < 0
-            ? 0
-            : Math.max(0, Math.min(filteredSessions.length - 1, curIdx + delta));
+          curIdx < 0 ? 0 : Math.max(0, Math.min(filteredSessions.length - 1, curIdx + delta));
         const next = filteredSessions[nextIdx];
         if (next && (next.id !== selected?.id || next.source !== selected?.source)) {
           setSelected({ source: next.source, id: next.id });
@@ -308,12 +335,23 @@ export function ChatView({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [galleryLightboxIdx, contextMenu, drawerOpen, selectMode, filteredSessions, selected, loadLatestPage]);
+  }, [
+    historyOpen,
+    galleryLightboxIdx,
+    contextMenu,
+    drawerOpen,
+    selectMode,
+    filteredSessions,
+    selected,
+    loadLatestPage,
+  ]);
 
   const loadContextAround = useCallback(
     async (source: SourceKind, sessionId: string, messageId: string) => {
       const gen = ++reqGenRef.current;
       setLoadingMsgs(true);
+      setMessages([]);
+      setHighlightMsgId(null);
       setSelectMode(false);
       setSelectedIds(new Set());
       try {
@@ -321,7 +359,8 @@ export function ChatView({
         if (gen !== reqGenRef.current) return;
         setMessages(page.messages);
         setTotalMessages(page.total);
-        setHighlightMsgId(messageId);
+        if (page.messages.some((m) => m.id === messageId)) setHighlightMsgId(messageId);
+        else onToast('当前索引中没有找到这条原文。');
       } catch (e) {
         if (gen === reqGenRef.current) onToast(`定位原文失败：${String(e)}`);
       } finally {
@@ -334,6 +373,8 @@ export function ChatView({
   // Handle jump target from search / home / evidence / attachments
   useEffect(() => {
     if (!jumpTarget) return;
+    setDrawerOpen(false);
+    setHistoryOpen(false);
     setSelected({ source: jumpTarget.source, id: jumpTarget.sessionId });
     if (jumpTarget.messageId) {
       void loadContextAround(jumpTarget.source, jumpTarget.sessionId, jumpTarget.messageId);
@@ -344,6 +385,7 @@ export function ChatView({
 
   // Normal session click load
   const handleSelectSession = (sess: Session) => {
+    setHistoryOpen(false);
     setSelected({ source: sess.source, id: sess.id });
     setReplySuggestions([]);
     setReplyError(null);
@@ -505,15 +547,16 @@ export function ChatView({
     if (!selected) return;
     setDrawerOpen(true);
     setDrawerTab('replies');
+    const request = ++replyGeneration.current;
     setLoadingReplies(true);
     setReplyError(null);
     try {
       const list = await api.suggestReplies(selected.id, selected.source, targetMsgId, replyStyle);
-      setReplySuggestions(list);
+      if (request === replyGeneration.current) setReplySuggestions(list);
     } catch (e) {
-      setReplyError(String(e));
+      if (request === replyGeneration.current) setReplyError(String(e));
     } finally {
-      setLoadingReplies(false);
+      if (request === replyGeneration.current) setLoadingReplies(false);
     }
   };
 
@@ -532,9 +575,19 @@ export function ChatView({
   };
 
   return (
-    <div className="relative flex h-full w-full overflow-hidden bg-[var(--bg-canvas)]">
+    <div className="chat-space relative flex h-full w-full overflow-hidden bg-[var(--bg-canvas)]">
       {/* Left: Virtualized Session List */}
-      <aside className="flex w-[224px] lg:w-[288px] shrink-0 flex-col border-r border-[var(--divider-subtle)] bg-[var(--bg-sidebar)]/70">
+      {historyOpen && (
+        <button
+          aria-label="收起聊天列表"
+          className="history-mask"
+          onClick={() => setHistoryOpen(false)}
+        />
+      )}
+      <aside
+        data-open={historyOpen}
+        className="history-pane flex w-[264px] lg:w-[288px] shrink-0 flex-col border-r border-[var(--divider-subtle)] bg-[var(--bg-sidebar)]/70"
+      >
         <div className="space-y-2.5 border-b border-[var(--divider-subtle)] p-3">
           <div className="relative">
             <Search className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-[var(--text-muted)]" />
@@ -596,13 +649,10 @@ export function ChatView({
           {filteredSessions.length === 0 ? (
             <div className="p-6 text-center text-xs text-[var(--text-muted)]">没有匹配的会话</div>
           ) : (
-            <div
-              style={{ height: `${sessionVirtualizer.getTotalSize()}px`, position: 'relative' }}
-            >
+            <div style={{ height: `${sessionVirtualizer.getTotalSize()}px`, position: 'relative' }}>
               {sessionVirtualizer.getVirtualItems().map((vRow) => {
                 const sess = filteredSessions[vRow.index];
-                const isSelected =
-                  selected?.id === sess.id && selected?.source === sess.source;
+                const isSelected = selected?.id === sess.id && selected?.source === sess.source;
                 const displayTitle = maskName(sess.title, demoMode);
                 const isWechat = sess.source === 'wechat';
                 return (
@@ -672,8 +722,20 @@ export function ChatView({
         {activeSession ? (
           <>
             {/* Sleek Integrated Conversation Bar */}
-            <header className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-[var(--divider-subtle)] bg-[var(--bg-canvas)]/90 px-5 backdrop-blur-xs">
-              <div className="flex min-w-0 items-center gap-2.5">
+            <header className="chat-top flex h-12 shrink-0 items-center justify-between gap-2 border-b border-[var(--divider-subtle)] bg-[var(--bg-canvas)]/90 px-5 backdrop-blur-xs">
+              <button
+                type="button"
+                className="history-button"
+                aria-label="聊天列表"
+                aria-expanded={historyOpen}
+                onClick={() => {
+                  setHistoryOpen(true);
+                  setDrawerOpen(false);
+                }}
+              >
+                <PanelLeft size={18} />
+              </button>
+              <div className="chat-name flex min-w-0 items-center gap-2.5">
                 <ContactAvatar
                   source={activeSession.source}
                   username={activeSession.id}
@@ -696,8 +758,8 @@ export function ChatView({
                 </div>
               </div>
 
-              <div className="flex items-center gap-1.5">
-                <div className="hidden items-center gap-1 md:flex">
+              <div className="chat-actions flex items-center gap-1.5">
+                <div className="chat-date flex items-center gap-1">
                   <Calendar className="h-3.5 w-3.5 text-[var(--text-muted)]" />
                   <input
                     type="date"
@@ -782,11 +844,7 @@ export function ChatView({
                       variant="secondary"
                       size="xs"
                       onClick={() =>
-                        onExportSession(
-                          activeSession.source,
-                          activeSession.id,
-                          activeSession.title
-                        )
+                        onExportSession(activeSession.source, activeSession.id, activeSession.title)
                       }
                     >
                       导出本会话
@@ -851,10 +909,10 @@ export function ChatView({
                   {messageVirtualizer.getVirtualItems().map((vItem) => {
                     const msg = messages[vItem.index];
                     const prev = vItem.index > 0 ? messages[vItem.index - 1] : null;
-                    const next = vItem.index + 1 < messages.length ? messages[vItem.index + 1] : null;
+                    const next =
+                      vItem.index + 1 < messages.length ? messages[vItem.index + 1] : null;
                     const showDateDivider =
-                      !prev ||
-                      formatDateKey(prev.timestamp_ms) !== formatDateKey(msg.timestamp_ms);
+                      !prev || formatDateKey(prev.timestamp_ms) !== formatDateKey(msg.timestamp_ms);
                     const sameSenderPrev =
                       !showDateDivider &&
                       Boolean(prev) &&
@@ -960,7 +1018,7 @@ export function ChatView({
                             )}
 
                             <div
-                              className={`flex max-w-[74%] flex-col ${
+                              className={`message-stack flex max-w-[74%] flex-col ${
                                 msg.is_self ? 'items-end' : 'items-start'
                               }`}
                             >
@@ -1092,7 +1150,7 @@ export function ChatView({
             </div>
 
             {/* Floating Glass-Paper Draft Composer Island */}
-            <footer className="px-4 pb-3 pt-1">
+            <footer className="chat-draft px-4 pb-3 pt-1">
               <div
                 className="flex items-end gap-2.5 rounded-2xl border border-[var(--divider)] bg-[var(--bg-card)]/95 p-2.5 backdrop-blur-sm transition-colors focus-within:border-[var(--accent-primary)]"
                 style={{ boxShadow: 'var(--shadow-elevated)' }}
@@ -1101,7 +1159,8 @@ export function ChatView({
                   rows={2}
                   value={draft}
                   onChange={(e) => setDraft(e.target.value)}
-                  placeholder="在此拟写本地草稿，或点击右侧「回复建议」让 AI 按你的风格起草（仅本地保存，绝不自动发送）…"
+                  aria-label="本地回复草稿"
+                  placeholder="在此拟写回复。草稿只在当前窗口保留，不会发送。"
                   className="max-h-28 flex-1 resize-none bg-transparent px-2 py-1 text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
                 />
                 <div className="flex shrink-0 items-center gap-1.5 pb-0.5">
@@ -1129,14 +1188,17 @@ export function ChatView({
         ) : (
           <div className="flex flex-1 flex-col items-center justify-center gap-2 text-sm text-[var(--text-muted)]">
             <MessageSquare className="h-8 w-8 opacity-40" />
-            <span>从左侧选择一个会话开始浏览</span>
+            <span>选择一个会话开始浏览</span>
+            <button className="history-button" onClick={() => setHistoryOpen(true)}>
+              聊天列表
+            </button>
           </div>
         )}
       </section>
 
       {/* Right Collapsible Drawer: overlay on narrow screens, docked on >=1024px */}
       {drawerOpen && activeSession && (
-        <aside className="absolute right-0 top-0 bottom-0 z-30 flex w-[310px] max-w-[85vw] shrink-0 flex-col border-l border-[var(--divider)] bg-[var(--bg-card)] shadow-xl lg:static lg:w-[320px] lg:shadow-none">
+        <aside className="chat-inspector absolute right-0 top-0 bottom-0 z-30 flex w-[310px] max-w-[85vw] shrink-0 flex-col border-l border-[var(--divider)] bg-[var(--bg-card)] shadow-xl lg:static lg:w-[320px] lg:shadow-none">
           <div className="flex items-center justify-between border-b border-[var(--divider)] px-3 py-2.5">
             <SubTabs
               value={drawerTab}
@@ -1150,6 +1212,7 @@ export function ChatView({
             />
             <button
               type="button"
+              aria-label="关闭详情"
               onClick={() => setDrawerOpen(false)}
               className="rounded-md p-1 text-[var(--text-muted)] hover:bg-[var(--surface-hover)] cursor-pointer"
             >
@@ -1251,11 +1314,7 @@ export function ChatView({
                       variant="secondary"
                       className="w-full justify-start"
                       onClick={() =>
-                        onExportSession(
-                          activeSession.source,
-                          activeSession.id,
-                          activeSession.title
-                        )
+                        onExportSession(activeSession.source, activeSession.id, activeSession.title)
                       }
                     >
                       <FileText className="h-3.5 w-3.5" />
@@ -1329,11 +1388,7 @@ export function ChatView({
                           <button
                             type="button"
                             onClick={() =>
-                              void loadContextAround(
-                                item.source,
-                                item.session_id,
-                                item.message_id
-                              )
+                              void loadContextAround(item.source, item.session_id, item.message_id)
                             }
                             className="text-[var(--accent-primary)] hover:underline cursor-pointer"
                           >
@@ -1528,7 +1583,7 @@ function MessageBody({
                 `${msg.is_self ? '我' : msg.sender_name} · ${formatDateTime(msg.timestamp_ms)}`
               )
             }
-            className="max-h-64 max-w-[280px] rounded-lg object-cover cursor-zoom-in"
+            className="max-h-64 max-w-full rounded-lg object-cover cursor-zoom-in"
           />
         </div>
       );
@@ -1544,16 +1599,14 @@ function MessageBody({
   if (msg.kind === 'voice' && msg.media && !demoMode) {
     const audioUrl = buildMediaUrl(msg.source, msg.media);
     return (
-      <div className="space-y-1.5 min-w-[230px]">
+      <div className="space-y-1.5 w-56 max-w-full">
         <div className="flex items-center gap-1.5 text-xs font-medium">
           <Volume2 className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
           <span>语音消息</span>
         </div>
         <audio controls preload="none" src={audioUrl} className="h-8 w-full" />
         {msg.content && msg.content !== '[语音]' && (
-          <div className="border-t border-black/8 pt-1 text-xs opacity-85">
-            {msg.content}
-          </div>
+          <div className="border-t border-black/8 pt-1 text-xs opacity-85">{msg.content}</div>
         )}
       </div>
     );
@@ -1561,17 +1614,15 @@ function MessageBody({
 
   if (msg.kind === 'file') {
     const filename =
-      msg.media?.local_path ||
-      msg.content.replace(/^\[文件\]\s*/, '') ||
-      '未命名文件';
+      msg.media?.local_path || msg.content.replace(/^\[文件\]\s*/, '') || '未命名文件';
     return (
-      <div className="flex items-center gap-3 min-w-[220px]">
+      <div className="flex items-center gap-3 w-56 max-w-full">
         <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[var(--accent-primary)]/14 text-[var(--accent-primary)]">
           <FileText className="h-4 w-4" />
         </div>
         <div className="min-w-0 flex-1">
           <div className="truncate text-[13px] font-medium">
-            {maskContent(filename, demoMode)}
+            {maskContent(filename.split(/[\\/]/).pop() || filename, demoMode)}
           </div>
           <div className="text-[11px] opacity-70">{formatBytes(msg.media?.size_bytes)}</div>
         </div>

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Lock, Moon, Power, Shield, Sun } from 'lucide-react';
 import type { GlobalUiState, GuiConfig } from '@/types/mosu';
 import { api } from '@/lib/ipc';
@@ -17,12 +17,14 @@ type Section = (typeof sections)[number][0];
 export function SettingsView({
   ui,
   config,
+  showModels,
   onConfigUpdated,
   onThemeChange,
   onDemoChange,
   onToggleLock,
   onToast,
 }: {
+  showModels?: number;
   ui: GlobalUiState;
   config: GuiConfig;
   onConfigUpdated: (cfg: GuiConfig, nextUi?: GlobalUiState) => void;
@@ -32,6 +34,9 @@ export function SettingsView({
   onToast: (msg: string) => void;
 }) {
   const [subTab, setSubTab] = useState<Section>('connect');
+  useEffect(() => {
+    if (showModels) setSubTab('connect');
+  }, [showModels]);
   const closeToTray = config.close_to_tray;
   const autoSyncEnabled = config.auto_sync_enabled ?? true;
   const autoSyncInterval = config.auto_sync_interval_secs ?? 8;

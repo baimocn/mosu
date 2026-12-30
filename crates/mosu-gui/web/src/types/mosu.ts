@@ -640,7 +640,7 @@ export interface McpInfoPayload {
 }
 
 export interface DetachedWindowRequest {
-  kind: 'chat' | 'agent' | 'media' | 'reminder';
+  kind: 'chat' | 'agent' | 'media' | 'reminder' | 'settings' | 'data';
   title?: string;
   source?: SourceKind;
   session_id?: string;

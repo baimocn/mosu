@@ -213,6 +213,16 @@ pub fn broadcast_ui_state(app: &AppHandle, ui: &crate::state::GlobalUiState) {
 
 /// Opens a detached Tauri window (or focuses and updates an existing one of that kind).
 pub fn open_or_focus_window(app: &AppHandle, req: DetachedWindowRequest) -> Result<String, String> {
+    if matches!(req.kind.as_str(), "settings" | "data") {
+        let window = app.get_webview_window("main").ok_or("主工作台不可用")?;
+        let _ = window.unminimize();
+        window.show().map_err(|e| e.to_string())?;
+        window.set_focus().map_err(|e| e.to_string())?;
+        window
+            .emit("mosu:window-navigate", &req)
+            .map_err(|e| e.to_string())?;
+        return Ok("main".to_string());
+    }
     let (label, default_title, width, height, min_w, min_h, always_on_top) = match req.kind.as_str()
     {
         "chat" => (
