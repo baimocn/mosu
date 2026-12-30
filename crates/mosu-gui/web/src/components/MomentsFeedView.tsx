@@ -15,13 +15,7 @@ import {
   RefreshCw,
   Search,
 } from 'lucide-react';
-import type {
-  MediaRef,
-  Moment,
-  MomentPage,
-  MomentsVaultStats,
-  SourceKind,
-} from '@/types/mosu';
+import type { MediaRef, Moment, MomentPage, MomentsVaultStats, SourceKind } from '@/types/mosu';
 import { api, buildAvatarUrl, buildMomentMediaUrl } from '@/lib/ipc';
 import { formatCount, formatDateTime } from '@/lib/format';
 import { maskContent, maskName } from '@/lib/demo';
@@ -84,7 +78,7 @@ function MomentMediaGrid({
   const [playingIdx, setPlayingIdx] = useState<number | null>(null);
 
   // Skip duplicating link-card thumbnail when a shared link card already shows it
-  const items = moment.media;
+  const items = moment.media ?? [];
   if (items.length === 0) return null;
 
   if (demoMode) {
@@ -333,8 +327,8 @@ export function MomentsFeedView({
         if (m.link_title) {
           lines.push('', `> 分享：${m.link_title}${m.link_url ? ` (${m.link_url})` : ''}`);
         }
-        if (m.likes.length) lines.push('', `赞：${m.likes.join('、')}`);
-        if (m.comments.length) {
+        if (m.likes?.length) lines.push('', `赞：${m.likes.join('、')}`);
+        if (m.comments?.length) {
           lines.push(
             '',
             ...m.comments.map((c) => {
@@ -503,7 +497,7 @@ export function MomentsFeedView({
             const isLong = text.length > 220;
             const expanded = Boolean(expandedText[m.id]);
             const displayText = isLong && !expanded ? `${text.slice(0, 220)}…` : text;
-            const hasLocalMedia = m.media.some(
+            const hasLocalMedia = m.media?.some(
               (item) =>
                 item.local_path &&
                 !item.local_path.startsWith('http://') &&
@@ -551,7 +545,7 @@ export function MomentsFeedView({
                       </button>
                       <SourceBadge source={m.source} compact />
                     </div>
-                    {m.media.length > 0 && (
+                    {!!m.media?.length && (
                       <PillBadge tone={hasLocalMedia ? 'ok' : 'neutral'}>
                         {hasLocalMedia ? (
                           <span className="inline-flex items-center gap-1">
@@ -618,11 +612,7 @@ export function MomentsFeedView({
                   )}
 
                   {/* Native 1 / 4 / 9-grid Media & Video */}
-                  <MomentMediaGrid
-                    moment={m}
-                    demoMode={demoMode}
-                    onOpenLightbox={onOpenLightbox}
-                  />
+                  <MomentMediaGrid moment={m} demoMode={demoMode} onOpenLightbox={onOpenLightbox} />
 
                   {/* Location + Timestamp footer */}
                   <div className="mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[var(--text-muted)]">
@@ -636,15 +626,13 @@ export function MomentsFeedView({
                   </div>
 
                   {/* Classic WeChat Interaction Bubble (Likes + Reply-Chain Comments) */}
-                  {(m.likes.length > 0 || m.comments.length > 0) && (
+                  {(!!m.likes?.length || !!m.comments?.length) && (
                     <div className="relative mt-3 rounded-xl bg-[var(--bg-card-elevated)]/85 px-3.5 py-2.5 text-xs">
                       <span className="pointer-events-none absolute -top-1.5 left-4 h-3 w-3 rotate-45 bg-[var(--bg-card-elevated)]/85" />
-                      {m.likes.length > 0 && (
+                      {!!m.likes?.length && (
                         <div
                           className={`flex items-start gap-1.5 text-[var(--accent-primary)] ${
-                            m.comments.length > 0
-                              ? 'border-b border-[var(--divider)] pb-2 mb-2'
-                              : ''
+                            !!m.comments?.length ? 'border-b border-[var(--divider)] pb-2 mb-2' : ''
                           }`}
                         >
                           <Heart className="mt-0.5 h-3.5 w-3.5 shrink-0" />
@@ -661,13 +649,13 @@ export function MomentsFeedView({
                                 >
                                   {maskName(like, demoMode)}
                                 </button>
-                                {idx < m.likes.length - 1 ? '、' : ''}
+                                {idx < (m.likes?.length ?? 0) - 1 ? '、' : ''}
                               </span>
                             ))}
                           </div>
                         </div>
                       )}
-                      {m.comments.length > 0 && (
+                      {!!m.comments?.length && (
                         <div className="space-y-1.5">
                           {m.comments.map((c, idx) => (
                             <div

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import { motion } from 'motion/react';
 import { SPRING_SNAPPY } from '@/components/motion-kit/motion-primitives/springs';
 import {
@@ -55,10 +55,14 @@ import { SearchModal } from '@/components/SearchModal';
 import { HomeView } from '@/views/HomeView';
 import { ChatView, type ChatJumpTarget } from '@/views/ChatView';
 import { AgentView, type AgentSeedRequest } from '@/views/AgentView';
-import { InsightsView } from '@/views/InsightsView';
+
 import { CompanionView, ReminderPanel } from '@/views/CompanionView';
 import { DataView } from '@/views/DataView';
 import { SettingsView } from '@/views/SettingsView';
+
+const InsightsView = lazy(() =>
+  import('@/views/InsightsView').then((m) => ({ default: m.InsightsView }))
+);
 
 function parseWindowMode() {
   const params = new URLSearchParams(window.location.search);
@@ -1155,31 +1159,39 @@ export function App() {
             )}
 
             {activeTab === 'insights' && (
-              <InsightsView
-                initialSubTab={insightsSub}
-                initialReport={boot.snapshot.report}
-                initialMoments={boot.snapshot.moments}
-                sessions={boot.snapshot.sessions}
-                notebook={notebook}
-                theme={ui.theme}
-                demoMode={ui.demo_mode}
-                onNotebookUpdated={setNotebook}
-                onJumpToMessage={handleJumpToMessage}
-                onOpenLightbox={(url, title, meta) => setLightbox({ url, title, meta })}
-                onAskAgentForDay={(date) => {
-                  setActiveTab('agent');
-                  setAgentSeed({
-                    title: `${date} 当日回顾`,
-                    scope: {
-                      start_at_ms: parseDateStartMs(date),
-                      end_at_ms: parseDateEndMs(date),
-                    },
-                    draft: `请梳理 ${date} 这一天的重要聊天线索与待办事项，按主题归类并附原文依据。`,
-                    nonce: Date.now(),
-                  });
-                }}
-                onToast={showToast}
-              />
+              <Suspense
+                fallback={
+                  <div role="status" className="p-6">
+                    正在载入分析工具…
+                  </div>
+                }
+              >
+                <InsightsView
+                  initialSubTab={insightsSub}
+                  initialReport={boot.snapshot.report}
+                  initialMoments={boot.snapshot.moments}
+                  sessions={boot.snapshot.sessions}
+                  notebook={notebook}
+                  theme={ui.theme}
+                  demoMode={ui.demo_mode}
+                  onNotebookUpdated={setNotebook}
+                  onJumpToMessage={handleJumpToMessage}
+                  onOpenLightbox={(url, title, meta) => setLightbox({ url, title, meta })}
+                  onAskAgentForDay={(date) => {
+                    setActiveTab('agent');
+                    setAgentSeed({
+                      title: `${date} 当日回顾`,
+                      scope: {
+                        start_at_ms: parseDateStartMs(date),
+                        end_at_ms: parseDateEndMs(date),
+                      },
+                      draft: `请梳理 ${date} 这一天的重要聊天线索与待办事项，按主题归类并附原文依据。`,
+                      nonce: Date.now(),
+                    });
+                  }}
+                  onToast={showToast}
+                />
+              </Suspense>
             )}
 
             {activeTab === 'companion' && (

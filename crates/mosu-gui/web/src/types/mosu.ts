@@ -80,9 +80,9 @@ export interface Moment {
   link_url?: string | null;
   link_thumb?: string | null;
   content_style?: number | null;
-  media: MediaRef[];
-  likes: string[];
-  comments: MomentComment[];
+  media?: MediaRef[];
+  likes?: string[];
+  comments?: MomentComment[];
 }
 
 export interface MomentPage {

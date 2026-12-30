@@ -92,18 +92,18 @@ export function DataView({
   }, [initialSubTab]);
 
   return (
-    <div className="flex h-full flex-col overflow-hidden bg-[var(--bg-canvas)]">
-      <div className="flex shrink-0 items-center justify-between px-6 pt-4 pb-1">
+    <div className="section-view flex h-full flex-col overflow-hidden bg-[var(--bg-canvas)]">
+      <div className="section-navigation">
         <SubTabs
           value={subTab}
           onChange={setSubTab}
           tabs={[
-            { id: 'sync', label: '双源同步与新鲜度' },
-            { id: 'attachments', label: '按会话附件整理' },
-            { id: 'export', label: '导出与只读 SQL' },
+            { id: 'sync', label: '数据同步' },
+            { id: 'attachments', label: '附件整理' },
+            { id: 'export', label: '导出与查询' },
             {
               id: 'mcp',
-              label: 'MCP 与模板库',
+              label: 'MCP 与模板',
               badge: Object.keys(notebook.book.skills).length || undefined,
             },
           ]}
@@ -192,7 +192,7 @@ function SyncSubView({
 
   const persistPaths = async () => {
     const next: GuiConfig = {
-      ...await api.getConfig(),
+      ...(await api.getConfig()),
       db_path: wxDir.trim() || null,
       key_hex: wxKey.trim() || null,
       img_key_hex: wxImgKey.trim() || null,
@@ -204,16 +204,16 @@ function SyncSubView({
   };
 
   return (
-    <div className="mx-auto max-w-5xl space-y-5">
+    <div className="sync-workspace mx-auto max-w-5xl space-y-5">
       {/* Per-platform freshness cards */}
-      <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+      <div className="sync-summary grid grid-cols-1 gap-4 md:grid-cols-2">
         {freshness.map((f) => (
           <Card key={f.source} className="p-4 space-y-2.5">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <SourceBadge source={f.source} />
                 <span className="text-sm font-semibold">
-                  {f.source === 'wechat' ? '微信 WeChat 索引' : 'QQ NT 索引'}
+                  {f.source === 'wechat' ? '微信消息' : 'QQ 消息'}
                 </span>
               </div>
               <PillBadge
@@ -261,11 +261,12 @@ function SyncSubView({
             </div>
             <div className="text-[11px] text-[var(--text-muted)]">
               消息 {formatCount(f.message_count)} 条 · 会话 {formatCount(f.session_count)} 个
-              {f.last_messages_synced > 0 && ` · 上次写入 ${formatCount(f.last_messages_synced)} 条`}
+              {f.last_messages_synced > 0 &&
+                ` · 上次写入 ${formatCount(f.last_messages_synced)} 条`}
             </div>
             {f.last_error && (
               <div className="rounded-lg bg-[var(--status-err)]/10 px-2.5 py-1.5 text-xs text-[var(--status-err)]">
-                最近失败：{f.last_error}（未覆盖上次成功记录与另一平台状态）
+                {demoMode ? '上次同步失败，关闭脱敏后可查看原因。' : f.last_error}
               </div>
             )}
           </Card>
@@ -274,24 +275,27 @@ function SyncSubView({
 
       {/* Scan helper */}
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <p className="text-xs text-[var(--text-muted)]">
-          所有原始数据库严格只读；同步仅写入 `~/.mosu/index.db`，绝不触碰客户端进程或内存。
-        </p>
+        <p className="text-xs text-[var(--text-muted)]">同步会读取所选数据源，并更新本地索引。</p>
         <div className="flex gap-2">
           <Button
             variant="secondary"
             size="xs"
             onClick={async () => {
-              const scan = await api.scanLocalSources();
-              if (scan.wechat_dirs[0] && !wxDir) setWxDir(scan.wechat_dirs[0]);
-              if (scan.qqnt_dbs[0] && !qqPath) setQqPath(scan.qqnt_dbs[0]);
-              onToast(
-                `扫描完成：发现 ${scan.wechat_dirs.length} 个微信目录、${scan.qqnt_dbs.length} 个 QQ NT 库`
-              );
+              try {
+                const scan = await api.scanLocalSources();
+                if (scan.wechat_dirs[0] && !wxDir) setWxDir(scan.wechat_dirs[0]);
+                if (scan.qqnt_dbs[0] && !qqPath) setQqPath(scan.qqnt_dbs[0]);
+                onToast(
+                  `扫描完成：发现 ${scan.wechat_dirs.length} 个微信目录、${scan.qqnt_dbs.length} 个 QQ NT 库`
+                );
+              } catch (e) {
+                onToast(String(e));
+              }
             }}
+            disabled={demoMode}
           >
             <Search className="h-3.5 w-3.5" />
-            自动扫描本机数据源
+            查找本机数据源
           </Button>
           <Button variant="secondary" size="xs" onClick={() => void onReloadSnapshot()}>
             <RefreshCw className="h-3.5 w-3.5" />
@@ -305,7 +309,7 @@ function SyncSubView({
         <Card className="space-y-3 p-5">
           <div className="flex items-center gap-2">
             <SourceBadge source="wechat" />
-            <h3 className="font-serif-cjk text-base font-semibold">微信 WeChat 接入</h3>
+            <h3 className="font-serif-cjk text-base font-semibold">连接微信</h3>
           </div>
           <div className="space-y-2 text-xs">
             <label className="block font-medium text-[var(--text-secondary)]">数据目录</label>
@@ -377,7 +381,7 @@ function SyncSubView({
         <Card className="space-y-3 p-5">
           <div className="flex items-center gap-2">
             <SourceBadge source="qqnt" />
-            <h3 className="font-serif-cjk text-base font-semibold">QQ NT 接入</h3>
+            <h3 className="font-serif-cjk text-base font-semibold">连接 QQ</h3>
           </div>
           <div className="space-y-2 text-xs">
             <label className="block font-medium text-[var(--text-secondary)]">
@@ -444,7 +448,9 @@ function SyncSubView({
                   await persistPaths();
                   const res = await api.syncQqntSource(qqPath, qqKey);
                   await onReloadSnapshot();
-                  onToast(`QQ NT 同步完成：写入 ${formatCount(res.stats.messages_upserted)} 条消息`);
+                  onToast(
+                    `QQ NT 同步完成：写入 ${formatCount(res.stats.messages_upserted)} 条消息`
+                  );
                 } catch (e) {
                   await onReloadSnapshot();
                   onToast(String(e));
@@ -505,7 +511,8 @@ function SyncSubView({
               一键全链路环境与数据源体检
             </div>
             <div className="mt-0.5 text-xs text-[var(--text-muted)]">
-              只读核验本地索引、微信 WAL 密钥、图片 V2 密钥、QQ NT 增量基座、朋友圈永久库与 AI 网关连通性。
+              只读核验本地索引、微信 WAL 密钥、图片 V2 密钥、QQ NT 增量基座、朋友圈永久库与 AI
+              网关连通性。
             </div>
           </div>
           <Button
@@ -551,19 +558,9 @@ function SyncSubView({
                   <div className="flex items-center justify-between gap-2">
                     <span className="font-medium text-[var(--text-primary)]">{item.title}</span>
                     <PillBadge
-                      tone={
-                        item.status === 'ok'
-                          ? 'ok'
-                          : item.status === 'err'
-                            ? 'err'
-                            : 'warn'
-                      }
+                      tone={item.status === 'ok' ? 'ok' : item.status === 'err' ? 'err' : 'warn'}
                     >
-                      {item.status === 'ok'
-                        ? '正常'
-                        : item.status === 'err'
-                          ? '异常'
-                          : '待完善'}
+                      {item.status === 'ok' ? '正常' : item.status === 'err' ? '异常' : '待完善'}
                     </PillBadge>
                   </div>
                   <div className="text-[var(--text-secondary)]">{item.detail}</div>
@@ -698,7 +695,18 @@ function AttachmentsSubView({
     } finally {
       setLoading(false);
     }
-  }, [sessions, source, session, startDate, endDate, direction, category, statusFilter, keyword, onToast]);
+  }, [
+    sessions,
+    source,
+    session,
+    startDate,
+    endDate,
+    direction,
+    category,
+    statusFilter,
+    keyword,
+    onToast,
+  ]);
 
   useEffect(() => {
     void runQuery();
@@ -805,9 +813,7 @@ function AttachmentsSubView({
                 onClick={() =>
                   setSelectedIds(
                     new Set(
-                      manifest.items
-                        .filter((i) => i.status === 'verified')
-                        .map((i) => i.entry_id)
+                      manifest.items.filter((i) => i.status === 'verified').map((i) => i.entry_id)
                     )
                   )
                 }
@@ -924,9 +930,7 @@ function AttachmentsSubView({
                   <Button
                     variant="secondary"
                     size="xs"
-                    onClick={() =>
-                      onJumpToMessage(item.source, item.session_id, item.message_id)
-                    }
+                    onClick={() => onJumpToMessage(item.source, item.session_id, item.message_id)}
                   >
                     回原消息
                     <ArrowUpRight className="h-3 w-3" />
@@ -1102,9 +1106,7 @@ function ExportAndSqlSubView({
                   incremental,
                   anonymize || demoMode
                 );
-                onToast(
-                  `导出完成：${rep.exported_count} 条消息写入 ${rep.out_path || outDir}`
-                );
+                onToast(`导出完成：${rep.exported_count} 条消息写入 ${rep.out_path || outDir}`);
               } catch (e) {
                 onToast(String(e));
               } finally {
@@ -1167,7 +1169,10 @@ function ExportAndSqlSubView({
                 <thead className="bg-[var(--bg-card-elevated)]">
                   <tr>
                     {sqlRes.columns.map((c) => (
-                      <th key={c} className="border-b border-[var(--divider)] px-3 py-2 font-mono-code">
+                      <th
+                        key={c}
+                        className="border-b border-[var(--divider)] px-3 py-2 font-mono-code"
+                      >
                         {c}
                       </th>
                     ))}

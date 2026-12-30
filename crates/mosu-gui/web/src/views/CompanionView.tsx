@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Bell,
   Bot,
@@ -22,14 +22,7 @@ import type {
 } from '@/types/mosu';
 import { api } from '@/lib/ipc';
 import { formatDateTime } from '@/lib/format';
-import {
-  Button,
-  Card,
-  Input,
-  PillBadge,
-  SessionCombobox,
-  SubTabs,
-} from '@/components/ui';
+import { Button, Card, Input, PillBadge, SessionCombobox, SubTabs } from '@/components/ui';
 
 export function CompanionView({
   initialSubTab = 'sandbox',
@@ -55,24 +48,24 @@ export function CompanionView({
   }, [initialSubTab]);
 
   return (
-    <div className="flex h-full flex-col overflow-hidden bg-[var(--bg-canvas)]">
-      <div className="flex shrink-0 items-center justify-between px-6 pt-4 pb-1">
+    <div className="section-view flex h-full flex-col overflow-hidden bg-[var(--bg-canvas)]">
+      <div className="section-navigation">
         <SubTabs
           value={subTab}
           onChange={setSubTab}
           tabs={[
-            { id: 'sandbox', label: '风格画像与沙盒' },
-            { id: 'channels', label: '个人微信与通道' },
+            { id: 'sandbox', label: '分身演练' },
+            { id: 'channels', label: '微信通道' },
             {
               id: 'reminders',
-              label: '桌面小憩与提醒',
+              label: '桌面提醒',
               badge: notebook.book.reminders.length || undefined,
             },
           ]}
         />
         <Button variant="secondary" size="xs" onClick={onOpenReminderWindow}>
           <ExternalLink className="h-3.5 w-3.5" />
-          打开置顶提醒窗
+          <span className="hidden sm:inline">打开</span>置顶窗
         </Button>
       </div>
 
@@ -80,7 +73,12 @@ export function CompanionView({
         {subTab === 'sandbox' && (
           <BotSandboxSubView sessions={sessions} demoMode={demoMode} onToast={onToast} />
         )}
-        {subTab === 'channels' && <ChannelsSubView onToast={onToast} />}
+        {subTab === 'channels' &&
+          (demoMode ? (
+            <p className="py-6 text-center">脱敏期间已隐藏通道信息。</p>
+          ) : (
+            <ChannelsSubView onToast={onToast} />
+          ))}
         {subTab === 'reminders' && (
           <div className="mx-auto max-w-2xl">
             <ReminderPanel
@@ -107,6 +105,8 @@ function BotSandboxSubView({
   const [session, setSession] = useState<{ source: SourceKind; id: string } | null>(null);
   const [profileText, setProfileText] = useState('');
   const [useProfile, setUseProfile] = useState(true);
+  const profileRequest = useRef(0);
+  const practiceRequest = useRef(0);
   const [buildingProfile, setBuildingProfile] = useState(false);
 
   const [personaId, setPersonaId] = useState('mimic');
@@ -119,9 +119,12 @@ function BotSandboxSubView({
       onToast('请先选择一个联系人或群聊会话');
       return;
     }
+    const id = ++profileRequest.current;
     setBuildingProfile(true);
     try {
       const report = await api.buildCloneProfile(session.id, session.source, null, null);
+      if (id !== profileRequest.current) return;
+      ++practiceRequest.current;
       setProfileText(report.profile);
       setHistory([]);
       onToast(`画像生成完成（采样 ${report.message_count} 条，分 ${report.chunk_count} 段）`);
@@ -133,9 +136,9 @@ function BotSandboxSubView({
   };
 
   const handleSend = async () => {
-    if (!input.trim()) return;
+    if (!input.trim() || sending || buildingProfile || demoMode) return;
     const q = input.trim();
-    setInput('');
+    const id = ++practiceRequest.current;
     setSending(true);
     try {
       const reply = await api.chatBotSandbox(
@@ -144,6 +147,8 @@ function BotSandboxSubView({
         history.slice(-12).map((h) => ({ role: h.role, content: h.content })),
         useProfile && profileText.trim() ? profileText.slice(0, 4000) : null
       );
+      if (id !== practiceRequest.current) return;
+      setInput((current) => (current === input ? '' : current));
       setHistory((prev) => [
         ...prev,
         { role: 'user', content: q },
@@ -170,12 +175,15 @@ function BotSandboxSubView({
           <h3 className="font-serif-cjk text-base font-semibold">个人风格画像</h3>
         </div>
         <p className="text-xs text-[var(--text-muted)]">
-          从指定会话中提炼你的说话习惯。画像仅用于下方沙盒演练，不会自动绑定到真实聊天通道。
+          选择一个会话，让画像模型分析你的发言。生成后可以修改，再用于分身演练。
         </p>
         <SessionCombobox
           sessions={sessions}
           value={session}
-          onChange={setSession}
+          onChange={(next) => {
+            ++profileRequest.current;
+            setSession(next);
+          }}
           demoMode={demoMode}
           allowAll={false}
           placeholder="选择用于提炼风格的会话…"
@@ -183,15 +191,17 @@ function BotSandboxSubView({
         <Button
           variant="primary"
           size="sm"
-          disabled={!session || buildingProfile || demoMode}
+          disabled={!session || buildingProfile || sending || demoMode}
           onClick={() => void handleBuildProfile()}
         >
           <Sparkles className="h-3.5 w-3.5" />
           {buildingProfile ? '提炼风格画像中…' : '生成风格画像'}
         </Button>
         <textarea
-          rows={10}
-          value={profileText}
+          disabled={demoMode || buildingProfile}
+          aria-label="我的风格画像"
+          rows={8}
+          value={demoMode ? '' : profileText}
           onChange={(e) => setProfileText(e.target.value)}
           placeholder="生成的风格画像会展示在此，你也可以手动微调…"
           className="w-full rounded-xl border border-[var(--divider)] bg-[var(--bg-input)] p-3 text-xs leading-relaxed text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
@@ -199,22 +209,26 @@ function BotSandboxSubView({
         <label className="flex items-center gap-2 text-xs text-[var(--text-secondary)] cursor-pointer">
           <input
             type="checkbox"
+            disabled={sending || buildingProfile}
             checked={useProfile}
             onChange={(e) => {
+              ++practiceRequest.current;
               setUseProfile(e.target.checked);
               setHistory([]);
             }}
             className="accent-[var(--accent-action)]"
           />
-          沙盒对话启用此风格画像（切换将清空当前沙盒历史）
+          在演练中使用画像，切换时清空演练记录
         </label>
       </Card>
 
-      <Card className="flex h-[560px] flex-col p-5 lg:col-span-7">
+      <Card className="practice flex flex-col p-5 lg:col-span-7">
         <div className="flex items-center justify-between border-b border-[var(--divider)] pb-3">
           <div className="flex items-center gap-2">
-            <h3 className="font-serif-cjk text-base font-semibold">分身对话沙盒</h3>
+            <h3 className="font-serif-cjk text-base font-semibold">分身演练</h3>
             <select
+              disabled={sending}
+              aria-label="分身风格"
               value={personaId}
               onChange={(e) => {
                 setPersonaId(e.target.value);
@@ -228,7 +242,12 @@ function BotSandboxSubView({
               <option value="analyst">分析者（先给结论）</option>
             </select>
           </div>
-          <Button variant="ghost" size="xs" onClick={() => setHistory([])}>
+          <Button
+            variant="ghost"
+            size="xs"
+            disabled={sending || !history.length}
+            onClick={() => setHistory([])}
+          >
             清空历史
           </Button>
         </div>
@@ -236,43 +255,62 @@ function BotSandboxSubView({
         <div className="flex-1 space-y-3 overflow-y-auto py-4">
           {history.length === 0 && (
             <div className="py-12 text-center text-xs text-[var(--text-muted)]">
-              输入一条模拟好友发来的消息，测试分身回复风格与 StyleChecker 检查。
+              <h4 className="text-base font-semibold text-[var(--text-primary)]">
+                试试分身会怎么回复
+              </h4>
+              <p className="mt-2">输入一条模拟消息，只在这里预览回复。</p>
+              <div className="mt-4 flex justify-center gap-2 flex-wrap">
+                {['明天下午有空吗？', '刚才的文件收到了吗？'].map((q) => (
+                  <Button key={q} onClick={() => setInput(q)}>
+                    {q}
+                  </Button>
+                ))}
+              </div>
             </div>
           )}
-          {history.map((m, idx) => (
-            <div
-              key={idx}
-              className={`flex flex-col ${m.role === 'user' ? 'items-end' : 'items-start'}`}
-            >
+          {!demoMode &&
+            history.map((m, idx) => (
               <div
-                className="max-w-[80%] rounded-2xl px-3.5 py-2.5 text-sm"
-                style={{
-                  backgroundColor:
-                    m.role === 'user' ? 'var(--bubble-self)' : 'var(--bg-card-elevated)',
-                }}
+                key={idx}
+                className={`flex flex-col ${m.role === 'user' ? 'items-end' : 'items-start'}`}
               >
-                {m.content}
+                <div
+                  className="max-w-[80%] rounded-2xl px-3.5 py-2.5 text-sm"
+                  style={{
+                    backgroundColor:
+                      m.role === 'user' ? 'var(--bubble-self)' : 'var(--bg-card-elevated)',
+                  }}
+                >
+                  {m.content}
+                </div>
+                {m.check && (
+                  <span className="mt-1 text-[10px] text-[var(--text-muted)]">{m.check}</span>
+                )}
               </div>
-              {m.check && (
-                <span className="mt-1 text-[10px] text-[var(--text-muted)]">{m.check}</span>
-              )}
-            </div>
-          ))}
+            ))}
         </div>
 
         <div className="flex gap-2 border-t border-[var(--divider)] pt-3">
           <Input
-            value={input}
+            disabled={demoMode}
+            value={demoMode ? '' : input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === 'Enter' && !sending) void handleSend();
+              if (
+                !e.nativeEvent.isComposing &&
+                e.nativeEvent.keyCode !== 229 &&
+                e.key === 'Enter' &&
+                !sending
+              )
+                void handleSend();
             }}
-            placeholder="输入模拟对方说的话…"
+            aria-label="模拟消息"
+            placeholder="模拟对方发来的消息…"
           />
           <Button
             variant="primary"
             size="sm"
-            disabled={sending || !input.trim() || demoMode}
+            disabled={sending || buildingProfile || !input.trim() || demoMode}
             onClick={() => void handleSend()}
           >
             <Send className="h-3.5 w-3.5" />
@@ -318,14 +356,14 @@ function ChannelsSubView({ onToast }: { onToast: (msg: string) => void }) {
           </Button>
         </div>
         <p className="text-xs leading-relaxed text-[var(--text-muted)]">
-          图形界面不会自动启动个人微信后台服务或自动发送消息；实发必须通过 CLI 独立显式配置与白名单授权。
+          此页只显示通道状态和暂停控制。实际发送需要在命令行启用服务并设置白名单。
         </p>
 
         {info && (
           <div className="space-y-3 rounded-xl bg-[var(--bg-card-elevated)] p-4 text-xs">
             <div className="flex items-center justify-between">
               <span className="text-[var(--text-muted)]">状态目录</span>
-              <span className="font-mono-code text-[11px]">{info.dir}</span>
+              <span className="font-mono-code break-all text-xs">{info.dir}</span>
             </div>
             {info.status ? (
               <>
@@ -366,7 +404,9 @@ function ChannelsSubView({ onToast }: { onToast: (msg: string) => void }) {
                       try {
                         const updated = await api.setAgentWeChatPaused(!info.status!.paused);
                         setInfo(updated);
-                        onToast(updated.status?.paused ? '已暂停个人微信通道' : '已恢复个人微信通道');
+                        onToast(
+                          updated.status?.paused ? '已暂停个人微信通道' : '已恢复个人微信通道'
+                        );
                       } catch (e) {
                         onToast(String(e));
                       }
@@ -440,7 +480,11 @@ export function ReminderPanel({
   };
 
   return (
-    <div className={compact ? 'flex h-full flex-col gap-3 p-3.5' : 'space-y-4'}>
+    <div
+      className={
+        compact ? 'reminder-compact flex h-full flex-col gap-3 p-3 overflow-auto' : 'space-y-4'
+      }
+    >
       <div className="flex items-center gap-4 rounded-2xl bg-[var(--bg-hero)] p-4 text-[var(--text-on-hero)]">
         <img src="/nap.svg" alt="桌面小憩" className="h-14 w-16 shrink-0 object-contain" />
         <div>
@@ -456,12 +500,14 @@ export function ReminderPanel({
           value={title}
           onChange={(e) => setTitle(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === 'Enter') void handleAdd();
+            if (!e.nativeEvent.isComposing && e.nativeEvent.keyCode !== 229 && e.key === 'Enter')
+              void handleAdd();
           }}
           placeholder="提醒我做什么…"
         />
         <div className="flex gap-2">
           <Input
+            aria-label="提醒时间"
             type="datetime-local"
             value={whenInput}
             onChange={(e) => setWhenInput(e.target.value)}
@@ -500,7 +546,10 @@ export function ReminderPanel({
         {notebook.book.reminders.map((rem, idx) => {
           const isDue = rem.when <= nowSecs;
           return (
-            <Card key={`${rem.when}:${rem.title}:${idx}`} className="flex items-center justify-between gap-2 p-3">
+            <Card
+              key={`${rem.when}:${rem.title}:${idx}`}
+              className="flex items-center justify-between gap-2 p-3"
+            >
               <div className="min-w-0">
                 <div className="flex items-center gap-1.5">
                   <Bell

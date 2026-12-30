@@ -50,7 +50,8 @@ export function MediaLightbox({
   const [failed, setFailed] = useState(false);
 
   const hasPlaylist = Boolean(items && items.length > 1 && onNavigate);
-  const currentItem = items && items.length > 0 ? items[Math.max(0, Math.min(index, items.length - 1))] : null;
+  const currentItem =
+    items && items.length > 0 ? items[Math.max(0, Math.min(index, items.length - 1))] : null;
   const activeUrl = currentItem?.url ?? url;
   const activeTitle = currentItem?.title ?? title ?? '图片预览';
   const activeMeta = currentItem?.meta ?? meta;
@@ -91,7 +92,7 @@ export function MediaLightbox({
           : 'fixed inset-0 z-50 flex flex-col bg-black/84 text-[var(--text-on-overlay)] backdrop-blur-xs'
       }
     >
-      <div className="flex h-12 shrink-0 items-center justify-between border-b border-white/10 px-4">
+      <div className="viewer-bar flex min-h-12 shrink-0 items-center justify-between border-b border-white/10 px-4">
         <div className="flex min-w-0 items-center gap-3">
           {items && items.length > 1 && (
             <span className="shrink-0 rounded-full bg-white/12 px-2.5 py-0.5 font-mono-code text-[11px] text-white/90">
@@ -110,6 +111,7 @@ export function MediaLightbox({
                 variant="ghost"
                 size="xs"
                 className="text-white/85 hover:bg-white/10 hover:text-white"
+                aria-label="缩小"
                 onClick={() => setScale((s) => Math.max(0.25, +(s - 0.25).toFixed(2)))}
               >
                 <ZoomOut className="h-3.5 w-3.5" />
@@ -121,6 +123,7 @@ export function MediaLightbox({
                 variant="ghost"
                 size="xs"
                 className="text-white/85 hover:bg-white/10 hover:text-white"
+                aria-label="放大"
                 onClick={() => setScale((s) => Math.min(5, +(s + 0.25).toFixed(2)))}
               >
                 <ZoomIn className="h-3.5 w-3.5" />
@@ -129,6 +132,7 @@ export function MediaLightbox({
                 variant="ghost"
                 size="xs"
                 className="text-white/85 hover:bg-white/10 hover:text-white"
+                aria-label="顺时针旋转"
                 onClick={() => setRotate((r) => (r + 90) % 360)}
               >
                 <RotateCw className="h-3.5 w-3.5" />

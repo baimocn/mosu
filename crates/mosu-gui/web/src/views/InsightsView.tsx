@@ -1,5 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import * as echarts from 'echarts';
+import * as echarts from 'echarts/core';
+import { BarChart, LineChart } from 'echarts/charts';
+import { GridComponent, TooltipComponent } from 'echarts/components';
+import { CanvasRenderer } from 'echarts/renderers';
 import {
   ArrowUpRight,
   Calendar,
@@ -42,6 +45,8 @@ import {
 } from '@/components/ui';
 import { MomentsFeedView } from '@/components/MomentsFeedView';
 
+echarts.use([BarChart, LineChart, TooltipComponent, GridComponent, CanvasRenderer]);
+
 export function InsightsView({
   initialSubTab = 'analytics',
   initialReport,
@@ -76,15 +81,15 @@ export function InsightsView({
   }, [initialSubTab]);
 
   return (
-    <div className="flex h-full flex-col overflow-hidden bg-[var(--bg-canvas)]">
-      <div className="flex shrink-0 items-center justify-between px-6 pt-4 pb-1">
+    <div className="section-view flex h-full flex-col overflow-hidden bg-[var(--bg-canvas)]">
+      <div className="section-navigation">
         <SubTabs
           value={subTab}
           onChange={setSubTab}
           tabs={[
-            { id: 'analytics', label: '数据分析与年报' },
-            { id: 'duo', label: '双人互动报告' },
-            { id: 'moments', label: '朋友圈档案', badge: initialMoments.items.length || undefined },
+            { id: 'analytics', label: '统计与年报' },
+            { id: 'duo', label: '双人报告' },
+            { id: 'moments', label: '朋友圈', badge: initialMoments.items.length || undefined },
             {
               id: 'diary',
               label: '日记与摘录',
@@ -154,26 +159,31 @@ function DuoReportSubView({
   const selectedObj = useMemo(
     () =>
       selected
-        ? sessions.find((s) => s.source === selected.source && s.id === selected.id) ?? null
+        ? (sessions.find((s) => s.source === selected.source && s.id === selected.id) ?? null)
         : null,
     [selected, sessions]
   );
 
+  const latestDuo = useRef(0);
   const runCompute = async (target = selectedObj) => {
+    const request = ++latestDuo.current;
     if (!target) return;
     setLoading(true);
     try {
       const rep = await api.computeDuoReport(target.source, target.id, target.title);
-      setReport(rep);
+      if (request === latestDuo.current) setReport(rep);
     } catch (e) {
       onToast(`生成双人报告失败：${String(e)}`);
     } finally {
-      setLoading(false);
+      if (request === latestDuo.current) setLoading(false);
     }
   };
 
   useEffect(() => {
-    if (!report && selectedObj && !loading) {
+    setReport(null);
+    setLoading(false);
+    ++latestDuo.current;
+    if (selectedObj) {
       void runCompute(selectedObj);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -188,13 +198,10 @@ function DuoReportSubView({
 
   const total = Math.max(1, report?.total_messages ?? 1);
   const myPct = report ? Math.round((report.my_messages / total) * 100) : 50;
-  const maxMonth = Math.max(
-    1,
-    ...(report?.monthly.map((m) => m.my_count + m.peer_count) ?? [1])
-  );
+  const maxMonth = Math.max(1, ...(report?.monthly.map((m) => m.my_count + m.peer_count) ?? [1]));
 
   return (
-    <div className="h-full overflow-y-auto px-6 py-5">
+    <div className="report-body h-full overflow-y-auto px-6 py-5">
       <div className="mx-auto max-w-5xl space-y-5">
         <Card className="p-4">
           <div className="flex flex-wrap items-center gap-3">
@@ -202,13 +209,7 @@ function DuoReportSubView({
             <SessionCombobox
               sessions={directSessions.length > 0 ? directSessions : sessions}
               value={selected}
-              onChange={(s) => {
-                setSelected(s);
-                const found = s
-                  ? sessions.find((x) => x.source === s.source && x.id === s.id) ?? null
-                  : null;
-                if (found) void runCompute(found);
-              }}
+              onChange={setSelected}
               demoMode={demoMode}
             />
             <Button
@@ -247,7 +248,9 @@ function DuoReportSubView({
 
         {!report ? (
           <Card className="p-10 text-center text-xs text-[var(--text-muted)]">
-            {loading ? '正在全本地计算双人互动节奏与共同词汇…' : '请选择一位好友生成专属双人互动报告。'}
+            {loading
+              ? '正在全本地计算双人互动节奏与共同词汇…'
+              : '请选择一位好友生成专属双人互动报告。'}
           </Card>
         ) : (
           <>
@@ -259,12 +262,14 @@ function DuoReportSubView({
                 <SourceBadge source={report.source} />
               </div>
               <h2 className="font-serif-cjk mt-2 text-2xl font-semibold">
-                与「{maskName(report.title, demoMode)}」的 {formatCount(report.total_messages)} 条对话
+                与「{maskName(report.title, demoMode)}」的 {formatCount(report.total_messages)}{' '}
+                条对话
               </h2>
               <p className="mt-1 text-xs opacity-80">
-                时间跨度：{report.first_message_ts_ms ? formatDateKey(report.first_message_ts_ms) : '—'} 至{' '}
-                {report.last_message_ts_ms ? formatDateKey(report.last_message_ts_ms) : '—'} · 共同交流{' '}
-                {report.active_days} 天
+                时间跨度：
+                {report.first_message_ts_ms ? formatDateKey(report.first_message_ts_ms) : '—'} 至{' '}
+                {report.last_message_ts_ms ? formatDateKey(report.last_message_ts_ms) : '—'} ·
+                共同交流 {report.active_days} 天
               </p>
               <div className="mt-4">
                 <div className="mb-1 flex justify-between text-xs opacity-90">
@@ -358,7 +363,10 @@ function DuoReportSubView({
                     const sum = m.my_count + m.peer_count;
                     const pct = Math.max(4, Math.round((sum / maxMonth) * 100));
                     return (
-                      <div key={m.month} className="grid grid-cols-[64px_1fr_54px] items-center gap-2 text-xs">
+                      <div
+                        key={m.month}
+                        className="grid grid-cols-[64px_1fr_54px] items-center gap-2 text-xs"
+                      >
                         <span className="font-mono-code text-[11px] text-[var(--text-muted)]">
                           {m.month}
                         </span>
@@ -403,6 +411,7 @@ function AnalyticsSubView({
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
   const [running, setRunning] = useState(false);
+  const summaryRequest = useRef(0);
   const [aiSummary, setAiSummary] = useState<string | null>(null);
   const [summarizing, setSummarizing] = useState(false);
   const [year, setYear] = useState(String(new Date().getFullYear()));
@@ -411,6 +420,9 @@ function AnalyticsSubView({
   const monthlyRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
+    ++summaryRequest.current;
+    setAiSummary(null);
+    setSummarizing(false);
     setReport(initialReport);
   }, [initialReport]);
 
@@ -419,31 +431,31 @@ function AnalyticsSubView({
     if (!hourlyRef.current) return;
     const chart = echarts.init(hourlyRef.current);
     const css = getComputedStyle(document.documentElement);
-    const tok = (name: string, fallback: string) => css.getPropertyValue(name).trim() || fallback;
-    const isDark = theme === 'dark';
-    const textColor = tok('--text-secondary', isDark ? 'rgb(184, 199, 190)' : 'rgb(71, 90, 82)');
-    const lineColor = tok('--accent-primary', isDark ? 'rgb(95, 208, 164)' : 'rgb(23, 107, 82)');
-    const gridColor = tok('--divider', isDark ? 'rgb(42, 59, 51)' : 'rgb(221, 215, 200)');
-    const cardBg = tok('--bg-card', isDark ? 'rgb(22, 34, 29)' : 'rgb(252, 251, 247)');
-    const primaryInk = tok('--text-primary', isDark ? 'rgb(236, 236, 228)' : 'rgb(23, 34, 30)');
-
+    const tok = (name: string) => css.getPropertyValue(name).trim();
+    const textColor = tok('--text-secondary'),
+      gridColor = tok('--divider'),
+      cardBg = tok('--bg-card'),
+      primaryInk = tok('--text-primary');
+    const lineColor = tok('--accent-primary');
     chart.setOption({
+      animation: false,
       tooltip: {
         trigger: 'axis',
         backgroundColor: cardBg,
         borderColor: gridColor,
         textStyle: { color: primaryInk, fontSize: 12 },
       },
-      grid: { left: 42, right: 16, top: 20, bottom: 28 },
+      grid: { left: 4, right: 12, top: 16, bottom: 8, containLabel: true },
       xAxis: {
         type: 'category',
         data: report.time_distribution.hourly.map((h) => `${String(h.hour).padStart(2, '0')}:00`),
-        axisLabel: { color: textColor, fontSize: 11 },
+        axisLabel: { color: textColor, fontSize: 12, hideOverlap: true },
         axisLine: { lineStyle: { color: gridColor } },
       },
       yAxis: {
         type: 'value',
-        axisLabel: { color: textColor, fontSize: 11 },
+        minInterval: 1,
+        axisLabel: { color: textColor, fontSize: 12, hideOverlap: true },
         splitLine: { lineStyle: { color: gridColor, type: 'dashed' } },
       },
       series: [
@@ -456,10 +468,10 @@ function AnalyticsSubView({
         },
       ],
     });
-    const onResize = () => chart.resize();
-    window.addEventListener('resize', onResize);
+    const observer = new ResizeObserver(() => chart.resize());
+    observer.observe(chart.getDom());
     return () => {
-      window.removeEventListener('resize', onResize);
+      observer.disconnect();
       chart.dispose();
     };
   }, [report, theme]);
@@ -468,15 +480,14 @@ function AnalyticsSubView({
     if (!monthlyRef.current) return;
     const chart = echarts.init(monthlyRef.current);
     const css = getComputedStyle(document.documentElement);
-    const tok = (name: string, fallback: string) => css.getPropertyValue(name).trim() || fallback;
-    const isDark = theme === 'dark';
-    const textColor = tok('--text-secondary', isDark ? 'rgb(184, 199, 190)' : 'rgb(71, 90, 82)');
-    const lineColor = tok('--brand-qq', isDark ? 'rgb(92, 188, 224)' : 'rgb(24, 107, 140)');
-    const gridColor = tok('--divider', isDark ? 'rgb(42, 59, 51)' : 'rgb(221, 215, 200)');
-    const cardBg = tok('--bg-card', isDark ? 'rgb(22, 34, 29)' : 'rgb(252, 251, 247)');
-    const primaryInk = tok('--text-primary', isDark ? 'rgb(236, 236, 228)' : 'rgb(23, 34, 30)');
-
+    const tok = (name: string) => css.getPropertyValue(name).trim();
+    const textColor = tok('--text-secondary'),
+      gridColor = tok('--divider'),
+      cardBg = tok('--bg-card'),
+      primaryInk = tok('--text-primary');
+    const lineColor = tok('--brand-qq');
     chart.setOption({
+      animation: false,
       tooltip: {
         trigger: 'axis',
         backgroundColor: cardBg,
@@ -487,12 +498,13 @@ function AnalyticsSubView({
       xAxis: {
         type: 'category',
         data: report.time_distribution.monthly.map((m) => m.month),
-        axisLabel: { color: textColor, fontSize: 11 },
+        axisLabel: { color: textColor, fontSize: 12, hideOverlap: true },
         axisLine: { lineStyle: { color: gridColor } },
       },
       yAxis: {
         type: 'value',
-        axisLabel: { color: textColor, fontSize: 11 },
+        minInterval: 1,
+        axisLabel: { color: textColor, fontSize: 12, hideOverlap: true },
         splitLine: { lineStyle: { color: gridColor, type: 'dashed' } },
       },
       series: [
@@ -501,18 +513,19 @@ function AnalyticsSubView({
           type: 'line',
           smooth: 0.25,
           data: report.time_distribution.monthly.map((m) => m.count),
-          lineStyle: { color: lineColor, width: 2.2 },
+          lineStyle: { color: lineColor, width: 2 },
           itemStyle: { color: lineColor },
           areaStyle: {
-            color: isDark ? 'rgba(92, 188, 224, 0.14)' : 'rgba(24, 107, 140, 0.11)',
+            color: lineColor,
+            opacity: 0.12,
           },
         },
       ],
     });
-    const onResize = () => chart.resize();
-    window.addEventListener('resize', onResize);
+    const observer = new ResizeObserver(() => chart.resize());
+    observer.observe(chart.getDom());
     return () => {
-      window.removeEventListener('resize', onResize);
+      observer.disconnect();
       chart.dispose();
     };
   }, [report, theme]);
@@ -527,6 +540,8 @@ function AnalyticsSubView({
         parseDateEndMs(endDate),
         []
       );
+      ++summaryRequest.current;
+      setSummarizing(false);
       setReport(next);
       setAiSummary(null);
       onToast(`分析完成，采样 ${formatCount(next.sampled_messages)} 条消息`);
@@ -546,7 +561,7 @@ function AnalyticsSubView({
   }, [report]);
 
   return (
-    <div className="h-full overflow-y-auto px-6 py-5">
+    <div className="report-body h-full overflow-y-auto px-6 py-5">
       <div className="mx-auto max-w-6xl space-y-5">
         {/* Filter Bar */}
         <Card className="p-4">
@@ -655,16 +670,21 @@ function AnalyticsSubView({
           <Card className="p-4">
             <div className="mb-2 flex items-center justify-between">
               <h3 className="font-serif-cjk text-base font-semibold">24 小时活跃分布</h3>
-              <span className="text-xs text-[var(--text-muted)]">悬停查看精确时段计数</span>
+              <span className="text-xs text-[var(--text-muted)]">按小时统计消息数</span>
             </div>
-            <div ref={hourlyRef} className="h-64 w-full" />
+            <div
+              ref={hourlyRef}
+              role="img"
+              aria-label={'24 小时消息分布，最活跃时段 ' + peakHour}
+              className="h-64 w-full"
+            />
           </Card>
           <Card className="p-4">
             <div className="mb-2 flex items-center justify-between">
               <h3 className="font-serif-cjk text-base font-semibold">月度消息趋势</h3>
               <span className="text-xs text-[var(--text-muted)]">按自然月统计</span>
             </div>
-            <div ref={monthlyRef} className="h-64 w-full" />
+            <div ref={monthlyRef} role="img" aria-label="月度消息量趋势" className="h-64 w-full" />
           </Card>
         </div>
 
@@ -679,13 +699,9 @@ function AnalyticsSubView({
                   className="flex items-center justify-between gap-2 text-xs"
                 >
                   <div className="flex min-w-0 items-center gap-2">
-                    <span className="w-5 font-mono-code text-[var(--text-muted)]">
-                      {idx + 1}.
-                    </span>
+                    <span className="w-5 font-mono-code text-[var(--text-muted)]">{idx + 1}.</span>
                     <SourceBadge source={s.source} compact />
-                    <span className="truncate font-medium">
-                      {maskName(s.title, demoMode)}
-                    </span>
+                    <span className="truncate font-medium">{maskName(s.title, demoMode)}</span>
                   </div>
                   <span className="shrink-0 font-mono-code text-[var(--text-secondary)]">
                     {formatCount(s.message_count)}
@@ -714,17 +730,18 @@ function AnalyticsSubView({
                 size="xs"
                 disabled={summarizing || demoMode}
                 onClick={async () => {
+                  const id = ++summaryRequest.current;
                   setSummarizing(true);
                   try {
                     const text = await api.summarizeAnalytics(
                       report,
                       session ? session.id : '全库范围'
                     );
-                    setAiSummary(text);
+                    if (id === summaryRequest.current) setAiSummary(text);
                   } catch (e) {
                     onToast(String(e));
                   } finally {
-                    setSummarizing(false);
+                    if (id === summaryRequest.current) setSummarizing(false);
                   }
                 }}
               >
@@ -814,7 +831,7 @@ function DiarySubView({
   }, [notebook.book.clips, clipFilter]);
 
   return (
-    <div className="flex h-full overflow-hidden">
+    <div className="diary-layout flex h-full overflow-hidden">
       {/* Left: Calendar + Clips */}
       <aside className="flex w-[300px] shrink-0 flex-col border-r border-[var(--divider)] bg-[var(--bg-sidebar)] overflow-y-auto p-4 space-y-5">
         <div>
