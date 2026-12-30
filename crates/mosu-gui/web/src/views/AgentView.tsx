@@ -41,7 +41,7 @@ import type {
   TaskRecord,
   Turn,
 } from '@/types/mosu';
-import { formatTokenBudget } from '@/views/SettingsView';
+import { formatTokenBudget } from '@/lib/models';
 import { api, onAgentStream } from '@/lib/ipc';
 import {
   formatDateKey,

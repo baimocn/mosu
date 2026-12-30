@@ -1,12 +1,12 @@
 @import "tailwindcss";
 @import "./design-tokens.css";
+@import "./workspace.css";
 
 * {
   box-sizing: border-box;
   border-color: var(--divider);
 }
 
-html,
 body,
 #root {
   height: 100%;

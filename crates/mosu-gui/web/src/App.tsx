@@ -38,6 +38,7 @@ import {
   onFreshnessChanged,
   onIndexReloaded,
   onLiveSyncStatus,
+  onConfigChanged,
   onNotebookChanged,
   onSessionsUpdated,
   onTrayMinimized,
@@ -119,12 +120,12 @@ export function App() {
   });
   const [splashVisible, setSplashVisible] = useState(!initialWindow.windowKind);
   const [splashExiting, setSplashExiting] = useState(false);
-  const [railCollapsed, setRailCollapsed] = useState<boolean>(() => {
+  const [preferRail, setRailCollapsed] = useState<boolean>(() => {
     try {
       const saved = window.localStorage.getItem('mosu.railCollapsed.v1');
       if (saved === '1') return true;
       if (saved === '0') return false;
-      return window.innerWidth < 1024;
+      return true;
     } catch {
       return false;
     }
@@ -132,11 +133,18 @@ export function App() {
 
   useEffect(() => {
     try {
-      window.localStorage.setItem('mosu.railCollapsed.v1', railCollapsed ? '1' : '0');
+      window.localStorage.setItem('mosu.railCollapsed.v1', preferRail ? '1' : '0');
     } catch {
       // ignore
     }
-  }, [railCollapsed]);
+  }, [preferRail]);
+  const [narrow, setNarrow] = useState(() => window.innerWidth < 1080);
+  useEffect(() => {
+    const resize = () => setNarrow(window.innerWidth < 1080);
+    window.addEventListener('resize', resize);
+    return () => window.removeEventListener('resize', resize);
+  }, []);
+  const railCollapsed = narrow || preferRail;
 
   // Navigation state (remember last active workspace tab across restarts)
   const [activeTab, setActiveTab] = useState<PrimaryWorkspace>(() => {
@@ -176,9 +184,7 @@ export function App() {
       : null
   );
   const [agentSeed, setAgentSeed] = useState<AgentSeedRequest | null>(
-    initialWindow.conversationId
-      ? { conversationId: initialWindow.conversationId, nonce: 1 }
-      : null
+    initialWindow.conversationId ? { conversationId: initialWindow.conversationId, nonce: 1 } : null
   );
 
   // Modals & detached media state
@@ -256,15 +262,15 @@ export function App() {
         setSplashVisible(false);
         return;
       }
-      // Guarantee a graceful minimum cadence (~520ms) so fast warm startups crossfade smoothly
+      // Hand over as soon as the first snapshot is usable.
       const elapsed = performance.now() - startedAt;
-      const holdMs = Math.max(140, 520 - elapsed);
+      const holdMs = Math.max(0, 120 - elapsed);
       window.setTimeout(() => {
         if (cancelled) return;
         setSplashExiting(true);
         window.setTimeout(() => {
           if (!cancelled) setSplashVisible(false);
-        }, 430);
+        }, 180);
       }, holdMs);
     });
 
@@ -299,6 +305,12 @@ export function App() {
   useEffect(() => {
     const unlisteners: (() => void)[] = [];
     onUiStateChanged((nextUi) => setUi(nextUi)).then((u) => unlisteners.push(u));
+    onConfigChanged(() => {
+      api
+        .getConfig()
+        .then(setConfig)
+        .catch((e) => showToast(String(e)));
+    }).then((u) => unlisteners.push(u));
     onNotebookChanged((nextNb) => setNotebook(nextNb)).then((u) => unlisteners.push(u));
     onTrayMinimized(({ first_time }) => {
       if (first_time) {
@@ -309,9 +321,7 @@ export function App() {
       api
         .getSourceFreshness()
         .then((freshness) => {
-          setBoot((prev) =>
-            prev ? { ...prev, snapshot: { ...prev.snapshot, freshness } } : prev
-          );
+          setBoot((prev) => (prev ? { ...prev, snapshot: { ...prev.snapshot, freshness } } : prev));
         })
         .catch(() => {});
     }).then((u) => unlisteners.push(u));
@@ -498,9 +508,7 @@ export function App() {
   if (initialWindow.windowKind === 'reminder') {
     return (
       <div className="h-screen w-screen overflow-hidden bg-[var(--bg-canvas)]">
-        {ui.privacy_locked && (
-          <PrivacyOverlay onUnlock={() => void api.togglePrivacyLock(false)} />
-        )}
+        {ui.privacy_locked && <PrivacyOverlay onUnlock={() => void api.togglePrivacyLock(false)} />}
         <ReminderPanel
           compact
           notebook={notebook}
@@ -514,9 +522,7 @@ export function App() {
   if (initialWindow.windowKind === 'media') {
     return (
       <div className="h-screen w-screen overflow-hidden">
-        {ui.privacy_locked && (
-          <PrivacyOverlay onUnlock={() => void api.togglePrivacyLock(false)} />
-        )}
+        {ui.privacy_locked && <PrivacyOverlay onUnlock={() => void api.togglePrivacyLock(false)} />}
         <MediaLightbox
           detached
           url={lightbox?.url ?? initialWindow.mediaUrl}
@@ -530,9 +536,7 @@ export function App() {
   if (initialWindow.windowKind === 'chat') {
     return (
       <div className="h-screen w-screen overflow-hidden">
-        {ui.privacy_locked && (
-          <PrivacyOverlay onUnlock={() => void api.togglePrivacyLock(false)} />
-        )}
+        {ui.privacy_locked && <PrivacyOverlay onUnlock={() => void api.togglePrivacyLock(false)} />}
         <ChatView
           detached
           sessions={boot.snapshot.sessions}
@@ -583,9 +587,7 @@ export function App() {
   if (initialWindow.windowKind === 'agent') {
     return (
       <div className="h-screen w-screen overflow-hidden">
-        {ui.privacy_locked && (
-          <PrivacyOverlay onUnlock={() => void api.togglePrivacyLock(false)} />
-        )}
+        {ui.privacy_locked && <PrivacyOverlay onUnlock={() => void api.togglePrivacyLock(false)} />}
         <AgentView
           detached
           sessions={boot.snapshot.sessions}
@@ -617,7 +619,7 @@ export function App() {
     {
       heading: '核心工作',
       items: [
-        { id: 'home', label: '总览书页', icon: <Home className="h-4 w-4 shrink-0" /> },
+        { id: 'home', label: '概览', icon: <Home className="h-4 w-4 shrink-0" /> },
         {
           id: 'chat',
           label: '聊天档案',
@@ -628,7 +630,7 @@ export function App() {
       ],
     },
     {
-      heading: '记忆沉淀',
+      heading: '工具',
       items: [
         { id: 'insights', label: '记忆洞察', icon: <BarChart3 className="h-4 w-4 shrink-0" /> },
         {
@@ -641,16 +643,16 @@ export function App() {
       ],
     },
     {
-      heading: '系统底座',
+      heading: '管理',
       items: [
-        { id: 'data', label: '数据同步', icon: <Database className="h-4 w-4 shrink-0" /> },
+        { id: 'data', label: '数据与附件', icon: <Database className="h-4 w-4 shrink-0" /> },
         { id: 'settings', label: '系统设置', icon: <Settings className="h-4 w-4 shrink-0" /> },
       ],
     },
   ];
 
   const workspaceTitles: Record<PrimaryWorkspace, string> = {
-    home: '总览书页',
+    home: '概览',
     chat: '聊天档案',
     agent: 'IM 管家',
     insights: '记忆洞察',
@@ -667,8 +669,8 @@ export function App() {
       {/* Left Collapsible Pine-Smoke Studio Sidebar (216px expanded / 64px collapsed) */}
       <nav
         aria-label="主工作区导航"
-        className={`flex shrink-0 flex-col py-3 text-[var(--text-on-rail)] transition-[width] duration-200 select-none ${
-          railCollapsed ? 'w-16 px-2' : 'w-[212px] px-3'
+        className={`workspace-nav flex shrink-0 flex-col py-3 text-[var(--text-on-rail)] transition-[width] duration-200 select-none ${
+          railCollapsed ? 'compact px-2' : 'w-48 px-3'
         }`}
       >
         {/* Brand Masthead + Collapse Button */}
@@ -680,8 +682,8 @@ export function App() {
           <button
             type="button"
             onClick={() => setActiveTab('home')}
-            title="墨溯 Mosu · 返回总览书页"
-            aria-label="墨溯 Mosu 返回总览书页"
+            title="墨溯 Mosu · 返回概览"
+            aria-label="墨溯 Mosu 返回概览"
             className="flex items-center gap-2.5 rounded-xl text-left transition-opacity hover:opacity-90 cursor-pointer"
           >
             <img
@@ -699,12 +701,14 @@ export function App() {
                     MOSU
                   </span>
                 </div>
-                <div className="text-[10px] text-[var(--text-on-rail-muted)]">个人记忆工作台</div>
+                <div className="text-[10px] text-[var(--text-on-rail-muted)]">消息与档案</div>
               </div>
             )}
           </button>
           <button
             type="button"
+            disabled={narrow}
+            hidden={narrow}
             onClick={() => setRailCollapsed((v) => !v)}
             title={railCollapsed ? '展开侧栏' : '收起侧栏'}
             aria-label={railCollapsed ? '展开侧栏' : '收起侧栏'}
@@ -739,7 +743,7 @@ export function App() {
         </button>
 
         {/* Grouped Navigation Items */}
-        <div className="flex-1 space-y-4 overflow-y-auto">
+        <div className="workspace-links min-h-0 flex-1 space-y-4 overflow-y-auto">
           {navGroups.map((group) => (
             <div key={group.heading} className="space-y-1">
               {!railCollapsed && (
@@ -754,7 +758,9 @@ export function App() {
                     key={item.id}
                     type="button"
                     aria-current={active ? 'page' : undefined}
-                    title={railCollapsed ? item.label : undefined}
+                    title={item.label}
+                    aria-label={item.label}
+                    data-workspace={item.id}
                     onClick={() => setActiveTab(item.id)}
                     className={`relative flex w-full items-center rounded-xl text-[13px] font-medium transition-colors duration-150 hover:bg-[var(--rail-hover)] cursor-pointer ${
                       railCollapsed
@@ -779,11 +785,25 @@ export function App() {
                         className="absolute left-0 top-2 bottom-2 w-[3px] rounded-r-full bg-[var(--rail-accent)]"
                       />
                     )}
-                    <span className="relative z-10 flex items-center gap-2.5 truncate">
+                    <span className="workspace-caption relative z-10 flex items-center gap-2.5 truncate">
                       <span style={{ color: active ? 'var(--rail-accent)' : 'inherit' }}>
                         {item.icon}
                       </span>
-                      {!railCollapsed && <span className="truncate">{item.label}</span>}
+                      <span className="truncate">
+                        {railCollapsed
+                          ? (
+                              {
+                                home: '概览',
+                                chat: '聊天',
+                                agent: '管家',
+                                insights: '洞察',
+                                companion: '分身',
+                                data: '数据',
+                                settings: '设置',
+                              } as const
+                            )[item.id]
+                          : item.label}
+                      </span>
                     </span>
                     {!railCollapsed && item.badge !== undefined && (
                       <span
@@ -861,9 +881,7 @@ export function App() {
                   </span>
                 )}
               </span>
-              {!railCollapsed && (
-                <RefreshCw className="h-3 w-3 shrink-0 opacity-60" />
-              )}
+              {!railCollapsed && <RefreshCw className="h-3 w-3 shrink-0 opacity-60" />}
             </button>
           )}
 
@@ -874,21 +892,21 @@ export function App() {
             }`}
           >
             <Shield className="h-3.5 w-3.5 shrink-0 text-[var(--rail-accent)]" />
-            {!railCollapsed && <span className="truncate">本地只读 · 零写回原始库</span>}
+            {!railCollapsed && <span className="truncate">本地档案 · 只读</span>}
           </div>
         </div>
       </nav>
 
       {/* Right Inset Floating Xuan-Paper Workspace Sheet */}
-      <div className="flex min-w-0 flex-1 py-2 pr-2">
-        <div className="mosu-floating-sheet flex min-w-0 flex-1 flex-col overflow-hidden rounded-2xl ring-1 ring-white/12">
+      <div className="workspace-sheet flex min-w-0 min-h-0 flex-1">
+        <div className="mosu-floating-sheet flex min-w-0 flex-1 flex-col overflow-hidden ">
           {/* Minimal Unified Top Bar blended into the floating canvas */}
           <header
-            className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-[var(--divider-subtle)] px-5 backdrop-blur-md"
+            className="workspace-header flex shrink-0 items-center justify-between gap-3 border-b px-5"
             style={{ backgroundColor: 'var(--surface-header)' }}
           >
             <div className="flex min-w-0 items-center gap-2.5">
-              <h1 className="font-serif-cjk truncate text-[17px] font-semibold tracking-tight text-[var(--text-primary)]">
+              <h1 className="font-serif-cjk truncate text-lg font-semibold tracking-tight text-[var(--text-primary)]">
                 {workspaceTitles[activeTab]}
               </h1>
               {ui.archive_error ? (
@@ -911,14 +929,15 @@ export function App() {
             <div className="flex items-center gap-1.5">
               <button
                 type="button"
+                aria-label="搜索聊天记录"
                 onClick={() => {
                   setSearchInitSession(null);
                   setSearchOpen(true);
                 }}
-                className="inline-flex h-8 items-center gap-2 rounded-full border border-[var(--divider)] bg-[var(--bg-card)] px-3 text-xs text-[var(--text-secondary)] transition-colors hover:border-[var(--accent-primary)] hover:text-[var(--text-primary)] cursor-pointer"
+                className="workspace-search inline-flex h-8 items-center gap-2 rounded-lg border border-[var(--divider)] bg-[var(--bg-card)] px-3 text-xs text-[var(--text-secondary)] transition-colors hover:border-[var(--accent-primary)] hover:text-[var(--text-primary)] cursor-pointer"
               >
                 <Search className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-                <span className="hidden sm:inline">检索全部记忆…</span>
+                <span className="hidden sm:inline">搜索聊天记录</span>
                 <kbd className="rounded-full bg-[var(--bg-card-elevated)] px-1.5 py-0.5 font-mono-code text-[10px] text-[var(--text-muted)]">
                   Ctrl F
                 </kbd>
@@ -943,11 +962,7 @@ export function App() {
                 title="切换明暗主题"
                 onClick={() => void api.setThemeMode(ui.theme === 'dark' ? 'light' : 'dark')}
               >
-                {ui.theme === 'dark' ? (
-                  <Sun className="h-4 w-4" />
-                ) : (
-                  <Moon className="h-4 w-4" />
-                )}
+                {ui.theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
               </Button>
 
               <button
@@ -971,190 +986,192 @@ export function App() {
 
           {/* Active Workspace Surface */}
           <main className="relative min-h-0 flex-1 overflow-hidden">
-          {activeTab === 'home' && (
-            <HomeView
-              snapshot={boot.snapshot}
-              ui={ui}
-              onNavigate={handleNavigate}
-              onOpenSearch={() => {
-                setSearchInitSession(null);
-                setSearchOpen(true);
-              }}
-              onOpenSession={(src, sid) => {
-                setActiveTab('chat');
-                setChatJump({ source: src, sessionId: sid, nonce: Date.now() });
-              }}
-              onJumpToMessage={handleJumpToMessage}
-              onClipMessage={handleClipMessage}
-              onToggleDemo={() => void api.setDemoMode(!ui.demo_mode)}
-            />
-          )}
+            {activeTab === 'home' && (
+              <HomeView
+                snapshot={boot.snapshot}
+                ui={ui}
+                onNavigate={handleNavigate}
+                onOpenSearch={() => {
+                  setSearchInitSession(null);
+                  setSearchOpen(true);
+                }}
+                onOpenSession={(src, sid) => {
+                  setActiveTab('chat');
+                  setChatJump({ source: src, sessionId: sid, nonce: Date.now() });
+                }}
+                onJumpToMessage={handleJumpToMessage}
+                onClipMessage={handleClipMessage}
+                onToggleDemo={() => void api.setDemoMode(!ui.demo_mode)}
+              />
+            )}
 
-          {activeTab === 'chat' && (
-            <ChatView
-              sessions={boot.snapshot.sessions}
-              demoMode={ui.demo_mode}
-              usingDemoFallback={ui.using_demo_fallback}
-              jumpTarget={chatJump}
-              defaultExportDir={defaultExportDir}
-              onOpenSearchInSession={(src, sid) => {
-                setSearchInitSession({ source: src, id: sid });
-                setSearchOpen(true);
-              }}
-              onAskAgentAboutSession={handleAskAgentAboutSession}
-              onClipMessage={handleClipMessage}
-              onOpenLightbox={(url, title, meta) => setLightbox({ url, title, meta })}
-              onDetachChat={(src, sid, mid) =>
-                void api.openDetachedWindow({
-                  kind: 'chat',
-                  source: src,
-                  session_id: sid,
-                  message_id: mid,
-                })
-              }
-              onExportSession={(src, sid, title) => {
-                setExportSession({ source: src, id: sid, title });
-                setDataSub('export');
-                setActiveTab('data');
-              }}
-              onToast={showToast}
-            />
-          )}
+            {activeTab === 'chat' && (
+              <ChatView
+                sessions={boot.snapshot.sessions}
+                demoMode={ui.demo_mode}
+                usingDemoFallback={ui.using_demo_fallback}
+                jumpTarget={chatJump}
+                defaultExportDir={defaultExportDir}
+                onOpenSearchInSession={(src, sid) => {
+                  setSearchInitSession({ source: src, id: sid });
+                  setSearchOpen(true);
+                }}
+                onAskAgentAboutSession={handleAskAgentAboutSession}
+                onClipMessage={handleClipMessage}
+                onOpenLightbox={(url, title, meta) => setLightbox({ url, title, meta })}
+                onDetachChat={(src, sid, mid) =>
+                  void api.openDetachedWindow({
+                    kind: 'chat',
+                    source: src,
+                    session_id: sid,
+                    message_id: mid,
+                  })
+                }
+                onExportSession={(src, sid, title) => {
+                  setExportSession({ source: src, id: sid, title });
+                  setDataSub('export');
+                  setActiveTab('data');
+                }}
+                onToast={showToast}
+              />
+            )}
 
-          {activeTab === 'agent' && (
-            <AgentView
-              sessions={boot.snapshot.sessions}
-              demoMode={ui.demo_mode}
-              defaultExportDir={defaultExportDir}
-              seedRequest={agentSeed}
-              config={config}
-              onConfigUpdated={(cfg, nextUi) => {
-                setConfig(cfg);
-                if (nextUi) setUi(nextUi);
-              }}
-              onOpenModelSettings={() => setActiveTab('settings')}
-              onJumpToMessage={handleJumpToMessage}
-              onAppendToDiary={async (text) => {
-                const today = new Date().toISOString().slice(0, 10);
-                const prev = notebook.book.notes[today] || '';
-                const next = await api.saveDiaryNote(
-                  today,
-                  prev.trim() ? `${prev}\n\n${text}` : text
-                );
-                setNotebook(next);
-                showToast(`已追加到 ${today} 日记`);
-              }}
-              onDetachAgent={(cid) =>
-                void api.openDetachedWindow({
-                  kind: 'agent',
-                  conversation_id: cid,
-                })
-              }
-              onToast={showToast}
-            />
-          )}
+            {activeTab === 'agent' && (
+              <AgentView
+                sessions={boot.snapshot.sessions}
+                demoMode={ui.demo_mode}
+                defaultExportDir={defaultExportDir}
+                seedRequest={agentSeed}
+                config={config}
+                onConfigUpdated={(cfg, nextUi) => {
+                  setConfig(cfg);
+                  if (nextUi) setUi(nextUi);
+                }}
+                onOpenModelSettings={() => setActiveTab('settings')}
+                onJumpToMessage={handleJumpToMessage}
+                onAppendToDiary={async (text) => {
+                  const today = new Date().toISOString().slice(0, 10);
+                  const prev = notebook.book.notes[today] || '';
+                  const next = await api.saveDiaryNote(
+                    today,
+                    prev.trim() ? `${prev}\n\n${text}` : text
+                  );
+                  setNotebook(next);
+                  showToast(`已追加到 ${today} 日记`);
+                }}
+                onDetachAgent={(cid) =>
+                  void api.openDetachedWindow({
+                    kind: 'agent',
+                    conversation_id: cid,
+                  })
+                }
+                onToast={showToast}
+              />
+            )}
 
-          {activeTab === 'insights' && (
-            <InsightsView
-              initialSubTab={insightsSub}
-              initialReport={boot.snapshot.report}
-              initialMoments={boot.snapshot.moments}
-              sessions={boot.snapshot.sessions}
-              notebook={notebook}
-              theme={ui.theme}
-              demoMode={ui.demo_mode}
-              onNotebookUpdated={setNotebook}
-              onJumpToMessage={handleJumpToMessage}
-              onOpenLightbox={(url, title, meta) => setLightbox({ url, title, meta })}
-              onAskAgentForDay={(date) => {
-                setActiveTab('agent');
-                setAgentSeed({
-                  title: `${date} 当日回顾`,
-                  scope: {
-                    start_at_ms: parseDateStartMs(date),
-                    end_at_ms: parseDateEndMs(date),
-                  },
-                  draft: `请梳理 ${date} 这一天的重要聊天线索与待办事项，按主题归类并附原文依据。`,
-                  nonce: Date.now(),
-                });
-              }}
-              onToast={showToast}
-            />
-          )}
+            {activeTab === 'insights' && (
+              <InsightsView
+                initialSubTab={insightsSub}
+                initialReport={boot.snapshot.report}
+                initialMoments={boot.snapshot.moments}
+                sessions={boot.snapshot.sessions}
+                notebook={notebook}
+                theme={ui.theme}
+                demoMode={ui.demo_mode}
+                onNotebookUpdated={setNotebook}
+                onJumpToMessage={handleJumpToMessage}
+                onOpenLightbox={(url, title, meta) => setLightbox({ url, title, meta })}
+                onAskAgentForDay={(date) => {
+                  setActiveTab('agent');
+                  setAgentSeed({
+                    title: `${date} 当日回顾`,
+                    scope: {
+                      start_at_ms: parseDateStartMs(date),
+                      end_at_ms: parseDateEndMs(date),
+                    },
+                    draft: `请梳理 ${date} 这一天的重要聊天线索与待办事项，按主题归类并附原文依据。`,
+                    nonce: Date.now(),
+                  });
+                }}
+                onToast={showToast}
+              />
+            )}
 
-          {activeTab === 'companion' && (
-            <CompanionView
-              initialSubTab={companionSub}
-              sessions={boot.snapshot.sessions}
-              notebook={notebook}
-              demoMode={ui.demo_mode}
-              onNotebookUpdated={setNotebook}
-              onOpenReminderWindow={() =>
-                void api.openDetachedWindow({ kind: 'reminder', title: '桌面小憩 · 提醒' })
-              }
-              onToast={showToast}
-            />
-          )}
+            {activeTab === 'companion' && (
+              <CompanionView
+                initialSubTab={companionSub}
+                sessions={boot.snapshot.sessions}
+                notebook={notebook}
+                demoMode={ui.demo_mode}
+                onNotebookUpdated={setNotebook}
+                onOpenReminderWindow={() =>
+                  void api.openDetachedWindow({ kind: 'reminder', title: '桌面小憩 · 提醒' })
+                }
+                onToast={showToast}
+              />
+            )}
 
-          {activeTab === 'data' && (
-            <DataView
-              initialSubTab={dataSub}
-              initialExportSession={exportSession}
-              freshness={boot.snapshot.freshness}
-              sessions={boot.snapshot.sessions}
-              config={config}
-              notebook={notebook}
-              demoMode={ui.demo_mode}
-              defaultExportDir={defaultExportDir}
-              onReloadSnapshot={async () => {
-                const refreshed = await api.reloadSnapshot();
-                setBoot(refreshed);
-                setUi(refreshed.ui);
-                setNotebook(refreshed.notebook);
-                setConfig(refreshed.config);
-              }}
-              onConfigUpdated={setConfig}
-              onNotebookUpdated={setNotebook}
-              onJumpToMessage={handleJumpToMessage}
-              onUseTemplateInAgent={(name, body) => {
-                setActiveTab('agent');
-                setAgentSeed({ title: name, draft: body, nonce: Date.now() });
-              }}
-              onToast={showToast}
-            />
-          )}
+            {activeTab === 'data' && (
+              <DataView
+                initialSubTab={dataSub}
+                initialExportSession={exportSession}
+                freshness={boot.snapshot.freshness}
+                sessions={boot.snapshot.sessions}
+                config={config}
+                notebook={notebook}
+                demoMode={ui.demo_mode}
+                defaultExportDir={defaultExportDir}
+                onReloadSnapshot={async () => {
+                  const refreshed = await api.reloadSnapshot();
+                  setBoot(refreshed);
+                  setUi(refreshed.ui);
+                  setNotebook(refreshed.notebook);
+                  setConfig(refreshed.config);
+                }}
+                onConfigUpdated={setConfig}
+                onNotebookUpdated={setNotebook}
+                onJumpToMessage={handleJumpToMessage}
+                onUseTemplateInAgent={(name, body) => {
+                  setActiveTab('agent');
+                  setAgentSeed({ title: name, draft: body, nonce: Date.now() });
+                }}
+                onToast={showToast}
+              />
+            )}
 
-          {activeTab === 'settings' && (
-            <SettingsView
-              ui={ui}
-              config={config}
-              onConfigUpdated={(cfg, nextUi) => {
-                setConfig(cfg);
-                if (nextUi) setUi(nextUi);
-              }}
-              onThemeChange={(theme) => void api.setThemeMode(theme)}
-              onDemoChange={(enabled) => void api.setDemoMode(enabled)}
-              onToggleLock={() => void api.togglePrivacyLock(true)}
-              onToast={showToast}
-            />
-          )}
-
-          {/* Global Toast */}
-          {toast && (
-            <div
-              className="fixed bottom-5 right-5 z-40 flex max-w-md items-center gap-2.5 rounded-xl border border-[var(--divider)] bg-[var(--bg-hero)] px-4 py-2.5 text-xs text-[var(--text-on-hero)]"
-              style={{ boxShadow: 'var(--shadow-popover)' }}
-            >
-              <span className="flex-1 break-words">{toast}</span>
-              <button
-                type="button"
-                onClick={() => setToast(null)}
-                className="opacity-70 hover:opacity-100 cursor-pointer"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
+            <div hidden={activeTab !== 'settings'} className="h-full">
+              <SettingsView
+                ui={ui}
+                config={config}
+                onConfigUpdated={(cfg, nextUi) => {
+                  setConfig(cfg);
+                  if (nextUi) setUi(nextUi);
+                }}
+                onThemeChange={(theme) => void api.setThemeMode(theme)}
+                onDemoChange={(enabled) => void api.setDemoMode(enabled)}
+                onToggleLock={() => void api.togglePrivacyLock(true)}
+                onToast={showToast}
+              />
             </div>
-          )}
+
+            {/* Global Toast */}
+            {toast && (
+              <div
+                role="status"
+                className="fixed top-16 left-1/2 -translate-x-1/2 pointer-events-none z-40 flex max-w-[min(28rem,90vw)] items-center gap-2.5 rounded-xl border border-[var(--divider)] bg-[var(--bg-hero)] px-4 py-2.5 text-xs text-[var(--text-on-hero)]"
+                style={{ boxShadow: 'var(--shadow-popover)' }}
+              >
+                <span className="flex-1 break-words">{toast}</span>
+                <button
+                  type="button"
+                  onClick={() => setToast(null)}
+                  aria-label="关闭提示"
+                  className="pointer-events-auto opacity-70 hover:opacity-100 cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )}
           </main>
         </div>
       </div>

@@ -1499,8 +1499,8 @@ pub async fn run_chat_export(
 }
 
 #[tauri::command]
-pub fn get_config() -> GuiConfig {
-    GuiConfig::load_from(backend::default_config_path()).unwrap_or_default()
+pub fn get_config() -> Result<GuiConfig, String> {
+    GuiConfig::load()
 }
 
 #[tauri::command]
@@ -1512,6 +1512,7 @@ pub fn save_config(
 ) -> Result<GlobalUiState, String> {
     config.save_to(backend::default_config_path())?;
     ctrl.notify_config_changed();
+    let _ = app.emit("mosu:config-changed", ());
     let updated = state.global_ui_state();
     windows::broadcast_ui_state(&app, &updated);
     Ok(updated)

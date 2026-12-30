@@ -192,7 +192,7 @@ function SyncSubView({
 
   const persistPaths = async () => {
     const next: GuiConfig = {
-      ...config,
+      ...await api.getConfig(),
       db_path: wxDir.trim() || null,
       key_hex: wxKey.trim() || null,
       img_key_hex: wxImgKey.trim() || null,
@@ -200,7 +200,7 @@ function SyncSubView({
       qqnt_key: qqKey.trim() || null,
     };
     await api.saveConfig(next);
-    onConfigUpdated(next);
+    onConfigUpdated(await api.getConfig());
   };
 
   return (

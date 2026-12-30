@@ -4,11 +4,12 @@
    ========================================================================== */
 
 :root {
+  --field-line: #839188;
   /* --- Surface & Paper Hierarchy (Arc/Craft Floating Sheet Architecture) --- */
-  --bg-shell: #0E1F1A;
-  --bg-canvas: #F6F3EC;
-  --bg-sidebar: #EFECE2;
-  --bg-rail: #0E1F1A;
+  --bg-shell: #122620;
+  --bg-canvas: #F5F2EA;
+  --bg-sidebar: #EDE9DE;
+  --bg-rail: #122620;
   --rail-hover: rgba(255, 255, 255, 0.07);
   --rail-selected: rgba(122, 219, 181, 0.14);
   --text-on-rail: #F4F1E8;
@@ -34,7 +35,7 @@
   /* --- Typography Ink Hierarchy (WCAG AA/AAA Verified) --- */
   --text-primary: #17221E;
   --text-secondary: #475A52;
-  --text-muted: #5F7068;
+  --text-muted: #53655C;
 
   /* --- Brand, Seal & Platform Identity (10% Accent) --- */
   --accent-primary: #176B52;
@@ -48,7 +49,7 @@
 
   /* --- Semantic Status --- */
   --status-ok: #176B52;
-  --status-warn: #9E5A0E;
+  --status-warn: #854907;
   --status-err: #B8383D;
 
   /* --- Borders & Dividers (Fluent 2 Stroke-first) --- */
@@ -110,14 +111,15 @@
 }
 
 .dark {
-  --bg-shell: #060B09;
-  --bg-canvas: #0E1613;
-  --bg-sidebar: #121D18;
-  --bg-rail: #060B09;
+  --field-line: #6F867C;
+  --bg-shell: #080E0C;
+  --bg-canvas: #0D1411;
+  --bg-sidebar: #121C18;
+  --bg-rail: #080E0C;
   --rail-hover: rgba(255, 255, 255, 0.06);
   --rail-selected: rgba(104, 214, 170, 0.14);
   --text-on-rail: #ECECE4;
-  --text-on-rail-muted: #7F9A8D;
+  --text-on-rail-muted: #A4B9AE;
   --rail-accent: #68D6AA;
 
   --bg-hero: #143227;
@@ -138,7 +140,7 @@
 
   --text-primary: #ECECE4;
   --text-secondary: #B8C7BE;
-  --text-muted: #8FA59A;
+  --text-muted: #A5B8AF;
 
   --accent-primary: #5FD0A4;
   --accent-action: #167A5A;

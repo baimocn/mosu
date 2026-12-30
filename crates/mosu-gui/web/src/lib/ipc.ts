@@ -177,12 +177,7 @@ export const api = {
     invoke<Conversation>('set_agent_conversation_archived', { conversationId, archived }),
   deleteAgentConversation: (conversationId: string) =>
     invoke<void>('delete_agent_conversation', { conversationId }),
-  sendAgentTurn: (
-    conversationId: string,
-    question: string,
-    scope: Scope,
-    scopeChanged: boolean
-  ) =>
+  sendAgentTurn: (conversationId: string, question: string, scope: Scope, scopeChanged: boolean) =>
     invoke<Turn>('send_agent_turn', {
       conversationId,
       question,
@@ -376,6 +371,13 @@ export const api = {
     }),
 
   // Settings & MCP
+  previewModelRoutes: (llm: import('@/types/mosu').GuiLlmConfig) =>
+    invoke<{
+      roles: { role: string; provider: string; model: string; error?: string | null }[];
+      context: number | null;
+      output: number | null;
+      error: string | null;
+    }>('preview_model_routes', { llm }),
   getConfig: () => invoke<GuiConfig>('get_config'),
   saveConfig: (config: GuiConfig) => invoke<GlobalUiState>('save_config', { config }),
   detectLlmModels: (baseUrl: string, apiKey: string, protocol: string) =>
@@ -397,6 +399,10 @@ export const api = {
 
 export function onUiStateChanged(cb: (ui: GlobalUiState) => void): Promise<UnlistenFn> {
   return listen<GlobalUiState>('mosu:state-changed', (ev) => cb(ev.payload));
+}
+
+export function onConfigChanged(cb: () => void): Promise<UnlistenFn> {
+  return listen('mosu:config-changed', cb);
 }
 
 export function onNotebookChanged(cb: (nb: NotebookLoadResult) => void): Promise<UnlistenFn> {
@@ -443,9 +449,7 @@ export interface BootstrapStageEvent {
   progress: number;
 }
 
-export function onBootstrapStage(
-  cb: (ev: BootstrapStageEvent) => void
-): Promise<UnlistenFn> {
+export function onBootstrapStage(cb: (ev: BootstrapStageEvent) => void): Promise<UnlistenFn> {
   return listen<BootstrapStageEvent>('mosu:bootstrap-stage', (ev) => cb(ev.payload));
 }
 
