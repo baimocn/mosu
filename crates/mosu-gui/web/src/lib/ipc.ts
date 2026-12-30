@@ -379,7 +379,8 @@ export const api = {
       error: string | null;
     }>('preview_model_routes', { llm }),
   getConfig: () => invoke<GuiConfig>('get_config'),
-  saveConfig: (config: GuiConfig) => invoke<GlobalUiState>('save_config', { config }),
+  saveConfig: (config: GuiConfig, expected: GuiConfig) =>
+    invoke<GlobalUiState>('save_config', { config, expected }),
   detectLlmModels: (baseUrl: string, apiKey: string, protocol: string) =>
     invoke<DetectedModel[]>('detect_llm_models', { baseUrl, apiKey, protocol }),
   getMcpInfo: () => invoke<McpInfoPayload>('get_mcp_info'),

@@ -60,10 +60,12 @@ pub fn run() {
                             let _ = window.hide();
                             let first_time = !cfg.tray_hint_shown;
                             if first_time {
-                                let mut updated = cfg;
+                                let mut updated = cfg.clone();
                                 updated.tray_hint_shown = true;
-                                let _ = updated
-                                    .save_to(mosu_desktop_core::backend::default_config_path());
+                                let _ = updated.save_checked_to(
+                                    &mosu_desktop_core::backend::default_config_path(),
+                                    &cfg,
+                                );
                             }
                             let _ = app.emit(
                                 "mosu:tray-minimized",

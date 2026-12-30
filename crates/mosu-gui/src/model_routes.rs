@@ -40,8 +40,8 @@ fn resolve(c: &GuiLlmConfig, role: &str) -> Result<Route, String> {
     let explicit = binding(role);
     let legacy_writer = role == "write_model"
         && explicit.is_none()
-        && c.providers.is_empty()
-        && nonempty(c.write_base_url.as_deref()).is_some();
+        && (nonempty(c.write_base_url.as_deref()).is_some()
+            || nonempty(c.write_api_key.as_deref()).is_some());
     let name = nonempty(raw.as_deref());
     if name.is_none()
         && explicit.is_none()
@@ -60,7 +60,21 @@ fn resolve(c: &GuiLlmConfig, role: &str) -> Result<Route, String> {
     let selected = explicit
         .or_else(|| binding("model"))
         .or_else(|| nonempty(c.active_provider_id.as_deref()));
-    let (base, key, protocol, provider, models) = if !c.providers.is_empty() || explicit.is_some() {
+    let main;
+    let (base, key, protocol, provider, models) = if legacy_writer {
+        main = resolve(c, "model")?;
+        let url = nonempty(c.write_base_url.as_deref()).unwrap_or(&main.base_url);
+        let key = nonempty(c.write_api_key.as_deref()).or_else(|| {
+            (url.trim_end_matches('/') == main.base_url).then_some(main.api_key.as_str())
+        });
+        (
+            url,
+            key.unwrap_or_default(),
+            main.protocol,
+            "独立成文服务",
+            &[][..],
+        )
+    } else if !c.providers.is_empty() || explicit.is_some() {
         let p = match selected {
             Some(id) => c.providers.iter().find(|p| p.id == id),
             None => c.providers.iter().find(|p| p.enabled),
@@ -75,20 +89,6 @@ fn resolve(c: &GuiLlmConfig, role: &str) -> Result<Route, String> {
             p.protocol,
             p.name.as_str(),
             p.models.as_slice(),
-        )
-    } else if legacy_writer {
-        let url = c.write_base_url.as_deref().unwrap_or_default();
-        let key = nonempty(c.write_api_key.as_deref()).or_else(|| {
-            (url.trim() == c.base_url.as_deref().unwrap_or_default().trim())
-                .then_some(c.api_key.as_deref())
-                .flatten()
-        });
-        (
-            url,
-            key.unwrap_or_default(),
-            c.protocol,
-            "独立成文服务",
-            &[][..],
         )
     } else {
         (
@@ -325,6 +325,22 @@ mod tests {
         cfg.write_model = Some("a".into());
         assert!(agent(&cfg).is_err());
     }
+    #[test]
+    fn independent_writer_key_inherits_only_the_primary_address() {
+        let mut cfg: GuiLlmConfig = serde_json::from_value(json!({
+           "model":"collect", "base_url":"http://localhost:9/v1/",
+           "api_key":"one","write_model":"edit","write_api_key":"two"
+        }))
+        .unwrap();
+        let routes = agent(&cfg).unwrap();
+        assert_eq!(routes.write.base_url, routes.collect.base_url);
+        assert_eq!(routes.write.api_key, "two");
+        assert_eq!(routes.collect.api_key, "one");
+        cfg.write_base_url = Some("http://localhost:10/v1".into());
+        cfg.write_api_key = None;
+        assert!(agent(&cfg).is_err());
+    }
+
     #[test]
     fn budget_and_protocol_limits_match_the_preview() {
         let mut cfg = sample();

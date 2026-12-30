@@ -43,8 +43,9 @@ export function SettingsView({
   const momentsDownloadMedia = config.moments_download_media ?? true;
   async function handleSave(patch: Partial<GuiConfig>) {
     try {
-      const next = { ...(await api.getConfig()), ...patch };
-      const state = await api.saveConfig(next);
+      const fresh = await api.getConfig();
+      const next = { ...fresh, ...patch };
+      const state = await api.saveConfig(next, fresh);
       onConfigUpdated(await api.getConfig(), state);
       onToast('设置已保存');
     } catch (e) {

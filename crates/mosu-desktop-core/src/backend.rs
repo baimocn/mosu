@@ -459,6 +459,25 @@ impl GuiConfig {
         Self::load_from(default_config_path())
     }
 
+    /// Serialize desktop writers across windows/processes and compare the original snapshot
+    /// before replacement. Use a stable sibling file since persist() replaces the inode.
+    pub fn save_checked_to(&self, path: &Path, expected: &Self) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败。{e}"))?;
+        }
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path.with_extension("json.lock"))
+            .map_err(|e| format!("打开配置锁失败。{e}"))?;
+        lock.lock().map_err(|e| format!("锁定配置失败。{e}"))?;
+        if &Self::load_from(path)? != expected {
+            return Err("其他窗口刚刚更新了配置。已保留当前修改，请核对后重试。".into());
+        }
+        self.save_to(path)
+    }
+
     /// Atomically writes configuration as pretty JSON to `path`.
     pub fn save_to(&self, path: impl AsRef<Path>) -> Result<(), String> {
         let path = path.as_ref();
@@ -2433,6 +2452,35 @@ fn expand_xdg_home_path(home: &Path, value: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_desktop_config_updates_cannot_restore_a_stale_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let old = GuiConfig::default();
+        let barrier = std::sync::Barrier::new(2);
+        let write = |value: &str| {
+            let mut next = old.clone();
+            next.llm = Some(GuiLlmConfig {
+                api_key: Some(value.into()),
+                ..Default::default()
+            });
+            barrier.wait();
+            next.save_checked_to(&path, &old)
+        };
+        std::thread::scope(|scope| {
+            let other = scope.spawn(|| write("first"));
+            let ours = write("second");
+            assert_ne!(ours.is_ok(), other.join().unwrap().is_ok());
+        });
+        let current = GuiConfig::load_from(&path).unwrap();
+        assert!(current.llm.is_some());
+        assert!(old.save_checked_to(&path, &old).is_err());
+        assert_eq!(GuiConfig::load_from(&path).unwrap(), current);
+        fs::write(&path, "invalid").unwrap();
+        assert!(old.save_checked_to(&path, &old).is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), "invalid");
+    }
 
     #[cfg(unix)]
     #[test]

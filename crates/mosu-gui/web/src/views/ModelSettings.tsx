@@ -209,7 +209,7 @@ export function ModelSettings({
       if (why && MODEL_ROLE_SLOTS.some(({ field }) => draft[field]?.trim())) throw new Error(why);
       if (draft.providers.some((p) => !p.name.trim())) throw new Error('服务商名称不能为空');
       const next = { ...fresh, llm: payload };
-      const ui = await api.saveConfig(next);
+      const ui = await api.saveConfig(next, fresh);
       const saved = await api.getConfig();
       setEdit(null);
       reset();

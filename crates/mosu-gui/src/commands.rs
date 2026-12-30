@@ -1509,8 +1509,9 @@ pub fn save_config(
     state: State<'_, AppRuntimeState>,
     ctrl: State<'_, LiveSyncController>,
     config: GuiConfig,
+    expected: GuiConfig,
 ) -> Result<GlobalUiState, String> {
-    config.save_to(backend::default_config_path())?;
+    config.save_checked_to(&backend::default_config_path(), &expected)?;
     ctrl.notify_config_changed();
     let _ = app.emit("mosu:config-changed", ());
     let updated = state.global_ui_state();

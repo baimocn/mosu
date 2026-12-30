@@ -204,18 +204,6 @@ export function modelDraft(raw?: GuiLlmConfig | null): ModelDraft {
       protocol: raw?.protocol || 'open_ai_chat',
       models: raw?.detected_models ?? [],
     });
-    if (raw?.write_base_url?.trim()) {
-      providers.push({
-        id: 'writer',
-        name: '成文服务',
-        base_url: raw.write_base_url,
-        api_key: raw.write_api_key || (legacy === raw.write_base_url ? raw.api_key || '' : ''),
-        protocol: raw.protocol || 'open_ai_chat',
-        enabled: true,
-        models: [],
-      });
-      roles.write_model = 'writer';
-    }
   }
   const primary =
     roles.model ||
@@ -223,6 +211,28 @@ export function modelDraft(raw?: GuiLlmConfig | null): ModelDraft {
     providers.find((p) => p.enabled)?.id ||
     providers[0].id;
   roles.model = primary;
+  // Older settings allowed a role to have a model but no provider ID.
+  // Freeze that role's original endpoint before a primary endpoint change.
+  const main = providers.find((p) => p.id === primary);
+  if (!roles.write_model && (raw?.write_base_url?.trim() || raw?.write_api_key?.trim())) {
+    const address = raw.write_base_url?.trim() || main?.base_url || '';
+    let id = 'writer';
+    while (providers.some((p) => p.id === id)) id += '-legacy';
+    const same = address.replace(/\/+$/, '') === main?.base_url.trim().replace(/\/+$/, '');
+    providers.push({
+      id,
+      name: '成文服务',
+      base_url: address,
+      api_key: raw.write_api_key?.trim() || (same ? (main?.api_key ?? '') : ''),
+      protocol: main?.protocol || raw.protocol || 'open_ai_chat',
+      enabled: true,
+      models: [],
+    });
+    roles.write_model = id;
+  }
+  for (const { field } of MODEL_ROLE_SLOTS.slice(1)) {
+    if (raw?.[field]?.trim() && !roles[field]) roles[field] = primary;
+  }
   return {
     ...raw,
     model: raw?.model || raw?.write_model,
@@ -242,8 +252,14 @@ export function serializeModels(d: ModelDraft): GuiLlmConfig {
   }));
   const main = providers.find((p) => p.id === d.role_providers.model);
   const writer = providers.find((p) => p.id === d.role_providers.write_model && p.id !== main?.id);
+  const modelIds = Object.fromEntries(
+    MODEL_ROLE_SLOTS.map(({ field }) => [field, d[field]?.trim() || null])
+  );
   return {
     ...d,
+    ...modelIds,
+    ...('baseUrl' in d ? { baseUrl: main?.base_url } : {}),
+    ...('apiKey' in d ? { apiKey: main?.api_key } : {}),
     providers,
     active_provider_id: main?.id,
     base_url: main?.base_url,
@@ -258,7 +274,7 @@ export function bindModel(
   d: ModelDraft,
   field: ModelRoleField,
   provider: string,
-  id: string,
+  id: string
 ): ModelDraft {
   const roles = { ...d.role_providers };
   if (provider) roles[field] = provider;

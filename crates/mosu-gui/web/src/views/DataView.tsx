@@ -191,15 +191,16 @@ function SyncSubView({
   }, [loadCacheStats]);
 
   const persistPaths = async () => {
+    const fresh = await api.getConfig();
     const next: GuiConfig = {
-      ...(await api.getConfig()),
+      ...fresh,
       db_path: wxDir.trim() || null,
       key_hex: wxKey.trim() || null,
       img_key_hex: wxImgKey.trim() || null,
       qqnt_db_path: qqPath.trim() || null,
       qqnt_key: qqKey.trim() || null,
     };
-    await api.saveConfig(next);
+    await api.saveConfig(next, fresh);
     onConfigUpdated(await api.getConfig());
   };
 

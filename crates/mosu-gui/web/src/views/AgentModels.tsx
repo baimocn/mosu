@@ -66,6 +66,10 @@ export function useAgentModels({
     setSaving(true);
     try {
       const fresh = await api.getConfig();
+      if (JSON.stringify(fresh.llm ?? null) !== JSON.stringify(config?.llm ?? null)) {
+        onConfigUpdated(fresh);
+        throw new Error('模型配置已更新，请重新选择。');
+      }
       const original = modelDraft(fresh.llm);
       let next = original;
       if ('modelKey' in change) {
@@ -73,10 +77,14 @@ export function useAgentModels({
         if (!item) return;
         next = bindModel(original, 'model', item.provider, item.id);
       } else next = { ...original, reasoning_effort: change.effort || null };
-      const llm = serializeModels(next);
+      // An effort change must not migrate or rewrite credentials.
+      const llm =
+        'effort' in change
+          ? { ...fresh.llm, reasoning_effort: next.reasoning_effort }
+          : serializeModels(next);
       const validation = await api.previewModelRoutes(llm);
       if (validation.error) throw new Error(validation.error);
-      const ui = await api.saveConfig({ ...fresh, llm });
+      const ui = await api.saveConfig({ ...fresh, llm }, fresh);
       onConfigUpdated(await api.getConfig(), ui);
       onToast('管家设置已保存，下次提问生效');
     } catch (e) {
