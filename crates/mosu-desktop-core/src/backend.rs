@@ -1442,17 +1442,16 @@ async fn run_agent_streaming(
         .context_window_tokens
         .filter(|&w| w >= 8_192)
         .unwrap_or_else(|| inferred_collect_ctx.min(inferred_write_ctx));
-    let effective_output_tokens = runtime
-        .max_output_tokens
-        .filter(|&m| m >= 1_024)
-        .unwrap_or_else(|| {
-            u32::try_from(inferred_collect_out.max(inferred_write_out))
-                .unwrap_or(16_384)
-                .clamp(4_096, 65_536)
-        });
-    let output_reserve = (effective_output_tokens as usize)
-        .min(effective_window / 4)
-        .max(4_096);
+    let effective_output_tokens =
+        runtime
+            .max_output_tokens
+            .filter(|&m| m > 0)
+            .unwrap_or_else(|| {
+                u32::try_from(inferred_collect_out.min(inferred_write_out))
+                    .unwrap_or(16_384)
+                    .clamp(4_096, 65_536)
+            });
+    let output_reserve = (effective_output_tokens as usize).min(effective_window / 4);
     let context_budget = ContextBudget {
         model_window_tokens: Some(effective_window),
         output_reserve_tokens: output_reserve,
@@ -1500,7 +1499,7 @@ async fn run_agent_streaming(
     let collect_llm = Arc::new(
         OpenAiAgentLlm::new(&base_url, &api_key, &collect)
             .with_protocol(protocol.ai_protocol())
-            .with_max_tokens(Some(effective_output_tokens))
+            .with_max_tokens(Some(output_reserve as u32))
             .with_reasoning_effort(runtime.reasoning_effort.clone()),
     );
     let mut engine =
@@ -1523,7 +1522,7 @@ async fn run_agent_streaming(
         engine = engine.with_write_llm(Arc::new(
             OpenAiAgentLlm::new(effective_write_url, effective_write_key, &write)
                 .with_protocol(write_protocol.ai_protocol())
-                .with_max_tokens(Some(effective_output_tokens))
+                .with_max_tokens(Some(output_reserve as u32))
                 .with_reasoning_effort(runtime.reasoning_effort.clone()),
         ));
         StageModelRouting::dual_stage(StageModelSpec::new(&collect), StageModelSpec::new(&write))

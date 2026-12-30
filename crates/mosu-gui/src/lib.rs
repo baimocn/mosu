@@ -6,6 +6,7 @@
 mod agent_session;
 pub mod commands;
 pub mod media_protocol;
+mod model_routes;
 pub mod state;
 pub mod sync_watcher;
 pub mod windows;
@@ -153,6 +154,7 @@ pub fn run() {
             commands::get_config,
             commands::save_config,
             commands::detect_llm_models,
+            model_routes::preview_model_routes,
             commands::get_mcp_info,
             commands::get_cache_storage_stats,
             commands::cleanup_stale_caches,

@@ -35,6 +35,7 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::agent_session::ActiveTurn;
+use crate::model_routes;
 use crate::state::{
     AppRuntimeState, GlobalUiState, ai_db_path, exports_dir, resolve_index_path, runs_dir,
 };
@@ -81,186 +82,6 @@ pub struct AgentWeChatStatusPayload {
     pub dir: String,
     pub status: Option<agent_wechat::Status>,
     pub message: Option<String>,
-}
-
-struct ResolvedLlm {
-    base_url: String,
-    api_key: String,
-    collect_model: String,
-    write_base_url: Option<String>,
-    write_api_key: Option<String>,
-    write_model: String,
-    write_protocol: ApiProtocol,
-    bot_model: String,
-    reply_model: String,
-    analytics_model: String,
-    clone_model: String,
-    protocol: ApiProtocol,
-    context_window_tokens: Option<usize>,
-    max_output_tokens: Option<u32>,
-    reasoning_effort: Option<String>,
-}
-
-fn load_llm_params() -> Result<ResolvedLlm, String> {
-    let cfg = GuiConfig::load_from(backend::default_config_path()).unwrap_or_default();
-    let llm = cfg
-        .llm
-        .ok_or_else(|| "请先在「系统设置 → 模型接入」配置模型端点与 API Key。".to_string())?;
-
-    let find_provider = |pid: &str| {
-        llm.providers
-            .iter()
-            .find(|p| p.id == pid && p.enabled && !p.base_url.trim().is_empty())
-    };
-    let active_provider = llm
-        .active_provider_id
-        .as_deref()
-        .and_then(find_provider)
-        .or_else(|| {
-            llm.providers
-                .iter()
-                .find(|p| p.enabled && !p.base_url.trim().is_empty())
-        });
-    let resolve_role_endpoint = |role: &str| -> (String, String, ApiProtocol) {
-        if let Some(pid) = llm.role_providers.get(role)
-            && let Some(p) = find_provider(pid)
-        {
-            return (
-                p.base_url.trim().to_string(),
-                p.api_key.trim().to_string(),
-                p.protocol,
-            );
-        }
-        if let Some(p) = active_provider {
-            return (
-                p.base_url.trim().to_string(),
-                p.api_key.trim().to_string(),
-                p.protocol,
-            );
-        }
-        (
-            llm.base_url.clone().unwrap_or_default().trim().to_string(),
-            llm.api_key.clone().unwrap_or_default().trim().to_string(),
-            llm.protocol,
-        )
-    };
-
-    let (base_url, api_key, protocol) = resolve_role_endpoint("model");
-    let default_model = llm.model.clone().unwrap_or_default().trim().to_string();
-    let write_model = llm
-        .write_model
-        .clone()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| default_model.clone());
-    let collect_model = if default_model.is_empty() {
-        write_model.clone()
-    } else {
-        default_model.clone()
-    };
-
-    let (write_base_url, write_api_key, write_protocol) = if let Some(pid) =
-        llm.role_providers.get("write_model")
-        && let Some(p) = find_provider(pid)
-    {
-        (
-            Some(p.base_url.trim().to_string()),
-            Some(p.api_key.trim().to_string()),
-            p.protocol,
-        )
-    } else {
-        (
-            llm.write_base_url
-                .clone()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty()),
-            llm.write_api_key
-                .clone()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty()),
-            protocol,
-        )
-    };
-
-    let bot_model = llm
-        .bot_model
-        .clone()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| collect_model.clone());
-    let reply_model = llm
-        .reply_model
-        .clone()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| write_model.clone());
-    let analytics_model = llm
-        .analytics_model
-        .clone()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| write_model.clone());
-    let clone_model = llm
-        .clone_model
-        .clone()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| bot_model.clone());
-
-    let lookup_detected = |model_id: &str| {
-        llm.providers
-            .iter()
-            .flat_map(|p| p.models.iter())
-            .chain(llm.detected_models.iter())
-            .find(|m| m.id == model_id)
-    };
-    let collect_meta = lookup_detected(&collect_model);
-    let write_meta = lookup_detected(&write_model);
-    let collect_ctx = collect_meta
-        .and_then(|m| m.context_window)
-        .unwrap_or_else(|| mosu_agent::infer_model_limits(&collect_model).0);
-    let write_ctx = write_meta
-        .and_then(|m| m.context_window)
-        .unwrap_or_else(|| mosu_agent::infer_model_limits(&write_model).0);
-    let context_window_tokens = llm
-        .context_window
-        .filter(|&v| v >= 8_192)
-        .or_else(|| Some(collect_ctx.min(write_ctx)));
-
-    let detected_out = collect_meta
-        .and_then(|m| m.max_output_tokens)
-        .into_iter()
-        .chain(write_meta.and_then(|m| m.max_output_tokens))
-        .max()
-        .and_then(|v| u32::try_from(v).ok())
-        .map(|v| v.clamp(4_096, 65_536));
-    let max_output_tokens = llm
-        .max_output_tokens
-        .filter(|&v| v >= 1_024)
-        .or(detected_out);
-    let reasoning_effort = llm
-        .reasoning_effort
-        .clone()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-
-    Ok(ResolvedLlm {
-        base_url,
-        api_key,
-        collect_model,
-        write_base_url,
-        write_api_key,
-        write_model,
-        write_protocol,
-        bot_model,
-        reply_model,
-        analytics_model,
-        clone_model,
-        protocol,
-        context_window_tokens,
-        max_output_tokens,
-        reasoning_effort,
-    })
 }
 
 fn parse_protocol(raw: &str) -> Option<ApiProtocol> {
@@ -529,7 +350,7 @@ pub async fn suggest_replies(
     if state.using_demo_fallback() {
         return Err("演示数据模式不支持调用外部模型生成回复建议，请先接入真实索引。".to_string());
     }
-    let llm = load_llm_params()?;
+    let llm = model_routes::for_role("reply_model")?;
     backend::suggest_replies_async(
         state.db_path(),
         session_id,
@@ -538,7 +359,7 @@ pub async fn suggest_replies(
         style,
         llm.base_url,
         llm.api_key,
-        llm.reply_model,
+        llm.model,
         llm.protocol,
     )
     .await
@@ -725,11 +546,7 @@ pub async fn send_agent_turn(
     if question.is_empty() {
         return Err("请输入想追问的问题。".to_string());
     }
-    let llm = load_llm_params()?;
-    if llm.base_url.is_empty() || llm.api_key.is_empty() || llm.collect_model.is_empty() {
-        return Err("请先在「系统设置 → 模型接入」配置端点、Key 和管家模型。".to_string());
-    }
-
+    let llm = model_routes::agent(&model_routes::config()?)?;
     let active =
         ActiveTurn::acquire(&ai_db_path()).map_err(|e| format!("保护执行轮次失败：{e}"))?;
     let store = open_ai_store()?;
@@ -781,10 +598,7 @@ pub async fn retry_agent_turn(
             "当前为内置示例数据，请先在「数据与工具」接入真实索引后再重试 IM 管家。".to_string(),
         );
     }
-    let llm = load_llm_params()?;
-    if llm.base_url.is_empty() || llm.api_key.is_empty() || llm.collect_model.is_empty() {
-        return Err("请先在「系统设置 → 模型接入」配置端点、Key 和管家模型。".to_string());
-    }
+    let llm = model_routes::agent(&model_routes::config()?)?;
     let active =
         ActiveTurn::acquire(&ai_db_path()).map_err(|e| format!("保护执行轮次失败：{e}"))?;
     let store = open_ai_store()?;
@@ -815,7 +629,7 @@ fn launch_agent_stream(
     app: AppHandle,
     state: &State<'_, AppRuntimeState>,
     request: AgentConversationRequest,
-    llm: ResolvedLlm,
+    llm: model_routes::AgentRoutes,
     active: ActiveTurn,
 ) {
     let cancel = CancellationHandle::new();
@@ -838,19 +652,14 @@ fn launch_agent_stream(
             db_path,
             rdir,
             aidb,
-            llm.base_url,
-            llm.api_key,
-            llm.collect_model,
-            llm.write_base_url,
-            llm.write_api_key,
-            llm.write_model,
-            llm.protocol,
-            backend::AgentLlmRuntimeOptions {
-                write_protocol: Some(llm.write_protocol),
-                context_window_tokens: llm.context_window_tokens,
-                max_output_tokens: llm.max_output_tokens,
-                reasoning_effort: llm.reasoning_effort,
-            },
+            llm.collect.base_url,
+            llm.collect.api_key,
+            llm.collect.model,
+            Some(llm.write.base_url),
+            Some(llm.write.api_key),
+            llm.write.model,
+            llm.collect.protocol,
+            llm.runtime,
             request,
             cancel,
             tx,
@@ -1006,11 +815,11 @@ pub async fn summarize_analytics(
     if state.demo_mode() {
         return Err("演示脱敏模式已阻止请求模型摘要。".to_string());
     }
-    let llm = load_llm_params()?;
+    let llm = model_routes::for_role("analytics_model")?;
     backend::summarize_analytics_async(
         llm.base_url,
         llm.api_key,
-        llm.analytics_model,
+        llm.model,
         llm.protocol,
         snapshot,
         scope_label,
@@ -1508,7 +1317,7 @@ pub async fn build_clone_profile(
     if state.using_demo_fallback() {
         return Err("请先接入真实聊天索引后再构建风格画像。".to_string());
     }
-    let llm = load_llm_params()?;
+    let llm = model_routes::for_role("clone_model")?;
     backend::build_clone_profile_async(
         state.db_path(),
         session_id,
@@ -1517,7 +1326,7 @@ pub async fn build_clone_profile(
         end_ts_ms,
         llm.base_url,
         llm.api_key,
-        llm.clone_model,
+        llm.model,
         llm.protocol,
     )
     .await
@@ -1534,11 +1343,11 @@ pub async fn chat_bot_sandbox(
     if state.demo_mode() {
         return Err("演示脱敏模式已阻止调用外部模型进行沙盒对话。".to_string());
     }
-    let llm = load_llm_params()?;
+    let llm = model_routes::for_role("bot_model")?;
     backend::chat_bot_live_async(
         llm.base_url,
         llm.api_key,
-        llm.bot_model,
+        llm.model,
         llm.protocol,
         persona_id,
         query,
@@ -1718,7 +1527,7 @@ pub async fn detect_llm_models(
     if state.demo_mode() {
         return Err("演示脱敏模式已阻止向外部模型端点发起探测请求。".to_string());
     }
-    let proto = parse_protocol(&protocol).unwrap_or(ApiProtocol::OpenAiChat);
+    let proto = parse_protocol(&protocol).ok_or("请先选择支持的模型协议")?;
     backend::detect_models_async(base_url, api_key, proto).await
 }
 
