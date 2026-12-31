@@ -161,6 +161,7 @@ pub fn run() {
             commands::get_cache_storage_stats,
             commands::cleanup_stale_caches,
             commands::run_system_diagnostics,
+            commands::wechat_sticker_cached,
             commands::load_session_media_gallery,
             commands::compute_duo_report,
             commands::export_duo_report_html,

@@ -479,7 +479,7 @@ pub struct MediaStore {
     thumbs: HashMap<String, PathBuf>,
     files: HashMap<String, PathBuf>,
     files_multi: HashMap<String, Vec<PathBuf>>,
-    emoticons: HashMap<String, PathBuf>,
+    emoticons: Mutex<HashMap<String, PathBuf>>,
     builtin_emoticons: HashMap<String, PathBuf>,
 }
 
@@ -551,6 +551,35 @@ impl MediaStore {
             }
         }
 
+        store.emoticons = Mutex::new(Self::scan_cache(user_dir, Some(&mut store)));
+
+        // Built-in WeChat emoji tiles, named like `100_礼物_.webp` and stored as
+        // V2 image containers. They are looked up by the `[礼物]` token in text.
+        let builtin_dir = user_dir.join("resource").join("emoticon_webp");
+        if builtin_dir.is_dir() {
+            walk_files(&builtin_dir, &mut |path| {
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                    return;
+                };
+                let Some((_id, rest)) = stem.split_once('_') else {
+                    return;
+                };
+                let name = rest.trim_end_matches('_').trim();
+                if !name.is_empty() {
+                    store
+                        .builtin_emoticons
+                        .entry(name.to_string())
+                        .or_insert_with(|| path.to_path_buf());
+                }
+            });
+        }
+
+        store
+    }
+
+    // A manual sticker retry should not walk the entire message attachment archive.
+    fn scan_cache(user_dir: &Path, mut images: Option<&mut Self>) -> HashMap<String, PathBuf> {
+        let mut emoticons = HashMap::new();
         let cache_dir = user_dir.join("cache");
         if cache_dir.is_dir() {
             walk_files(&cache_dir, &mut |path| {
@@ -566,11 +595,8 @@ impl MediaStore {
                 }
                 let md5 = stem.to_ascii_lowercase();
                 if is_emoticon_dir {
-                    store
-                        .emoticons
-                        .entry(md5)
-                        .or_insert_with(|| path.to_path_buf());
-                } else {
+                    emoticons.entry(md5).or_insert_with(|| path.to_path_buf());
+                } else if let Some(store) = images.as_deref_mut() {
                     let suffix = fname
                         .split_once('.')
                         .map(|(_, s)| s.split('_').next().unwrap_or("main").to_ascii_lowercase())
@@ -599,8 +625,7 @@ impl MediaStore {
                         return;
                     };
                     if is_hex32(stem) {
-                        store
-                            .emoticons
+                        emoticons
                             .entry(stem.to_ascii_lowercase())
                             .or_insert_with(|| path.to_path_buf());
                     }
@@ -608,28 +633,26 @@ impl MediaStore {
             }
         }
 
-        // Built-in WeChat emoji tiles, named like `100_礼物_.webp` and stored as
-        // V2 image containers. They are looked up by the `[礼物]` token in text.
-        let builtin_dir = user_dir.join("resource").join("emoticon_webp");
-        if builtin_dir.is_dir() {
-            walk_files(&builtin_dir, &mut |path| {
-                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-                    return;
-                };
-                let Some((_id, rest)) = stem.split_once('_') else {
-                    return;
-                };
-                let name = rest.trim_end_matches('_').trim();
-                if !name.is_empty() {
-                    store
-                        .builtin_emoticons
-                        .entry(name.to_string())
-                        .or_insert_with(|| path.to_path_buf());
-                }
-            });
-        }
+        emoticons
+    }
 
-        store
+    pub(crate) fn refresh_emoticons(&self, user_dir: &Path) {
+        let updated = Self::scan_cache(user_dir, None);
+        if let Ok(mut files) = self.emoticons.lock() {
+            *files = updated;
+        }
+    }
+
+    pub(crate) fn has_emoticon(&self, md5: &str) -> bool {
+        self.emoticon_path(md5).is_some_and(|path| path.is_file())
+    }
+
+    fn emoticon_path(&self, md5: &str) -> Option<PathBuf> {
+        self.emoticons
+            .lock()
+            .ok()?
+            .get(&md5.to_ascii_lowercase())
+            .cloned()
     }
 
     /// Resolves a built-in WeChat `[name]` emoji tile (`resource/emoticon_webp`).
@@ -685,20 +708,20 @@ impl MediaStore {
         md5: &str,
         emoticon_key: Option<&[u8; 16]>,
     ) -> Option<(Vec<u8>, &'static str, PathBuf)> {
-        let path = self.emoticons.get(&md5.to_ascii_lowercase())?;
-        let raw = fs::read(path).ok()?;
+        let path = self.emoticon_path(md5)?;
+        let raw = fs::read(&path).ok()?;
         let plain_ext = sniff_ext(&raw);
         if plain_ext != "bin" {
-            return Some((raw, plain_ext, path.clone()));
+            return Some((raw, plain_ext, path));
         }
         let key = emoticon_key?;
         let dec = decrypt_emoticon(&raw, key)?;
         let ext = sniff_ext(&dec);
         if ext != "bin" {
-            return Some((dec, ext, path.clone()));
+            return Some((dec, ext, path));
         }
         if let Some(png) = convert_wxgf_to_png(&dec) {
-            return Some((png, "png", path.clone()));
+            return Some((png, "png", path));
         }
         None
     }
@@ -866,6 +889,30 @@ mod tests {
     use ecb::Encryptor as EcbEncryptor;
 
     use super::*;
+
+    #[test]
+    fn sticker_retry_detects_late_download_and_distinguishes_unreadable_files() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("cache/month/Emoticon");
+        fs::create_dir_all(&dir).unwrap();
+        let id = "0123456789abcdef0123456789abcdef";
+        let file = dir.join(id);
+        let store = MediaStore::scan(root.path());
+        assert!(!store.has_emoticon(id));
+        fs::write(&file, b"not an image").unwrap();
+        store.refresh_emoticons(root.path());
+        assert!(store.has_emoticon(id));
+        assert!(store.get_emoticon(id, None).is_none());
+        fs::write(&file, b"GIF89a").unwrap();
+        assert_eq!(store.get_emoticon(id, None).unwrap().1, "gif");
+        fs::remove_file(&file).unwrap();
+        assert!(!store.has_emoticon(id));
+        let persist = root.path().join("business/emoticon/Persist");
+        fs::create_dir_all(&persist).unwrap();
+        fs::write(persist.join(format!("{id}.gif")), b"GIF89a").unwrap();
+        store.refresh_emoticons(root.path());
+        assert!(store.has_emoticon(&id.to_uppercase()));
+    }
 
     #[test]
     fn v0_roundtrip_jpeg_png_gif_webp() {

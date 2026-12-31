@@ -2965,6 +2965,14 @@ fn media_semaphore() -> &'static Arc<Semaphore> {
     SEMAPHORE.get_or_init(|| Arc::new(Semaphore::new(4)))
 }
 
+/// Check sticker availability in the same local index used by the media protocol.
+pub fn wechat_sticker_cached(md5: &str, refresh: bool) -> Result<bool, String> {
+    if md5.len() != 32 || !md5.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("无效的表情标识".into());
+    }
+    Ok(configured_wechat_source()?.has_cached_emoticon(md5, refresh))
+}
+
 /// Resolves a WeChat or QQ NT media reference (image / emoticon / voice / file)
 /// to raw bytes using the source that produced the message.
 pub async fn resolve_media_bytes_async(

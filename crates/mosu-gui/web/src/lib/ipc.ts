@@ -395,6 +395,8 @@ export const api = {
   cleanupStaleCaches: (includeAvatars = false) =>
     invoke<CacheCleanupReport>('cleanup_stale_caches', { includeAvatars }),
   runSystemDiagnostics: () => invoke<DiagnosticReport>('run_system_diagnostics'),
+  wechatStickerCached: (md5: string, refresh = false) =>
+    invoke<boolean>('wechat_sticker_cached', { md5, refresh }),
   loadSessionMediaGallery: (source: SourceKind, sessionId: string, limit = 240) =>
     invoke<MediaGalleryItem[]>('load_session_media_gallery', { source, sessionId, limit }),
   computeDuoReport: (source: SourceKind, sessionId: string, sessionTitle: string) =>

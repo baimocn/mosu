@@ -1604,6 +1604,20 @@ pub async fn run_system_diagnostics(
 }
 
 #[tauri::command]
+pub async fn wechat_sticker_cached(
+    state: State<'_, AppRuntimeState>,
+    md5: String,
+    refresh: bool,
+) -> Result<bool, String> {
+    if state.is_media_blocked() || state.using_demo_fallback() {
+        return Err("当前模式下无法检查本地表情".into());
+    }
+    tokio::task::spawn_blocking(move || backend::wechat_sticker_cached(&md5, refresh))
+        .await
+        .map_err(|_| "检查表情缓存失败".to_string())?
+}
+
+#[tauri::command]
 pub async fn load_session_media_gallery(
     state: State<'_, AppRuntimeState>,
     source: SourceKind,

@@ -1,6 +1,6 @@
 import { ChatExportForm } from '@/components/ChatExportForm';
 import { RoleInfo } from '@/components/ModelRoutes';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   ArrowDown,
@@ -20,6 +20,7 @@ import {
   Pin,
   Play,
   Search,
+  Smile,
   Sparkles,
   Volume2,
   X,
@@ -169,6 +170,8 @@ export function ChatView({
   const lastLiveKeyRef = useRef<string | null>(null);
   const sessionListRef = useRef<HTMLDivElement>(null);
   const msgListRef = useRef<HTMLDivElement>(null);
+  const messageContentRef = useRef<HTMLDivElement>(null);
+  const followLatest = useRef(true);
 
   const filteredSessions = useMemo(() => {
     const q = sessionSearch.trim().toLowerCase();
@@ -208,13 +211,9 @@ export function ChatView({
       try {
         const page = await api.loadSessionMessages(sessionId, source, 0, PAGE_SIZE, 'latest');
         if (gen !== reqGenRef.current) return;
+        followLatest.current = true;
         setMessages(page.messages);
         setTotalMessages(page.total);
-        requestAnimationFrame(() => {
-          if (msgListRef.current) {
-            msgListRef.current.scrollTop = msgListRef.current.scrollHeight;
-          }
-        });
       } catch (e) {
         if (gen === reqGenRef.current) onToast(`加载消息失败：${String(e)}`);
       } finally {
@@ -398,6 +397,7 @@ export function ChatView({
   const handleLoadOlder = async () => {
     if (!selected || loadingOlder || messages.length >= totalMessages) return;
     const gen = reqGenRef.current;
+    followLatest.current = false;
     setLoadingOlder(true);
     try {
       const page = await api.loadSessionMessages(
@@ -533,6 +533,22 @@ export function ChatView({
     estimateSize: () => 78,
     overscan: 10,
   });
+
+  // Sticker and image dimensions arrive after the initial virtual row estimates.
+  const canFollow = messages.length > 0 && !highlightMsgId && !loadingMsgs && !loadingOlder;
+  useLayoutEffect(() => {
+    const list = msgListRef.current;
+    const content = messageContentRef.current;
+    if (!canFollow || !list || !content) return;
+    const align = () => {
+      if (followLatest.current && list.clientHeight) list.scrollTop = list.scrollHeight;
+    };
+    const resize = new ResizeObserver(align);
+    resize.observe(content);
+    resize.observe(list);
+    align();
+    return () => resize.disconnect();
+  }, [canFollow, selected]);
 
   // Scroll highlighted message into view cleanly
   useEffect(() => {
@@ -877,6 +893,9 @@ export function ChatView({
               onScroll={(e) => {
                 const el = e.currentTarget;
                 const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+                if (!loadingMsgs && !loadingOlder && el.clientHeight) {
+                  followLatest.current = distFromBottom <= 32;
+                }
                 const isUp = distFromBottom > 240;
                 setScrolledUp(isUp);
                 if (!isUp && newMsgsWhileUp > 0) setNewMsgsWhileUp(0);
@@ -908,8 +927,9 @@ export function ChatView({
                 </div>
               ) : (
                 <div
+                  ref={messageContentRef}
                   style={{
-                    height: `${messageVirtualizer.getTotalSize()}px`,
+                    height: messageVirtualizer.getTotalSize(),
                     position: 'relative',
                   }}
                 >
@@ -1025,7 +1045,7 @@ export function ChatView({
                             )}
 
                             <div
-                              className={`message-stack flex max-w-[74%] flex-col ${
+                              className={`message-stack flex w-full max-w-[74%] flex-col ${
                                 msg.is_self ? 'items-end' : 'items-start'
                               }`}
                             >
@@ -1041,40 +1061,44 @@ export function ChatView({
                               )}
 
                               <div
-                                className={`relative px-3.5 py-2.5 text-[14px] leading-relaxed select-text ${bubbleRadiusClass} ${
-                                  isHighlighted ? 'msg-highlight-pulse' : ''
-                                }`}
-                                style={{
-                                  backgroundColor: msg.is_self
-                                    ? 'var(--bubble-self)'
-                                    : 'var(--bubble-other)',
-                                  color: msg.is_self
-                                    ? 'var(--bubble-self-text)'
-                                    : 'var(--bubble-other-text)',
-                                  border: msg.is_self
-                                    ? '1px solid color-mix(in srgb, var(--accent-primary) 20%, transparent)'
-                                    : '1px solid var(--divider-subtle)',
-                                  boxShadow: 'var(--shadow-subtle)',
-                                }}
+                                className={`relative flex w-full ${msg.is_self ? 'justify-end' : ''}`}
                               >
-                                <MessageBody
-                                  msg={msg}
-                                  demoMode={demoMode}
-                                  onOpenLightbox={onOpenLightbox}
-                                  onOpenExternal={async () => {
-                                    if (!msg.media) return;
-                                    try {
-                                      const opened = await api.openMediaExternal(
-                                        msg.source,
-                                        msg.media,
-                                        msg.media.local_path || msg.id
-                                      );
-                                      onToast(`已调用系统应用打开：${opened}`);
-                                    } catch (e) {
-                                      onToast(String(e));
-                                    }
+                                <div
+                                  className={`min-w-0 max-w-full px-3.5 py-2.5 text-[14px] leading-relaxed select-text ${bubbleRadiusClass} ${
+                                    isHighlighted ? 'msg-highlight-pulse' : ''
+                                  }`}
+                                  style={{
+                                    backgroundColor: msg.is_self
+                                      ? 'var(--bubble-self)'
+                                      : 'var(--bubble-other)',
+                                    color: msg.is_self
+                                      ? 'var(--bubble-self-text)'
+                                      : 'var(--bubble-other-text)',
+                                    border: msg.is_self
+                                      ? '1px solid color-mix(in srgb, var(--accent-primary) 20%, transparent)'
+                                      : '1px solid var(--divider-subtle)',
+                                    boxShadow: 'var(--shadow-subtle)',
                                   }}
-                                />
+                                >
+                                  <MessageBody
+                                    msg={msg}
+                                    demoMode={demoMode}
+                                    onOpenLightbox={onOpenLightbox}
+                                    onOpenExternal={async () => {
+                                      if (!msg.media) return;
+                                      try {
+                                        const opened = await api.openMediaExternal(
+                                          msg.source,
+                                          msg.media,
+                                          msg.media.local_path || msg.id
+                                        );
+                                        onToast(`已调用系统应用打开：${opened}`);
+                                      } catch (e) {
+                                        onToast(String(e));
+                                      }
+                                    }}
+                                  />
+                                </div>
 
                                 {/* Hover quick toolbar */}
                                 <div
@@ -1573,6 +1597,77 @@ function GalleryThumb({ url }: { url: string }) {
   );
 }
 
+function ChatSticker({
+  msg,
+  url,
+  onOpen,
+}: {
+  msg: ChatMessage;
+  url: string;
+  onOpen: (url: string, title: string, meta: string) => void;
+}) {
+  const [status, setStatus] = useState<'image' | 'checking' | 'missing' | 'failed'>('image');
+  const [attempt, setAttempt] = useState(0);
+  const src = attempt ? url + '&retry=' + attempt : url;
+  const cacheId =
+    msg.source === 'wechat' && msg.media?.kind === 'emoticon' && !msg.media.local_path
+      ? msg.media.md5
+      : null;
+
+  async function checkCache(retry: boolean) {
+    setStatus('checking');
+    if (cacheId) {
+      const cached = await api.wechatStickerCached(cacheId, retry).catch(() => null);
+      if (cached === false) {
+        setStatus('missing');
+        return;
+      }
+    }
+    if (retry) setAttempt((n) => n + 1);
+    setStatus(retry ? 'image' : 'failed');
+  }
+
+  if (status !== 'image') {
+    const missing = status === 'missing';
+    return (
+      <div className="flex flex-wrap items-center gap-1.5 text-xs text-[var(--text-secondary)]">
+        <Smile size={15} />
+        <span>{status === 'checking' ? '正在检查表情…' : missing ? '本机未找到表情' : '表情加载失败'}</span>
+        {status !== 'checking' && (
+          <Button variant="ghost" size="xs" onClick={() => void checkCache(true)}>
+            重试
+          </Button>
+        )}
+        {missing && <p className="w-full text-[var(--text-muted)]">可在微信打开原消息后重试</p>}
+      </div>
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      className="block max-w-full cursor-zoom-in rounded-lg"
+      aria-label="查看表情大图"
+      onClick={() =>
+        onOpen(
+          src,
+          '聊天表情',
+          (msg.is_self ? '我' : msg.sender_name) + ' · ' + formatDateTime(msg.timestamp_ms)
+        )
+      }
+    >
+      <img
+        src={src}
+        alt="聊天表情"
+        loading="lazy"
+        decoding="async"
+        className="block max-h-36 max-w-full w-32 object-contain"
+        onError={() => void checkCache(false)}
+      />
+    </button>
+  );
+}
+
 function MessageBody({
   msg,
   demoMode,
@@ -1585,6 +1680,23 @@ function MessageBody({
   onOpenExternal: () => void;
 }) {
   const [imgFailed, setImgFailed] = useState(false);
+
+  // Standalone stickers are media references, not inline [name] emoji tokens.
+  if (msg.kind === 'emoticon') {
+    if (demoMode) return <span>[表情]</span>;
+    const media = msg.media;
+    if (
+      media &&
+      (media.kind === 'emoticon' || media.kind === 'image' || media.kind === 'thumbnail') &&
+      (media.md5 || media.local_path)
+    ) {
+      const url = buildMediaUrl(msg.source, media);
+      return <ChatSticker key={url} msg={msg} url={url} onOpen={onOpenLightbox} />;
+    }
+    if (!msg.content || msg.content === '[表情]') {
+      return <span className="text-xs text-[var(--text-muted)]">表情缺少文件信息</span>;
+    }
+  }
 
   if (msg.kind === 'image' && msg.media && !demoMode) {
     const url = buildMediaUrl(msg.source, msg.media);
@@ -1691,7 +1803,7 @@ function RichTextWithEmojis({ text, demoMode }: { text: string; demoMode: boolea
     <div className="whitespace-pre-wrap break-words">
       {parts.map((part, idx) => {
         const match = /^\[([^\[\]\s]{1,8})\]$/.exec(part);
-        if (match && !demoMode) {
+        if (match && match[1] !== '表情' && !demoMode) {
           return <InlineWeChatEmoji key={idx} name={match[1]} fallback={part} />;
         }
         return <span key={idx}>{part}</span>;

@@ -808,6 +808,16 @@ impl WeChatDataSource {
         <Self as MediaResolver>::resolve_media(self, media)
     }
 
+    /// Check the local sticker index without exposing file paths to the UI.
+    #[must_use]
+    pub fn has_cached_emoticon(&self, md5: &str, refresh: bool) -> bool {
+        let store = self.media_store();
+        if refresh {
+            store.refresh_emoticons(&self.user_dir);
+        }
+        store.has_emoticon(md5)
+    }
+
     /// Resolves a built-in WeChat `[name]` emoji tile to decrypted image bytes.
     pub fn resolve_builtin_emoticon(&self, name: &str) -> Result<ResolvedMedia> {
         let store = self.media_store();
@@ -895,7 +905,9 @@ impl MediaResolver for WeChatDataSource {
                 }
             }
             MediaKind::Emoticon => {
-                if let Some(ref md5) = media.md5 {
+                if let Some(ref md5) = media.md5
+                    && store.has_emoticon(md5)
+                {
                     let ekey = self.emoticon_key();
                     if let Some((bytes, ext, path)) = store.get_emoticon(md5, ekey.as_ref()) {
                         return Ok(ResolvedMedia {
