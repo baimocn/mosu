@@ -230,6 +230,8 @@ pub struct GuiConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub llm: Option<GuiLlmConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub onebot: Option<GuiOneBotConfig>,
@@ -260,6 +262,7 @@ impl Default for GuiConfig {
             qqnt_db_path: None,
             qqnt_key: None,
             index_path: None,
+            export_dir: None,
             llm: None,
             onebot: None,
             dispatch_token: None,

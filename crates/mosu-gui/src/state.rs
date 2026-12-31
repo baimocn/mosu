@@ -245,7 +245,42 @@ pub fn runs_dir() -> PathBuf {
     backend::mosu_home().join("runs")
 }
 
-#[must_use]
-pub fn exports_dir() -> PathBuf {
-    backend::mosu_home().join("exports")
+/// An explicit destination applies only to this export. Never silently redirect
+/// private records to another folder when a configured path is invalid.
+pub fn exports_dir(requested: Option<String>) -> Result<PathBuf, String> {
+    let chosen = match requested {
+        Some(dir) => Some(dir),
+        None => backend::GuiConfig::load()?.export_dir,
+    };
+    match chosen {
+        Some(dir) => validate_export_dir(dir),
+        None => Ok(backend::mosu_home().join("exports")),
+    }
+}
+
+fn validate_export_dir(dir: String) -> Result<PathBuf, String> {
+    let path = PathBuf::from(dir);
+    if !path.is_absolute() {
+        return Err("请填写完整的导出路径，或点击「选择目录」。".into());
+    }
+    if path.is_file() {
+        return Err("导出路径指向了文件，请选择文件夹。".into());
+    }
+    Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn export_directory_accepts_unicode_and_rejects_relative_paths_and_files() {
+        let dir = std::env::temp_dir().join("导出 测试");
+        assert_eq!(exports_dir(Some(dir.display().to_string())).unwrap(), dir);
+        for invalid in ["", "   ", "relative/path", "~/folder"] {
+            assert!(exports_dir(Some(invalid.into())).is_err());
+        }
+        let file = std::env::current_exe().unwrap();
+        assert!(exports_dir(Some(file.display().to_string())).is_err());
+    }
 }

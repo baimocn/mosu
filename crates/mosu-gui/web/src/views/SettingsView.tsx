@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
-import { Lock, Moon, Power, Shield, Sun } from 'lucide-react';
+import { FolderOpen, Lock, Moon, Power, Shield, Sun } from 'lucide-react';
 import type { GlobalUiState, GuiConfig } from '@/types/mosu';
-import { api } from '@/lib/ipc';
+import { api, exportDirectory, pickDirectory } from '@/lib/ipc';
 import { maskPath } from '@/lib/demo';
 import { Button, Card, PillBadge } from '@/components/ui';
 import { ModelSettings } from './ModelSettings';
@@ -43,15 +43,33 @@ export function SettingsView({
   const autoSyncEnabled = config.auto_sync_enabled ?? true;
   const autoSyncInterval = config.auto_sync_interval_secs ?? 8;
   const momentsDownloadMedia = config.moments_download_media ?? true;
+  const [choosingDirectory, setChoosingDirectory] = useState(false);
+  const defaultDirectory = exportDirectory(config, ui.mosu_home);
   async function handleSave(patch: Partial<GuiConfig>) {
     try {
       const fresh = await api.getConfig();
+      if ('export_dir' in patch && fresh.export_dir !== config.export_dir) {
+        onConfigUpdated(fresh);
+        onToast('其他窗口已修改导出目录，请核对后重试。');
+        return;
+      }
       const next = { ...fresh, ...patch };
       const state = await api.saveConfig(next, fresh);
       onConfigUpdated(await api.getConfig(), state);
       onToast('设置已保存');
     } catch (e) {
       onToast(String(e));
+    }
+  }
+  async function chooseDirectory() {
+    setChoosingDirectory(true);
+    try {
+      const next = await pickDirectory('选择默认导出目录', defaultDirectory);
+      if (next && next !== defaultDirectory) await handleSave({ export_dir: next });
+    } catch (e) {
+      onToast('无法打开目录选择器，' + String(e));
+    } finally {
+      setChoosingDirectory(false);
     }
   }
   const modelPane = subTab !== 'appearance' && subTab !== 'storage';
@@ -231,6 +249,27 @@ export function SettingsView({
             {subTab === 'storage' && (
               <Card className="space-y-4 p-5 text-xs">
                 <h3 className="font-serif-cjk text-base font-semibold">本地数据与关于</h3>
+                <section className="space-y-2 border-b border-[var(--divider)] pb-4">
+                  <h4 className="text-sm font-medium">默认导出目录</h4>
+                  <p className="break-all font-mono-code">{maskPath(defaultDirectory, ui.demo_mode)}</p>
+                  <p className="text-[var(--text-muted)]">
+                    聊天记录、管家运行记录、报告、日记和朋友圈将默认导出到这里。导出聊天时可临时更换目录。
+                  </p>
+                  <div className="flex flex-wrap gap-2">
+                    <Button disabled={choosingDirectory} onClick={chooseDirectory}>
+                      <FolderOpen size={15} />选择目录
+                    </Button>
+                    {config.export_dir && (
+                      <Button
+                        variant="ghost"
+                        disabled={choosingDirectory}
+                        onClick={() => void handleSave({ export_dir: null })}
+                      >
+                        恢复默认目录
+                      </Button>
+                    )}
+                  </div>
+                </section>
                 <div className="space-y-2 rounded-xl bg-[var(--bg-card-elevated)] p-4">
                   <div className="flex justify-between gap-4">
                     <span className="text-[var(--text-muted)]">版本号</span>

@@ -1,3 +1,4 @@
+import { ChatExportForm } from '@/components/ChatExportForm';
 import { sourceFields, sourcePatch, type SourceAction } from '@/lib/sourceSettings';
 import { useCallback, useEffect, useState } from 'react';
 import {
@@ -57,7 +58,6 @@ import { AttachmentCopyDialog } from '@/components/AttachmentCopyDialog';
 
 export function DataView({
   initialSubTab = 'sync',
-  initialExportSession,
   freshness,
   sessions,
   config,
@@ -72,7 +72,6 @@ export function DataView({
   onToast,
 }: {
   initialSubTab?: 'sync' | 'attachments' | 'export' | 'mcp';
-  initialExportSession?: { source: SourceKind; id: string; title: string } | null;
   freshness: SourceFreshness[];
   sessions: Session[];
   config: GuiConfig;
@@ -134,10 +133,8 @@ export function DataView({
         {subTab === 'export' && (
           <ExportAndSqlSubView
             sessions={sessions}
-            initialSession={initialExportSession}
             demoMode={demoMode}
             defaultExportDir={defaultExportDir}
-            onToast={onToast}
           />
         )}
         {subTab === 'mcp' && (
@@ -993,28 +990,13 @@ function AttachmentsSubView({
 
 function ExportAndSqlSubView({
   sessions,
-  initialSession,
   demoMode,
   defaultExportDir,
-  onToast,
 }: {
   sessions: Session[];
-  initialSession?: { source: SourceKind; id: string; title: string } | null;
   demoMode: boolean;
   defaultExportDir: string;
-  onToast: (msg: string) => void;
 }) {
-  const [session, setSession] = useState<{ source: SourceKind; id: string } | null>(
-    initialSession ? { source: initialSession.source, id: initialSession.id } : null
-  );
-  const [format, setFormat] = useState<'html' | 'json' | 'csv' | 'txt'>('html');
-  const [startDate, setStartDate] = useState('');
-  const [endDate, setEndDate] = useState('');
-  const [outDir, setOutDir] = useState(defaultExportDir);
-  const [incremental, setIncremental] = useState(true);
-  const [anonymize, setAnonymize] = useState(demoMode);
-  const [exporting, setExporting] = useState(false);
-
   // Read-only SQL Sandbox
   const [sql, setSql] = useState(
     'SELECT source, COUNT(*) AS messages, MAX(timestamp_ms) AS newest_ms FROM unified_messages GROUP BY source'
@@ -1030,127 +1012,7 @@ function ExportAndSqlSubView({
           <Download className="h-4 w-4 text-[var(--accent-primary)]" />
           <h3 className="font-serif-cjk text-base font-semibold">聊天记录导出中心</h3>
         </div>
-        <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-          <div className="space-y-1.5 text-xs">
-            <label className="font-medium text-[var(--text-secondary)]">导出范围</label>
-            <SessionCombobox
-              sessions={sessions}
-              value={session}
-              onChange={setSession}
-              demoMode={demoMode}
-            />
-          </div>
-          <div className="space-y-1.5 text-xs">
-            <label className="font-medium text-[var(--text-secondary)]">文件格式</label>
-            <div className="flex gap-1.5">
-              {(['html', 'json', 'csv', 'txt'] as const).map((fmt) => (
-                <button
-                  key={fmt}
-                  type="button"
-                  onClick={() => setFormat(fmt)}
-                  className={`flex-1 rounded-lg border py-1.5 text-xs font-medium uppercase cursor-pointer ${
-                    format === fmt
-                      ? 'border-[var(--accent-primary)] bg-[var(--surface-selected)] text-[var(--text-primary)]'
-                      : 'border-[var(--divider)] text-[var(--text-secondary)]'
-                  }`}
-                >
-                  {fmt}
-                </button>
-              ))}
-            </div>
-          </div>
-          <div className="space-y-1.5 text-xs">
-            <label className="font-medium text-[var(--text-secondary)]">日期区间（可选）</label>
-            <div className="flex items-center gap-2">
-              <Input type="date" value={startDate} onChange={(e) => setStartDate(e.target.value)} />
-              <span className="text-[var(--text-muted)]">至</span>
-              <Input type="date" value={endDate} onChange={(e) => setEndDate(e.target.value)} />
-            </div>
-          </div>
-          <div className="space-y-1.5 text-xs">
-            <label className="font-medium text-[var(--text-secondary)]">导出目录</label>
-            <div className="flex gap-2">
-              <Input
-                value={demoMode ? maskPath(outDir, true) : outDir}
-                disabled={demoMode}
-                onChange={(e) => setOutDir(e.target.value)}
-                className="font-mono-code text-xs"
-              />
-              <Button
-                variant="secondary"
-                size="xs"
-                disabled={demoMode}
-                onClick={async () => {
-                  const p = await pickDirectory('选择导出目录');
-                  if (p) setOutDir(p);
-                }}
-              >
-                <FolderOpen className="h-3.5 w-3.5" />
-              </Button>
-            </div>
-          </div>
-        </div>
-        <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-          <div className="flex items-center gap-4 text-xs text-[var(--text-secondary)]">
-            <label className="flex items-center gap-1.5 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={incremental}
-                onChange={(e) => setIncremental(e.target.checked)}
-                className="accent-[var(--accent-action)]"
-              />
-              增量导出（自动跳过上次已导出消息）
-            </label>
-            <label className="flex items-center gap-1.5 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={anonymize || demoMode}
-                disabled={demoMode}
-                onChange={(e) => setAnonymize(e.target.checked)}
-                className="accent-[var(--accent-action)]"
-              />
-              导出文件自动脱敏
-            </label>
-          </div>
-          <Button
-            variant="primary"
-            size="sm"
-            disabled={exporting}
-            onClick={async () => {
-              setExporting(true);
-              try {
-                const name = session
-                  ? sessions.find((s) => s.id === session.id && s.source === session.source)
-                      ?.title || session.id
-                  : 'all-chats';
-                const rep = await api.runChatExport(
-                  {
-                    keyword: '',
-                    source: session?.source ?? null,
-                    session_id: session?.id ?? null,
-                    start_ts_ms: parseDateStartMs(startDate),
-                    end_ts_ms: parseDateEndMs(endDate),
-                    kinds: [],
-                    limit: 5000,
-                    offset: 0,
-                  },
-                  name,
-                  format,
-                  outDir,
-                  incremental,
-                  anonymize || demoMode
-                );
-                onToast(`导出完成：${rep.exported_count} 条消息写入 ${rep.out_path || outDir}`);
-              } catch (e) {
-                onToast(String(e));
-              } finally {
-                setExporting(false);
-              }
-            }}
-          >
-            {exporting ? '正在导出…' : `导出 ${format.toUpperCase()}`}
-          </Button>
-        </div>
+        <ChatExportForm sessions={sessions} demoMode={demoMode} defaultExportDir={defaultExportDir} />
       </Card>
 
       {/* Hardware-enforced Read-Only SQL Sandbox */}

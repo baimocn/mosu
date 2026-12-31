@@ -354,6 +354,7 @@ export interface GuiOneBotConfig {
 }
 
 export interface GuiConfig {
+  export_dir?: string | null;
   db_path?: string | null;
   key_hex?: string | null;
   passphrase?: string | null;

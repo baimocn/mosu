@@ -1,8 +1,10 @@
+import { ChatExportForm } from '@/components/ChatExportForm';
 import { RoleInfo } from '@/components/ModelRoutes';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   ArrowDown,
+  Download,
   PanelLeft,
   Bookmark,
   Calendar,
@@ -39,7 +41,7 @@ import {
   parseDateStartMs,
 } from '@/lib/format';
 import { maskContent, maskName } from '@/lib/demo';
-import { Button, Input, PillBadge, SourceBadge, SubTabs } from '@/components/ui';
+import { Button, DialogModal, Input, PillBadge, SourceBadge, SubTabs } from '@/components/ui';
 import { AttachmentCopyDialog } from '@/components/AttachmentCopyDialog';
 import { ContactAvatar } from '@/components/ContactAvatar';
 import { MediaLightbox, type LightboxMediaItem } from '@/components/MediaLightbox';
@@ -81,7 +83,6 @@ export function ChatView({
   onClipMessage,
   onOpenLightbox,
   onDetachChat,
-  onExportSession,
   onToast,
 }: {
   sessions: Session[];
@@ -101,7 +102,6 @@ export function ChatView({
   onClipMessage: (msg: ChatMessage) => void;
   onOpenLightbox: (url: string, title: string, meta: string) => void;
   onDetachChat?: (source: SourceKind, sessionId: string, messageId?: string) => void;
-  onExportSession?: (source: SourceKind, sessionId: string, title: string) => void;
   onToast: (msg: string) => void;
 }) {
   const initialPrefs = useMemo(loadChatPrefs, []);
@@ -133,6 +133,7 @@ export function ChatView({
   const [galleryItems, setGalleryItems] = useState<MediaGalleryItem[]>([]);
   const [loadingGallery, setLoadingGallery] = useState(false);
   const [galleryLightboxIdx, setGalleryLightboxIdx] = useState<number | null>(null);
+  const [exportSession, setExportSession] = useState<Session | null>(null);
   const [copyDialogOpen, setCopyDialogOpen] = useState(false);
 
   // Composer & Reply suggestions
@@ -798,6 +799,15 @@ export function ChatView({
                   多选
                 </Button>
                 <Button
+                  variant="ghost"
+                  size="xs"
+                  title="导出本会话记录"
+                  onClick={() => setExportSession(activeSession)}
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  导出
+                </Button>
+                <Button
                   variant={drawerOpen ? 'secondary' : 'ghost'}
                   size="xs"
                   onClick={() => setDrawerOpen((v) => !v)}
@@ -840,17 +850,13 @@ export function ChatView({
                     <Bookmark className="h-3.5 w-3.5" />
                     批量摘录
                   </Button>
-                  {onExportSession && (
-                    <Button
-                      variant="secondary"
-                      size="xs"
-                      onClick={() =>
-                        onExportSession(activeSession.source, activeSession.id, activeSession.title)
-                      }
-                    >
-                      导出本会话
-                    </Button>
-                  )}
+                  <Button
+                    variant="secondary"
+                    size="xs"
+                    onClick={() => setExportSession(activeSession)}
+                  >
+                    导出本会话
+                  </Button>
                   <Button
                     variant="ghost"
                     size="xs"
@@ -1310,18 +1316,14 @@ export function ChatView({
                     <Sparkles className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
                     限定本会话问 IM 管家
                   </Button>
-                  {onExportSession && (
-                    <Button
-                      variant="secondary"
-                      className="w-full justify-start"
-                      onClick={() =>
-                        onExportSession(activeSession.source, activeSession.id, activeSession.title)
-                      }
-                    >
-                      <FileText className="h-3.5 w-3.5" />
-                      导出本会话记录
-                    </Button>
-                  )}
+                  <Button
+                    variant="secondary"
+                    className="w-full justify-start"
+                    onClick={() => setExportSession(activeSession)}
+                  >
+                    <FileText className="h-3.5 w-3.5" />
+                    导出本会话记录
+                  </Button>
                 </div>
               </div>
             )}
@@ -1505,6 +1507,22 @@ export function ChatView({
             针对此条生成回复
           </button>
         </div>
+      )}
+
+      {exportSession && (
+        <DialogModal
+          open
+          title="导出本会话记录"
+          maxWidthClass="max-w-3xl"
+          onClose={() => setExportSession(null)}
+        >
+          <ChatExportForm
+            sessions={sessions}
+            fixedSession={exportSession}
+            demoMode={demoMode}
+            defaultExportDir={defaultExportDir}
+          />
+        </DialogModal>
       )}
 
       <AttachmentCopyDialog

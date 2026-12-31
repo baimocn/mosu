@@ -74,8 +74,13 @@ export function buildAvatarUrl(source: SourceKind, contactId: string): string {
   return `mosu-media://localhost/avatar?source=${encodeURIComponent(source)}&id=${encodeURIComponent(contactId)}`;
 }
 
-export async function pickDirectory(title = '选择目录'): Promise<string | null> {
-  const res = await openDialog({ directory: true, multiple: false, title });
+export function exportDirectory(config: GuiConfig, home: string): string {
+  const separator = home.includes('\\') ? '\\' : '/';
+  return config.export_dir ?? home.replace(/[\\/]+$/, '') + separator + 'exports';
+}
+
+export async function pickDirectory(title = '选择目录', defaultPath?: string): Promise<string | null> {
+  const res = await openDialog({ directory: true, multiple: false, title, defaultPath });
   return typeof res === 'string' ? res : null;
 }
 

@@ -700,7 +700,7 @@ pub fn export_agent_run_markdown(
         .load(&run_id)
         .map_err(|e| format!("读取运行记录失败：{e}"))?
         .ok_or_else(|| format!("找不到运行记录：{run_id}"))?;
-    let path = backend::export_run_markdown(&record, &exports_dir(), state.demo_mode())?;
+    let path = backend::export_run_markdown(&record, &exports_dir(None)?, state.demo_mode())?;
     Ok(path.display().to_string())
 }
 
@@ -834,10 +834,7 @@ pub fn export_annual_report(
     snapshot: AnalyticsSnapshot,
     out_dir: Option<String>,
 ) -> Result<String, String> {
-    let dir = out_dir
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(exports_dir);
+    let dir = exports_dir(out_dir)?;
     let path = backend::export_annual_report_html(&year, &snapshot, &dir, state.demo_mode())?;
     Ok(path.display().to_string())
 }
@@ -972,7 +969,7 @@ pub async fn export_moments_html_album(
 ) -> Result<String, String> {
     let demo_mode = state.demo_mode();
     let mosu_home = backend::mosu_home();
-    let out_dir = exports_dir();
+    let out_dir = exports_dir(None)?;
     if state.using_demo_fallback() {
         let sample = mosu_desktop_core::samples::build_sample_snapshot();
         let path = mosu_desktop_core::export_moments_html_album(
@@ -1040,7 +1037,7 @@ pub fn export_moments_markdown(
     state: State<'_, AppRuntimeState>,
     markdown: String,
 ) -> Result<String, String> {
-    let dir = exports_dir();
+    let dir = exports_dir(None)?;
     fs::create_dir_all(&dir).map_err(|e| format!("创建导出目录失败：{e}"))?;
     let ts = Local::now().format("%Y%m%d-%H%M%S");
     let path = dir.join(format!("moments-{ts}.md"));
@@ -1113,7 +1110,7 @@ pub fn export_diary_svg(
         note
     };
     let svg = poster::journal(&date, &content)?;
-    let dir = exports_dir();
+    let dir = exports_dir(None)?;
     fs::create_dir_all(&dir).map_err(|e| format!("创建导出目录失败：{e}"))?;
     let path = dir.join(format!("diary-{date}.svg"));
     fs::write(&path, svg).map_err(|e| format!("写入日记 SVG 失败：{e}"))?;
@@ -1131,7 +1128,7 @@ pub fn export_diary_markdown(
     } else {
         note
     };
-    let dir = exports_dir();
+    let dir = exports_dir(None)?;
     fs::create_dir_all(&dir).map_err(|e| format!("创建导出目录失败：{e}"))?;
     let path = dir.join(format!("diary-{date}.md"));
     fs::write(&path, format!("# {date} 墨溯日记\n\n{content}\n"))
@@ -1482,10 +1479,7 @@ pub async fn run_chat_export(
     incremental: bool,
     anonymize: bool,
 ) -> Result<ExportReport, String> {
-    let dir = out_dir
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(exports_dir);
+    let dir = exports_dir(out_dir)?;
     let job = ExportJob {
         archive: state.archive(),
         query,
@@ -1511,6 +1505,11 @@ pub fn save_config(
     config: GuiConfig,
     expected: GuiConfig,
 ) -> Result<GlobalUiState, String> {
+    if config.export_dir != expected.export_dir
+        && let Some(dir) = &config.export_dir
+    {
+        exports_dir(Some(dir.clone()))?;
+    }
     config.save_checked_to(&backend::default_config_path(), &expected)?;
     ctrl.notify_config_changed();
     let _ = app.emit("mosu:config-changed", ());
@@ -1647,10 +1646,7 @@ pub async fn export_duo_report_html(
     report: mosu_desktop_core::DuoInteractionReport,
     out_dir: Option<String>,
 ) -> Result<String, String> {
-    let dir = out_dir
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(exports_dir);
+    let dir = exports_dir(out_dir)?;
     tokio::task::spawn_blocking(move || mosu_desktop_core::export_duo_report_html(&report, &dir))
         .await
         .map_err(|e| format!("导出双人纪念页失败：{e}"))?

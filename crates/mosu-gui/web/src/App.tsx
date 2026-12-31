@@ -34,6 +34,7 @@ import type {
 } from '@/types/mosu';
 import {
   api,
+  exportDirectory,
   type BootstrapStageEvent,
   onBootstrapStage,
   onFreshnessChanged,
@@ -171,11 +172,6 @@ export function App() {
   );
   const [companionSub, setCompanionSub] = useState<'sandbox' | 'channels' | 'reminders'>('sandbox');
   const [dataSub, setDataSub] = useState<'sync' | 'attachments' | 'export' | 'mcp'>('sync');
-  const [exportSession, setExportSession] = useState<{
-    source: SourceKind;
-    id: string;
-    title: string;
-  } | null>(null);
 
   // Keep in-progress agent work alive while inspecting sources or editing settings.
   const [visitedAgent, setVisitedAgent] = useState(false);
@@ -547,7 +543,7 @@ export function App() {
     return <LaunchSplash stage={bootStage} exiting={false} />;
   }
 
-  const defaultExportDir = `${ui.mosu_home}/exports`;
+  const defaultExportDir = exportDirectory(config, ui.mosu_home);
 
   const notice =
     toast && !ui.privacy_locked ? (
@@ -1110,11 +1106,6 @@ export function App() {
                       message_id: mid,
                     })
                   }
-                  onExportSession={(src, sid, title) => {
-                    setExportSession({ source: src, id: sid, title });
-                    setDataSub('export');
-                    setActiveTab('data');
-                  }}
                   onToast={showToast}
                 />
               )}
@@ -1219,7 +1210,6 @@ export function App() {
               {activeTab === 'data' && (
                 <DataView
                   initialSubTab={dataSub}
-                  initialExportSession={exportSession}
                   freshness={boot.snapshot.freshness}
                   sessions={boot.snapshot.sessions}
                   config={config}
