@@ -8,6 +8,7 @@
     "build": "tsc -b && vite build",
     "preview": "vite preview",
     "test:models": "node --experimental-strip-types --test tests/model-settings.test.mjs",
+    "test:settings": "node --experimental-strip-types --test tests/model-settings.test.mjs tests/source-settings.test.mjs",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

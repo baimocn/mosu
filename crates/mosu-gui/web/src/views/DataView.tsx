@@ -1,3 +1,4 @@
+import { sourceFields, sourcePatch, type SourceAction } from '@/lib/sourceSettings';
 import { useCallback, useEffect, useState } from 'react';
 import {
   AlertCircle,
@@ -167,6 +168,8 @@ function SyncSubView({
   onConfigUpdated: (cfg: GuiConfig) => void;
   onToast: (msg: string) => void;
 }) {
+  const [base, setBase] = useState(() => sourceFields(config));
+  const [sourceWarning, warn] = useState('');
   const [wxDir, setWxDir] = useState(config.db_path || '');
   const [wxKey, setWxKey] = useState(config.key_hex || config.passphrase || '');
   const [wxImgKey, setWxImgKey] = useState(config.img_key_hex || '');
@@ -190,18 +193,40 @@ function SyncSubView({
     loadCacheStats();
   }, [loadCacheStats]);
 
-  const persistPaths = async () => {
-    const fresh = await api.getConfig();
-    const next: GuiConfig = {
-      ...fresh,
-      db_path: wxDir.trim() || null,
-      key_hex: wxKey.trim() || null,
-      img_key_hex: wxImgKey.trim() || null,
-      qqnt_db_path: qqPath.trim() || null,
-      qqnt_key: qqKey.trim() || null,
-    };
-    await api.saveConfig(next, fresh);
-    onConfigUpdated(await api.getConfig());
+  async function restorePaths() {
+    try {
+      const current = await api.getConfig();
+      setBase(sourceFields(current));
+      setWxDir(current.db_path || '');
+      setWxKey(current.key_hex || current.passphrase || '');
+      setWxImgKey(current.img_key_hex || '');
+      setQqPath(current.qqnt_db_path || '');
+      setQqKey(current.qqnt_key || '');
+      setQqInspect(null);
+      onConfigUpdated(current);
+      warn('');
+    } catch (e) {
+      warn(String(e));
+    }
+  }
+  const persistPaths = async (action: SourceAction) => {
+    try {
+      const fresh = await api.getConfig();
+      const patch = sourcePatch(action, base, fresh, {
+        db_path: wxDir,
+        key_hex: wxKey,
+        img_key_hex: wxImgKey,
+        qqnt_db_path: qqPath,
+        qqnt_key: qqKey,
+      });
+      await api.saveConfig({ ...fresh, ...patch }, fresh);
+      setBase((prev) => ({ ...prev, ...patch }));
+      onConfigUpdated(await api.getConfig());
+      warn('');
+    } catch (e) {
+      warn(String(e));
+      throw e;
+    }
   };
 
   return (
@@ -305,6 +330,14 @@ function SyncSubView({
         </div>
       </div>
 
+      {sourceWarning && !demoMode && (
+        <div className="flex flex-wrap items-center gap-3" role="alert">
+          <span className="text-[var(--status-err)]">{sourceWarning}</span>
+          <Button disabled={!!busy} onClick={() => void restorePaths()}>
+            放弃两端修改并载入最新配置
+          </Button>
+        </div>
+      )}
       {/* WeChat & QQ Forms */}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         <Card className="space-y-3 p-5">
@@ -362,7 +395,7 @@ function SyncSubView({
             onClick={async () => {
               setBusy('wx');
               try {
-                await persistPaths();
+                await persistPaths('wx');
                 const res = await api.syncWechatSource(wxDir, wxKey, wxImgKey);
                 await onReloadSnapshot();
                 onToast(`微信同步完成：写入 ${formatCount(res.stats.messages_upserted)} 条消息`);
@@ -446,7 +479,7 @@ function SyncSubView({
               onClick={async () => {
                 setBusy('qq');
                 try {
-                  await persistPaths();
+                  await persistPaths('qq');
                   const res = await api.syncQqntSource(qqPath, qqKey);
                   await onReloadSnapshot();
                   onToast(
@@ -484,7 +517,7 @@ function SyncSubView({
           onClick={async () => {
             setBusy('rebuild');
             try {
-              await persistPaths();
+              await persistPaths('rebuild');
               const rep = await api.rebuildIndex(wxDir, wxKey, wxImgKey, qqPath, qqKey);
               await onReloadSnapshot();
               loadCacheStats();
