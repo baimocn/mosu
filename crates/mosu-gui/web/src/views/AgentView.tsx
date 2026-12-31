@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {
@@ -192,7 +192,32 @@ export function AgentView({
   const [expandedTrace, setExpandedTrace] = useState<Record<string, boolean>>({});
   const [completedMeta, setCompletedMeta] = useState<Record<string, CompletedHarnessMeta>>({});
   const [nowTick, setNowTick] = useState(() => Date.now());
-  const messagesEndRef = useRef<HTMLDivElement>(null);
+  const threadRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
+  const followLatest = useRef(true);
+  const showLatest = useCallback(() => {
+    followLatest.current = true;
+    const thread = threadRef.current;
+    if (thread?.clientHeight) thread.scrollTop = thread.scrollHeight;
+  }, []);
+
+  // History arrives after selection. Keep the bottom pinned across late layout
+  // and streaming updates only while the reader hasn't scrolled up.
+  useLayoutEffect(() => {
+    const thread = threadRef.current;
+    const content = contentRef.current;
+    if (!thread || !content) return;
+    followLatest.current = true;
+    const resize = new ResizeObserver(() => {
+      if (followLatest.current) showLatest();
+    });
+    resize.observe(thread, { box: 'border-box' });
+    resize.observe(content, { box: 'border-box' });
+    return () => resize.disconnect();
+  }, [activeId, demoMode, showLatest]);
+  useLayoutEffect(() => {
+    if (followLatest.current && !loading) showLatest();
+  }, [activeId, loading, turns, showLatest]);
   const drafts = useRef(new Map<string, { text: string; timer: ReturnType<typeof setTimeout> }>());
   const pending = useRef(new Map<string, Promise<void>>());
   const persistDraft = useCallback(
@@ -645,6 +670,7 @@ export function AgentView({
       const turn = await api.sendAgentTurn(convId, q, scope, scopeDirty);
       if (activeRef.current === convId) {
         ++loaded.current;
+        showLatest();
         setLoading(false);
         setDraft('');
         setScopeDirty(false);
@@ -676,7 +702,6 @@ export function AgentView({
           traceSteps: [{ label: '正在检索本地只读证据…', atMs: now, status: 'running' }],
         },
       }));
-      requestAnimationFrame(() => messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' }));
     } catch (e) {
       if (activeRef.current === convId) {
         setDraft(q);
@@ -860,6 +885,7 @@ export function AgentView({
                   type="button"
                   onClick={() => {
                     setActiveId(conv.id);
+                    if (conv.id === activeId) showLatest();
                     setHistoryOpen(false);
                     setDrawerOpen(false);
                   }}
@@ -1094,8 +1120,16 @@ export function AgentView({
         )}
 
         {/* Turn Stream */}
-        <div className="agent-thread flex-1 overflow-y-auto px-6 py-6">
-          <div className="mx-auto max-w-3xl space-y-6">
+        <div
+          ref={threadRef}
+          className="agent-thread flex-1 overflow-y-auto px-6 py-6"
+          onScroll={({ currentTarget: el }) => {
+            if (el.clientHeight) {
+              followLatest.current = el.scrollHeight - el.clientHeight - el.scrollTop <= 32;
+            }
+          }}
+        >
+          <div ref={contentRef} className="mx-auto max-w-3xl space-y-6">
             {loading && <p role="status">正在载入会话…</p>}
             {!loading && turns.length === 0 && (
               <div className="agent-start">
@@ -1510,7 +1544,6 @@ export function AgentView({
                 </div>
               );
             })}
-            <div ref={messagesEndRef} />
           </div>
         </div>
 
