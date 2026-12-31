@@ -1,6 +1,6 @@
 # 墨溯 Mosu 开发交接
 
-> **2026-12-31 本机开发进度**　接续这轮工作请留在 `codex/mosu-workbench`，先看[工作台与模型验收记录](docs/verification/2026-12-31-ui-workbench.md)。当前界面使用 Tauri 2 与 React，先构建前端再构建桌面程序。日用安装停在两个 P0 修复后的 `f2ae2c2`，新工作台已在隔离环境验证。下文保留 12 月 29 日的 alpha.7 发布交接，涉及 Iced、启动方式和安装版本的描述仅适用于当时。
+> **2026-12-31 本机开发进度**　接续这轮工作请留在 `codex/mosu-workbench`，先看[工作台与模型验收记录](docs/verification/2026-12-31-ui-workbench.md)。当前界面使用 Tauri 2 与 React，先构建前端再构建桌面程序。本机已安装 `da15c08`，包括历史会话底部定位和导出目录设置。安装时保留了正在运行的旧窗口，完全退出再启动即可生效。下文保留 12 月 29 日的 alpha.7 发布交接，涉及 Iced、启动方式和安装版本的描述仅适用于当时。
 
 更新于 2026-12-29 · [baimocn/mosu](https://github.com/baimocn/mosu) · `main` · `v2.0.0-alpha.7` 预发布版
 
