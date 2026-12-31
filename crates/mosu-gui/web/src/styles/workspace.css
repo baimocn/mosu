@@ -1046,3 +1046,13 @@ button:disabled {
     flex-wrap: wrap;
   }
 }
+.role-info {
+  color: var(--text-secondary);
+  font-size: 0.75rem;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+  margin-block: var(--space-2);
+}
+.role-info[data-problem='true'] {
+  color: var(--status-warn);
+}

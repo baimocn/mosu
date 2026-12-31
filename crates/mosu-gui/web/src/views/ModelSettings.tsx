@@ -46,6 +46,7 @@ const titles = {
 };
 
 export function ModelSettings({
+  visible,
   page,
   onPage,
   config,
@@ -53,6 +54,7 @@ export function ModelSettings({
   onUpdated,
   onToast,
 }: {
+  visible: boolean;
   page: Page;
   onPage: (page: Page) => void;
   config: GuiConfig;
@@ -91,8 +93,9 @@ export function ModelSettings({
     reset();
   }, [page, active.id, demo]);
   useEffect(() => {
+    if (!visible) setExpose(false);
     setPreview(null);
-    if (demo) return;
+    if (demo || !visible) return;
     let stale = false;
     const id = setTimeout(() => {
       api
@@ -108,7 +111,7 @@ export function ModelSettings({
       stale = true;
       clearTimeout(id);
     };
-  }, [payload, demo]);
+  }, [payload, demo, visible]);
   const update = (next: ModelDraft) => {
     if (!edit) original.current = JSON.stringify(config.llm ?? null);
     fail('');

@@ -17,6 +17,7 @@ type Section = (typeof sections)[number][0];
 export function SettingsView({
   ui,
   config,
+  visible,
   showModels,
   onConfigUpdated,
   onThemeChange,
@@ -24,6 +25,7 @@ export function SettingsView({
   onToggleLock,
   onToast,
 }: {
+  visible: boolean;
   showModels?: number;
   ui: GlobalUiState;
   config: GuiConfig;
@@ -70,6 +72,7 @@ export function SettingsView({
       </nav>
       <div className="min-h-0 min-w-0 flex-1" hidden={!modelPane}>
         <ModelSettings
+          visible={visible && modelPane}
           page={modelPane ? subTab : 'connect'}
           onPage={setSubTab}
           config={config}

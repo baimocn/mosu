@@ -1,3 +1,4 @@
+import { RoleInfo } from '@/components/ModelRoutes';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
@@ -1404,6 +1405,7 @@ export function ChatView({
 
             {drawerTab === 'replies' && (
               <div className="space-y-3">
+                <RoleInfo field="reply_model" />
                 <div className="flex flex-wrap gap-1">
                   {['自然', '简短', '正式', '温暖', '像我'].map((st) => (
                     <button

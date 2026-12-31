@@ -1,3 +1,4 @@
+import { ModelRoutes } from '@/components/ModelRoutes';
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import { motion } from 'motion/react';
 import { SPRING_SNAPPY } from '@/components/motion-kit/motion-primitives/springs';
@@ -593,24 +594,27 @@ export function App() {
       <div className="h-screen w-screen overflow-hidden">
         {notice}
         {ui.privacy_locked && <PrivacyOverlay onUnlock={() => void api.togglePrivacyLock(false)} />}
-        <ChatView
-          drafts={chatDrafts}
-          onDraftsChange={setChatDrafts}
-          detached
-          sessions={boot.snapshot.sessions}
-          demoMode={ui.demo_mode}
-          usingDemoFallback={ui.using_demo_fallback}
-          jumpTarget={chatJump}
-          defaultExportDir={defaultExportDir}
-          onOpenSearchInSession={(src, sid) => {
-            setSearchInitSession({ source: src, id: sid });
-            setSearchOpen(true);
-          }}
-          onAskAgentAboutSession={handleAskAgentAboutSession}
-          onClipMessage={handleClipMessage}
-          onOpenLightbox={(url, title, meta) => setLightbox({ url, title, meta })}
-          onToast={showToast}
-        />
+        <ModelRoutes llm={config.llm} hidden={ui.demo_mode}>
+          {' '}
+          <ChatView
+            drafts={chatDrafts}
+            onDraftsChange={setChatDrafts}
+            detached
+            sessions={boot.snapshot.sessions}
+            demoMode={ui.demo_mode}
+            usingDemoFallback={ui.using_demo_fallback}
+            jumpTarget={chatJump}
+            defaultExportDir={defaultExportDir}
+            onOpenSearchInSession={(src, sid) => {
+              setSearchInitSession({ source: src, id: sid });
+              setSearchOpen(true);
+            }}
+            onAskAgentAboutSession={handleAskAgentAboutSession}
+            onClipMessage={handleClipMessage}
+            onOpenLightbox={(url, title, meta) => setLightbox({ url, title, meta })}
+            onToast={showToast}
+          />
+        </ModelRoutes>
         <SearchModal
           open={searchOpen}
           onClose={() => setSearchOpen(false)}
@@ -645,27 +649,30 @@ export function App() {
       <div className="h-screen w-screen overflow-hidden">
         {notice}
         {ui.privacy_locked && <PrivacyOverlay onUnlock={() => void api.togglePrivacyLock(false)} />}
-        <AgentView
-          detached
-          sessions={boot.snapshot.sessions}
-          demoMode={ui.demo_mode}
-          defaultExportDir={defaultExportDir}
-          seedRequest={agentSeed}
-          config={config}
-          sample={ui.using_demo_fallback}
-          onConfigUpdated={(cfg, state) => {
-            setConfig(cfg);
-            if (state) setUi(state);
-          }}
-          onOpenModelSettings={() =>
-            void api.openDetachedWindow({ kind: 'settings' }).catch((e) => showToast(String(e)))
-          }
-          onOpenData={() =>
-            void api.openDetachedWindow({ kind: 'data' }).catch((e) => showToast(String(e)))
-          }
-          onJumpToMessage={handleJumpToMessage}
-          onToast={showToast}
-        />
+        <ModelRoutes llm={config.llm} hidden={ui.demo_mode}>
+          {' '}
+          <AgentView
+            detached
+            sessions={boot.snapshot.sessions}
+            demoMode={ui.demo_mode}
+            defaultExportDir={defaultExportDir}
+            seedRequest={agentSeed}
+            config={config}
+            sample={ui.using_demo_fallback}
+            onConfigUpdated={(cfg, state) => {
+              setConfig(cfg);
+              if (state) setUi(state);
+            }}
+            onOpenModelSettings={() =>
+              void api.openDetachedWindow({ kind: 'settings' }).catch((e) => showToast(String(e)))
+            }
+            onOpenData={() =>
+              void api.openDetachedWindow({ kind: 'data' }).catch((e) => showToast(String(e)))
+            }
+            onJumpToMessage={handleJumpToMessage}
+            onToast={showToast}
+          />
+        </ModelRoutes>
       </div>
     );
   }
@@ -1058,202 +1065,205 @@ export function App() {
           </header>
 
           {/* Active Workspace Surface */}
-          <main className="relative min-h-0 flex-1 overflow-hidden">
-            {activeTab === 'home' && (
-              <HomeView
-                snapshot={boot.snapshot}
-                ui={ui}
-                onNavigate={handleNavigate}
-                onOpenSearch={() => {
-                  setSearchInitSession(null);
-                  setSearchOpen(true);
-                }}
-                onOpenSession={(src, sid) => {
-                  setActiveTab('chat');
-                  setChatJump({ source: src, sessionId: sid, nonce: Date.now() });
-                }}
-                onJumpToMessage={handleJumpToMessage}
-                onClipMessage={handleClipMessage}
-                onToggleDemo={() => void api.setDemoMode(!ui.demo_mode)}
-              />
-            )}
-
-            {activeTab === 'chat' && (
-              <ChatView
-                drafts={chatDrafts}
-                onDraftsChange={setChatDrafts}
-                sessions={boot.snapshot.sessions}
-                demoMode={ui.demo_mode}
-                usingDemoFallback={ui.using_demo_fallback}
-                jumpTarget={chatJump}
-                defaultExportDir={defaultExportDir}
-                onOpenSearchInSession={(src, sid) => {
-                  setSearchInitSession({ source: src, id: sid });
-                  setSearchOpen(true);
-                }}
-                onAskAgentAboutSession={handleAskAgentAboutSession}
-                onClipMessage={handleClipMessage}
-                onOpenLightbox={(url, title, meta) => setLightbox({ url, title, meta })}
-                onDetachChat={(src, sid, mid) =>
-                  void api.openDetachedWindow({
-                    kind: 'chat',
-                    source: src,
-                    session_id: sid,
-                    message_id: mid,
-                  })
-                }
-                onExportSession={(src, sid, title) => {
-                  setExportSession({ source: src, id: sid, title });
-                  setDataSub('export');
-                  setActiveTab('data');
-                }}
-                onToast={showToast}
-              />
-            )}
-
-            {(activeTab === 'agent' || visitedAgent) && (
-              <div className="h-full" hidden={activeTab !== 'agent'}>
-                <AgentView
-                  sample={ui.using_demo_fallback}
-                  onOpenData={() => {
-                    setReturnToAgent(true);
-                    setDataSub('sync');
-                    setActiveTab('data');
+          <ModelRoutes llm={config.llm} hidden={ui.demo_mode}>
+            <main className="relative min-h-0 flex-1 overflow-hidden">
+              {activeTab === 'home' && (
+                <HomeView
+                  snapshot={boot.snapshot}
+                  ui={ui}
+                  onNavigate={handleNavigate}
+                  onOpenSearch={() => {
+                    setSearchInitSession(null);
+                    setSearchOpen(true);
                   }}
+                  onOpenSession={(src, sid) => {
+                    setActiveTab('chat');
+                    setChatJump({ source: src, sessionId: sid, nonce: Date.now() });
+                  }}
+                  onJumpToMessage={handleJumpToMessage}
+                  onClipMessage={handleClipMessage}
+                  onToggleDemo={() => void api.setDemoMode(!ui.demo_mode)}
+                />
+              )}
+
+              {activeTab === 'chat' && (
+                <ChatView
+                  drafts={chatDrafts}
+                  onDraftsChange={setChatDrafts}
                   sessions={boot.snapshot.sessions}
                   demoMode={ui.demo_mode}
+                  usingDemoFallback={ui.using_demo_fallback}
+                  jumpTarget={chatJump}
                   defaultExportDir={defaultExportDir}
-                  seedRequest={agentSeed}
+                  onOpenSearchInSession={(src, sid) => {
+                    setSearchInitSession({ source: src, id: sid });
+                    setSearchOpen(true);
+                  }}
+                  onAskAgentAboutSession={handleAskAgentAboutSession}
+                  onClipMessage={handleClipMessage}
+                  onOpenLightbox={(url, title, meta) => setLightbox({ url, title, meta })}
+                  onDetachChat={(src, sid, mid) =>
+                    void api.openDetachedWindow({
+                      kind: 'chat',
+                      source: src,
+                      session_id: sid,
+                      message_id: mid,
+                    })
+                  }
+                  onExportSession={(src, sid, title) => {
+                    setExportSession({ source: src, id: sid, title });
+                    setDataSub('export');
+                    setActiveTab('data');
+                  }}
+                  onToast={showToast}
+                />
+              )}
+
+              {(activeTab === 'agent' || visitedAgent) && (
+                <div className="h-full" hidden={activeTab !== 'agent'}>
+                  <AgentView
+                    sample={ui.using_demo_fallback}
+                    onOpenData={() => {
+                      setReturnToAgent(true);
+                      setDataSub('sync');
+                      setActiveTab('data');
+                    }}
+                    sessions={boot.snapshot.sessions}
+                    demoMode={ui.demo_mode}
+                    defaultExportDir={defaultExportDir}
+                    seedRequest={agentSeed}
+                    config={config}
+                    onConfigUpdated={(cfg, nextUi) => {
+                      setConfig(cfg);
+                      if (nextUi) setUi(nextUi);
+                    }}
+                    onOpenModelSettings={() => {
+                      setReturnToAgent(true);
+                      openModelSettings();
+                    }}
+                    onJumpToMessage={(...args) => {
+                      setReturnToAgent(true);
+                      handleJumpToMessage(...args);
+                    }}
+                    onAppendToDiary={async (text) => {
+                      const today = new Date().toISOString().slice(0, 10);
+                      const prev = notebook.book.notes[today] || '';
+                      const next = await api.saveDiaryNote(
+                        today,
+                        prev.trim() ? `${prev}\n\n${text}` : text
+                      );
+                      setNotebook(next);
+                      showToast(`已追加到 ${today} 日记`);
+                    }}
+                    onDetachAgent={(cid) =>
+                      void api.openDetachedWindow({
+                        kind: 'agent',
+                        conversation_id: cid,
+                      })
+                    }
+                    onToast={showToast}
+                  />
+                </div>
+              )}
+
+              {activeTab === 'insights' && (
+                <Suspense
+                  fallback={
+                    <div role="status" className="p-6">
+                      正在载入分析工具…
+                    </div>
+                  }
+                >
+                  <InsightsView
+                    initialSubTab={insightsSub}
+                    initialReport={boot.snapshot.report}
+                    initialMoments={boot.snapshot.moments}
+                    sessions={boot.snapshot.sessions}
+                    notebook={notebook}
+                    theme={ui.theme}
+                    demoMode={ui.demo_mode}
+                    onNotebookUpdated={setNotebook}
+                    onJumpToMessage={handleJumpToMessage}
+                    onOpenLightbox={(url, title, meta) => setLightbox({ url, title, meta })}
+                    onAskAgentForDay={(date) => {
+                      setActiveTab('agent');
+                      setAgentSeed({
+                        title: `${date} 当日回顾`,
+                        scope: {
+                          start_at_ms: parseDateStartMs(date),
+                          end_at_ms: parseDateEndMs(date),
+                        },
+                        draft: `请梳理 ${date} 这一天的重要聊天线索与待办事项，按主题归类并附原文依据。`,
+                        nonce: Date.now(),
+                      });
+                    }}
+                    onToast={showToast}
+                  />
+                </Suspense>
+              )}
+
+              {activeTab === 'companion' && (
+                <CompanionView
+                  initialSubTab={companionSub}
+                  sessions={boot.snapshot.sessions}
+                  notebook={notebook}
+                  demoMode={ui.demo_mode}
+                  onNotebookUpdated={setNotebook}
+                  onOpenReminderWindow={() =>
+                    void api.openDetachedWindow({ kind: 'reminder', title: '桌面小憩 · 提醒' })
+                  }
+                  onToast={showToast}
+                />
+              )}
+
+              {activeTab === 'data' && (
+                <DataView
+                  initialSubTab={dataSub}
+                  initialExportSession={exportSession}
+                  freshness={boot.snapshot.freshness}
+                  sessions={boot.snapshot.sessions}
+                  config={config}
+                  notebook={notebook}
+                  demoMode={ui.demo_mode}
+                  defaultExportDir={defaultExportDir}
+                  onReloadSnapshot={async () => {
+                    const refreshed = await api.reloadSnapshot();
+                    setBoot(refreshed);
+                    setUi(refreshed.ui);
+                    setNotebook(refreshed.notebook);
+                    setConfig(refreshed.config);
+                  }}
+                  onConfigUpdated={setConfig}
+                  onNotebookUpdated={setNotebook}
+                  onJumpToMessage={handleJumpToMessage}
+                  onUseTemplateInAgent={(name, body) => {
+                    setActiveTab('agent');
+                    setAgentSeed({ title: name, draft: body, nonce: Date.now() });
+                  }}
+                  onToast={showToast}
+                />
+              )}
+
+              <div hidden={activeTab !== 'settings'} className="h-full">
+                <SettingsView
+                  visible={activeTab === 'settings' && !ui.privacy_locked}
+                  showModels={showModels}
+                  ui={ui}
                   config={config}
                   onConfigUpdated={(cfg, nextUi) => {
                     setConfig(cfg);
                     if (nextUi) setUi(nextUi);
                   }}
-                  onOpenModelSettings={() => {
-                    setReturnToAgent(true);
-                    openModelSettings();
-                  }}
-                  onJumpToMessage={(...args) => {
-                    setReturnToAgent(true);
-                    handleJumpToMessage(...args);
-                  }}
-                  onAppendToDiary={async (text) => {
-                    const today = new Date().toISOString().slice(0, 10);
-                    const prev = notebook.book.notes[today] || '';
-                    const next = await api.saveDiaryNote(
-                      today,
-                      prev.trim() ? `${prev}\n\n${text}` : text
-                    );
-                    setNotebook(next);
-                    showToast(`已追加到 ${today} 日记`);
-                  }}
-                  onDetachAgent={(cid) =>
-                    void api.openDetachedWindow({
-                      kind: 'agent',
-                      conversation_id: cid,
-                    })
-                  }
+                  onThemeChange={(theme) => void api.setThemeMode(theme)}
+                  onDemoChange={(enabled) => void api.setDemoMode(enabled)}
+                  onToggleLock={() => void api.togglePrivacyLock(true)}
                   onToast={showToast}
                 />
               </div>
-            )}
 
-            {activeTab === 'insights' && (
-              <Suspense
-                fallback={
-                  <div role="status" className="p-6">
-                    正在载入分析工具…
-                  </div>
-                }
-              >
-                <InsightsView
-                  initialSubTab={insightsSub}
-                  initialReport={boot.snapshot.report}
-                  initialMoments={boot.snapshot.moments}
-                  sessions={boot.snapshot.sessions}
-                  notebook={notebook}
-                  theme={ui.theme}
-                  demoMode={ui.demo_mode}
-                  onNotebookUpdated={setNotebook}
-                  onJumpToMessage={handleJumpToMessage}
-                  onOpenLightbox={(url, title, meta) => setLightbox({ url, title, meta })}
-                  onAskAgentForDay={(date) => {
-                    setActiveTab('agent');
-                    setAgentSeed({
-                      title: `${date} 当日回顾`,
-                      scope: {
-                        start_at_ms: parseDateStartMs(date),
-                        end_at_ms: parseDateEndMs(date),
-                      },
-                      draft: `请梳理 ${date} 这一天的重要聊天线索与待办事项，按主题归类并附原文依据。`,
-                      nonce: Date.now(),
-                    });
-                  }}
-                  onToast={showToast}
-                />
-              </Suspense>
-            )}
-
-            {activeTab === 'companion' && (
-              <CompanionView
-                initialSubTab={companionSub}
-                sessions={boot.snapshot.sessions}
-                notebook={notebook}
-                demoMode={ui.demo_mode}
-                onNotebookUpdated={setNotebook}
-                onOpenReminderWindow={() =>
-                  void api.openDetachedWindow({ kind: 'reminder', title: '桌面小憩 · 提醒' })
-                }
-                onToast={showToast}
-              />
-            )}
-
-            {activeTab === 'data' && (
-              <DataView
-                initialSubTab={dataSub}
-                initialExportSession={exportSession}
-                freshness={boot.snapshot.freshness}
-                sessions={boot.snapshot.sessions}
-                config={config}
-                notebook={notebook}
-                demoMode={ui.demo_mode}
-                defaultExportDir={defaultExportDir}
-                onReloadSnapshot={async () => {
-                  const refreshed = await api.reloadSnapshot();
-                  setBoot(refreshed);
-                  setUi(refreshed.ui);
-                  setNotebook(refreshed.notebook);
-                  setConfig(refreshed.config);
-                }}
-                onConfigUpdated={setConfig}
-                onNotebookUpdated={setNotebook}
-                onJumpToMessage={handleJumpToMessage}
-                onUseTemplateInAgent={(name, body) => {
-                  setActiveTab('agent');
-                  setAgentSeed({ title: name, draft: body, nonce: Date.now() });
-                }}
-                onToast={showToast}
-              />
-            )}
-
-            <div hidden={activeTab !== 'settings'} className="h-full">
-              <SettingsView
-                showModels={showModels}
-                ui={ui}
-                config={config}
-                onConfigUpdated={(cfg, nextUi) => {
-                  setConfig(cfg);
-                  if (nextUi) setUi(nextUi);
-                }}
-                onThemeChange={(theme) => void api.setThemeMode(theme)}
-                onDemoChange={(enabled) => void api.setDemoMode(enabled)}
-                onToggleLock={() => void api.togglePrivacyLock(true)}
-                onToast={showToast}
-              />
-            </div>
-
-            {notice}
-          </main>
+              {notice}
+            </main>
+          </ModelRoutes>
         </div>
       </div>
 

@@ -1,3 +1,4 @@
+import { RoleInfo } from '@/components/ModelRoutes';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import * as echarts from 'echarts/core';
 import { BarChart, LineChart } from 'echarts/charts';
@@ -267,7 +268,9 @@ function DuoReportSubView({
               </h2>
               <p className="mt-1 text-xs opacity-80">
                 时间跨度：
-                {report.first_message_ts_ms ? formatDateKey(report.first_message_ts_ms) : '—'} 至{' '}
+                {report.first_message_ts_ms
+                  ? formatDateKey(report.first_message_ts_ms)
+                  : '—'} 至{' '}
                 {report.last_message_ts_ms ? formatDateKey(report.last_message_ts_ms) : '—'} ·
                 共同交流 {report.active_days} 天
               </p>
@@ -750,6 +753,7 @@ function AnalyticsSubView({
               </Button>
             </div>
             <div className="mt-3 text-xs leading-relaxed text-[var(--text-secondary)] whitespace-pre-wrap">
+              <RoleInfo field="analytics_model" />
               {aiSummary
                 ? maskContent(aiSummary, demoMode)
                 : '基于当前筛选结果的离线统计指标生成中文洞察，不上传原始聊天正文。'}

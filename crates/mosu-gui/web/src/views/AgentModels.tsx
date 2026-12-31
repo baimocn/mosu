@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useModelRoutes } from '@/components/ModelRoutes';
+import { useMemo, useState } from 'react';
 import { Settings2 } from 'lucide-react';
 import type { GuiConfig, GlobalUiState } from '@/types/mosu';
 import { api } from '@/lib/ipc';
@@ -10,7 +11,6 @@ import {
   REASONING_OPTIONS,
 } from '@/lib/models';
 
-type Preview = Awaited<ReturnType<typeof api.previewModelRoutes>>;
 type Props = {
   config?: GuiConfig | null;
   demoMode: boolean;
@@ -26,9 +26,9 @@ export function useAgentModels({
   onOpenModelSettings,
   onToast,
 }: Props) {
-  const [preview, setPreview] = useState<Preview | null>(null);
+  const { preview, error } = useModelRoutes();
   const [saving, setSaving] = useState(false);
-  const [error, setError] = useState('');
+
   const draft = useMemo(() => modelDraft(config?.llm), [config?.llm]);
   const current = JSON.stringify([draft.role_providers.model, draft.model]);
   const choices = draft.providers
@@ -43,23 +43,6 @@ export function useAgentModels({
         label: p.name + ' · ' + id,
       }));
     });
-  useEffect(() => {
-    let live = true;
-    setPreview(null);
-    setError('');
-    if (config?.llm && !demoMode)
-      api
-        .previewModelRoutes(config.llm)
-        .then((p) => {
-          if (live) setPreview(p);
-        })
-        .catch((e) => {
-          if (live) setError(String(e));
-        });
-    return () => {
-      live = false;
-    };
-  }, [config?.llm, demoMode]);
   const problem = !draft.model ? '先连接模型服务，再向管家提问。' : preview?.error || error;
   const save = async (change: { modelKey: string } | { effort: string }) => {
     if (saving || demoMode || !onConfigUpdated) return;

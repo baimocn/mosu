@@ -1,3 +1,4 @@
+import { RoleInfo } from '@/components/ModelRoutes';
 import { useEffect, useRef, useState } from 'react';
 import {
   Bell,
@@ -177,6 +178,7 @@ function BotSandboxSubView({
         <p className="text-xs text-[var(--text-muted)]">
           选择一个会话，让画像模型分析你的发言。生成后可以修改，再用于分身演练。
         </p>
+        <RoleInfo field="clone_model" />
         <SessionCombobox
           sessions={sessions}
           value={session}
@@ -252,6 +254,7 @@ function BotSandboxSubView({
           </Button>
         </div>
 
+        <RoleInfo field="bot_model" />
         <div className="flex-1 space-y-3 overflow-y-auto py-4">
           {history.length === 0 && (
             <div className="py-12 text-center text-xs text-[var(--text-muted)]">
