@@ -143,7 +143,7 @@ pub(crate) struct AgentRoutes {
 }
 
 impl Route {
-    fn limits(&self) -> (usize, usize) {
+    pub(crate) fn limits(&self) -> (usize, usize) {
         let (ctx, out) = infer_model_limits(&self.model);
         let meta = self.meta.as_ref();
         (

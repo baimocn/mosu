@@ -163,6 +163,8 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
         )
         .map_err(db_err)?;
     }
+    conn.execute_batch(include_str!("moment_history.sql"))
+        .map_err(db_err)?;
     conn.pragma_update(None, "user_version", SCHEMA_VERSION)
         .map_err(db_err)?;
     Ok(())

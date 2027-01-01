@@ -12,9 +12,9 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use chrono::Utc;
 use mosu_desktop_core::{
-    archive_moments_media_async,
     backend::{self, GuiConfig},
     load_lightweight_sessions_update,
+    moments_archive::MomentsArchiveQueue,
 };
 use mosu_source_wechat::WeChatDataSource;
 use serde::{Deserialize, Serialize};
@@ -105,6 +105,7 @@ impl LiveSyncController {
 
     /// Wakes the background loop immediately after configuration edits.
     pub fn notify_config_changed(&self) {
+        self.notify_moments_archive();
         self.wake.notify_one();
     }
 
@@ -181,21 +182,44 @@ pub fn spawn_live_sync_watcher(app: AppHandle) {
     let moments_app = app.clone();
     tauri::async_runtime::spawn(async move {
         let ctrl = moments_app.state::<LiveSyncController>().inner().clone();
+        // Keep the independent service idle even during privacy lock / demo mode.
+        #[cfg(target_os = "linux")]
+        let _lease = mosu_desktop_core::moments_archive::watcher_lease(&backend::mosu_home())
+            .and_then(|file| {
+                file.lock_shared()?;
+                Ok(file)
+            });
+        let mut queue = MomentsArchiveQueue::default();
+        ctrl.notify_moments_archive();
         loop {
-            ctrl.moments_wake.notified().await;
-            // Coalesce bursts of notifications
-            tokio::time::sleep(Duration::from_millis(800)).await;
-            let cfg = GuiConfig::load_from(backend::default_config_path()).unwrap_or_default();
+            // Wake even on an idle index so transient network errors can heal.
+            let _ = tokio::time::timeout(queue.next_wait(), ctrl.moments_wake.notified()).await;
+
+            let Ok(cfg) = GuiConfig::load_from(backend::default_config_path()) else {
+                continue;
+            };
             let runtime = moments_app.state::<AppRuntimeState>();
             let index_path = resolve_index_path();
-            if runtime.demo_mode() || !cfg.moments_download_media || !index_path.is_file() {
+            if runtime.is_media_blocked()
+                || runtime.using_demo_fallback()
+                || !cfg.moments_download_media
+                || !index_path.is_file()
+            {
                 continue;
             }
-            if let Ok(rep) =
-                archive_moments_media_async(index_path.clone(), backend::mosu_home(), true, 60)
-                    .await
-                && rep.archived_files > 0
-            {
+            let Ok(rep) = queue
+                .run(index_path.clone(), backend::mosu_home(), true, 3)
+                .await
+            else {
+                continue;
+            };
+            if queue.more {
+                ctrl.notify_moments_archive();
+            }
+            if rep.updated_moments > 0 || rep.failed_files > 0 || rep.cached_files > 0 {
+                let _ = moments_app.emit("mosu:moments-archived", &rep);
+            }
+            if rep.updated_moments > 0 {
                 ctrl.update_status(&moments_app, |s| {
                     s.last_archived_media = rep.archived_files;
                 });
@@ -334,6 +358,9 @@ pub async fn run_sync_pass(
             Ok(res) => {
                 total_msgs += res.stats.messages_upserted;
                 total_moments += res.stats.moments_upserted;
+                if cfg.moments_download_media && res.stats.moments_upserted > 0 {
+                    ctrl.notify_moments_archive();
+                }
                 let _ = app.emit("mosu:freshness-changed", "wechat");
             }
             Err(e) => {
@@ -365,13 +392,7 @@ pub async fn run_sync_pass(
         }
     }
 
-    // Queue Moments media archival onto the dedicated low-priority worker ONLY when new
-    // Moments were actually ingested — never blocking chat message synchronization.
     let runtime = app.state::<AppRuntimeState>();
-    if !runtime.demo_mode() && cfg.moments_download_media && total_moments > 0 {
-        ctrl.notify_moments_archive();
-    }
-
     // Fast lightweight hot-reload (<3 ms): push updated session list, freshness, and
     // newly ingested moments immediately so ChatView updates seamlessly without scanning
     // 690k+ rows for full analytics. Full analytics refresh is throttled to once per 5 min.

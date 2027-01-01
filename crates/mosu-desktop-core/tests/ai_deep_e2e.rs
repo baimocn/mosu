@@ -1651,3 +1651,99 @@ async fn ai_live_09_localhost_gateway_six_pipelines_on_synthetic_data() {
     );
     assert!(!bot_reply.reply.trim().is_empty());
 }
+
+#[tokio::test]
+async fn diary_recall_is_scoped_and_links_survive_restart() {
+    use mosu_desktop_core::diary::{drafts::Library, memory::Memory, recall::recall};
+    let tmp = TempDir::new().unwrap();
+    let path = build_synthetic_index(&tmp);
+    let db = Library::open(tmp.path(), false).unwrap();
+    let idx = IndexStore::open_readonly(&path).unwrap();
+    let rows = idx
+        .messages_for_analytics(None, None, None, None, &[])
+        .unwrap();
+    for session in ["course-group", "secret-other"] {
+        let m = rows.iter().find(|m| m.session_id == session).unwrap();
+        let date = chrono::DateTime::from_timestamp_millis(m.timestamp_ms)
+            .unwrap()
+            .with_timezone(&chrono::Local)
+            .date_naive()
+            .to_string();
+        db.approve(&Memory {
+            date,
+            at: m.timestamp_ms,
+            source: m.source,
+            session: m.session_id.clone(),
+            message: m.id.clone(),
+            category: "承诺".into(),
+            text: format!("约定提交材料 {session}"),
+        })
+        .unwrap();
+    }
+    let scope = Scope {
+        source: Some("wechat".into()),
+        session_id: Some("course-group".into()),
+        ..Default::default()
+    };
+    let q = "我答应过什么？";
+    assert_eq!(recall(tmp.path(), &path, q, &scope).unwrap().len(), 1);
+    for denied in [
+        Scope {
+            source: Some("qqnt".into()),
+            ..scope.clone()
+        },
+        Scope {
+            end_at_ms: Some(1),
+            ..scope.clone()
+        },
+        Scope {
+            restrictions: vec!["restricted".into()],
+            ..scope.clone()
+        },
+    ] {
+        assert!(recall(tmp.path(), &path, q, &denied).unwrap().is_empty());
+    }
+    let srv = MockLlmServer::start(vec![MockReply::sse(vec![
+        "data: {\"choices\":[{\"delta\":{\"content\":\"查看约定\"}}]}\n\n".into(),
+        "data: [DONE]\n\n".into(),
+    ])])
+    .await;
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let ai = tmp.path().join("ai.db");
+    backend::stream_agent_ask(
+        path,
+        tmp.path().join("runs"),
+        ai.clone(),
+        srv.base_url.clone(),
+        "fake".into(),
+        "m".into(),
+        "m".into(),
+        ApiProtocol::OpenAiChat,
+        AgentConversationRequest {
+            conversation_id: "d".into(),
+            turn_id: "day-turn".into(),
+            generation: 0,
+            question: q.into(),
+            scope,
+            scope_changed: false,
+            resume: false,
+        },
+        CancellationHandle::new(),
+        tx,
+    )
+    .await;
+    let payload = &srv.requests()[0].body;
+    assert!(payload.contains("约定提交材料 course-group"));
+    assert!(!payload.contains("secret-other"));
+    let saved = mosu_ai::AiStore::open(ai)
+        .unwrap()
+        .get_turn("day-turn")
+        .unwrap()
+        .unwrap();
+    assert!(
+        saved
+            .context_notices
+            .iter()
+            .any(|n| n.starts_with("diary-ref:") && n.contains("course-group"))
+    );
+}

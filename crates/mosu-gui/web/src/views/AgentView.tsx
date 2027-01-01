@@ -45,6 +45,7 @@ import type {
 import { useAgentModels } from './AgentModels';
 import { api, onAgentStream } from '@/lib/ipc';
 import {
+  diaryTargetDate,
   formatDateKey,
   formatDateTime,
   parseDateEndMs,
@@ -130,7 +131,7 @@ export function AgentView({
   onOpenModelSettings?: () => void;
   detached?: boolean;
   onJumpToMessage: (source: SourceKind, sessionId: string, messageId: string) => void;
-  onAppendToDiary?: (text: string) => void;
+  onAppendToDiary?: (text: string, date: string) => void;
   onDetachAgent?: (conversationId?: string) => void;
   onToast: (msg: string) => void;
 }) {
@@ -1452,9 +1453,19 @@ export function AgentView({
 
                     {turn.context_notices && turn.context_notices.length > 0 && (
                       <div className="mt-3 space-y-1 rounded-lg bg-[var(--status-warn)]/10 px-3 py-2 text-[11px] text-[var(--status-warn)]">
-                        {turn.context_notices.map((n, i) => (
-                          <div key={i}>• {n}</div>
-                        ))}
+                        {turn.context_notices.map((n, i) => {
+                          if (!n.startsWith('diary-ref:')) return <div key={i}>• {n}</div>;
+                          if (demoMode) return null;
+                          try {
+                            const ref = JSON.parse(n.slice('diary-ref:'.length));
+                            if (!['wechat', 'qqnt'].includes(ref.source) || !ref.message || !ref.session) return null;
+                            return <Button key={i} variant="ghost" size="xs"
+                              onClick={() => onJumpToMessage(ref.source, ref.session, ref.message)}>
+                              日记 #{ref.key} · {ref.date} · {sourceLabel(ref.source)}原文
+                              <ArrowUpRight className="h-3 w-3" />
+                            </Button>;
+                          } catch { return null; }
+                        })}
                       </div>
                     )}
 
@@ -1491,9 +1502,10 @@ export function AgentView({
                         <Button
                           variant="ghost"
                           size="xs"
-                          onClick={() => onAppendToDiary(assistantText)}
+                          disabled={demoMode || isStreamingThis}
+                          onClick={() => onAppendToDiary(assistantText, diaryTargetDate(activeConversation?.scope ?? {}))}
                         >
-                          追加到日记
+                          追加到 {diaryTargetDate(activeConversation?.scope ?? {})} 日记
                         </Button>
                       )}
                       {!isStreamingThis &&

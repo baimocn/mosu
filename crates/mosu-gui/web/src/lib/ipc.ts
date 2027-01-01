@@ -79,7 +79,10 @@ export function exportDirectory(config: GuiConfig, home: string): string {
   return config.export_dir ?? home.replace(/[\\/]+$/, '') + separator + 'exports';
 }
 
-export async function pickDirectory(title = '选择目录', defaultPath?: string): Promise<string | null> {
+export async function pickDirectory(
+  title = '选择目录',
+  defaultPath?: string
+): Promise<string | null> {
   const res = await openDialog({ directory: true, multiple: false, title, defaultPath });
   return typeof res === 'string' ? res : null;
 }
@@ -255,10 +258,12 @@ export const api = {
     keyword?: string | null;
     year?: number | null;
     mediaOnly?: boolean;
+    pendingOnly?: boolean;
     limit?: number;
     offset: number;
   }) =>
     invoke<MomentPage>('query_moments', {
+      pendingOnly: opts.pendingOnly ?? false,
       author: opts.author ?? null,
       keyword: opts.keyword ?? null,
       year: opts.year ?? null,
@@ -266,6 +271,7 @@ export const api = {
       limit: opts.limit ?? 60,
       offset: opts.offset,
     }),
+  openMomentsVault: () => invoke<void>('open_moments_vault'),
   getMomentsVaultStats: () => invoke<MomentsVaultStats>('get_moments_vault_stats'),
   archiveMomentsMedia: (allowRemote?: boolean, maxMoments?: number) =>
     invoke<MomentsArchiveReport>('archive_moments_media', {
@@ -293,8 +299,28 @@ export const api = {
 
   // Notebook / Diary / Clips / Templates / Reminders
   getNotebook: () => invoke<NotebookLoadResult>('get_notebook'),
-  saveDiaryNote: (date: string, body: string) =>
-    invoke<NotebookLoadResult>('save_diary_note', { date, body }),
+  diaryDrafts: (date: string) =>
+    invoke<[number, import('@/types/mosu').DiaryDraft][]>('diary_drafts', { date }),
+  generateDiary: (date: string, style: string, includeAgent: boolean) =>
+    invoke<number>('generate_diary', { date, style, includeAgent }),
+  discardDraft: (date: string, id: number) => invoke<void>('discard_draft', { date, id }),
+  diaryTimer: () => invoke<import('@/types/mosu').DiaryTimer>('diary_timer'),
+  setDiaryTimer: (enabled: boolean, hour: number, style: string) =>
+    invoke<import('@/types/mosu').DiaryTimer>('configure_diary_timer', { enabled, hour, style }),
+  diaryMemories: () => invoke<[number, import('@/types/mosu').DiaryMemory][]>('diary_memories'),
+  approveMemory: (item: import('@/types/mosu').DiaryMemory) =>
+    invoke<void>('approve_memory', { item }),
+  forgetMemory: (id: number) => invoke<void>('forget_memory', { id }),
+  diaryPeriod: (date: string, unit: string) =>
+    invoke<import('@/types/mosu').DiaryPeriod>('diary_period', { date, unit }),
+  generateReview: (date: string, unit: string) => invoke<number>('generate_review', { date, unit }),
+  diaryDates: () => invoke<string[]>('diary_dates'),
+  diaryDay: (date: string, offset: number) =>
+    invoke<import('@/types/mosu').DiaryDay>('diary_day', { date, offset }),
+  appendDiaryNote: (date: string, body: string) =>
+    invoke<NotebookLoadResult>('append_diary_note', { date, body }),
+  saveDiaryNote: (date: string, body: string, expected: string) =>
+    invoke<NotebookLoadResult>('save_diary_note', { date, body, expected }),
   deleteDiaryNote: (date: string) => invoke<NotebookLoadResult>('delete_diary_note', { date }),
   exportDiarySvg: (date: string, note: string) =>
     invoke<string>('export_diary_svg', { date, note }),
@@ -429,6 +455,10 @@ export function onTrayMinimized(
   cb: (payload: { first_time: boolean }) => void
 ): Promise<UnlistenFn> {
   return listen<{ first_time: boolean }>('mosu:tray-minimized', (ev) => cb(ev.payload));
+}
+
+export function onMomentsArchived(cb: () => void): Promise<UnlistenFn> {
+  return listen<MomentsArchiveReport>('mosu:moments-archived', () => cb());
 }
 
 export function onFreshnessChanged(cb: () => void): Promise<UnlistenFn> {

@@ -602,3 +602,632 @@ async fn live_04_moments_vault_isaac64_download_idempotency_and_html_album() {
     assert!(!demo_html.contains("data:image/jpeg;base64,"));
     assert!(!demo_html.contains("苏州 · 平江路"));
 }
+
+#[tokio::test]
+async fn archive_backlog_skips_complete_pages_defers_failures_and_preserves_previews() {
+    use mosu_desktop_core::moments_archive::MomentsArchiveQueue;
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().to_owned();
+    let db = home.join("index.db");
+    let mut store = IndexStore::open(&db).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let mut count = 0;
+        while let Ok((mut s, _)) = listener.accept().await {
+            let mut buf = [0; 1024];
+            s.read(&mut buf).await.unwrap();
+            count += 1;
+            if buf.starts_with(b"GET /gone ") {
+                s.write_all(b"HTTP/1.1 410 Gone\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await
+                    .unwrap();
+            } else {
+                s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\n\xff\xd8\xff\xe0test").await.unwrap();
+            }
+            if count == 3 {
+                break;
+            }
+        }
+    });
+    let mut items: Vec<_> = (3..270)
+        .map(|n| Moment {
+            id: n.to_string(),
+            timestamp_ms: n,
+            ..Default::default()
+        })
+        .collect();
+    let mut missing = MediaRef::new(MediaKind::Image).with_url(format!("http://{addr}/gone"));
+    missing.thumb_url = Some(format!("http://{addr}/small"));
+    let mut older = Moment {
+        id: "older".into(),
+        timestamp_ms: 1,
+        media: vec![MediaRef::new(MediaKind::Image).with_url(format!("http://{addr}/ok"))],
+        ..Default::default()
+    };
+    items.push(Moment {
+        id: "missing".into(),
+        timestamp_ms: 2,
+        media: vec![missing],
+        ..Default::default()
+    });
+    items.push(older.clone());
+    store.ingest_source(&SimpleMomentSource(items)).unwrap();
+    let mut queue = MomentsArchiveQueue::default();
+    let first = queue.run(db.clone(), home.clone(), true, 1).await.unwrap();
+    assert!(queue.more);
+    assert_eq!((first.failed_files, first.archived_files), (1, 1));
+    assert_eq!(
+        compute_moments_vault_stats(&db, &home)
+            .unwrap()
+            .preview_only_items,
+        1
+    );
+    let second = queue.run(db.clone(), home.clone(), true, 1).await.unwrap();
+    assert!(!queue.more);
+    assert_eq!((second.failed_files, second.archived_files), (0, 1));
+    server.await.unwrap();
+    let third = queue.run(db.clone(), home.clone(), true, 1).await.unwrap();
+    assert_eq!((third.failed_files, third.archived_files), (0, 0));
+    let (saved, _, _) = store.query_moments(None, None, None, true, 10, 0).unwrap();
+    let original = saved.iter().find(|m| m.id == "older").unwrap();
+    let path = original.media[0].local_path.as_deref().unwrap();
+    assert_eq!(
+        fs::read(resolve_archived_moment_media(&home, path).unwrap()).unwrap(),
+        b"\xff\xd8\xff\xe0test"
+    );
+    older.media[0].token = Some("fresh".into());
+    older
+        .media
+        .push(MediaRef::new(MediaKind::Image).with_url("https://example.org/new"));
+    store
+        .ingest_source(&SimpleMomentSource(vec![older]))
+        .unwrap();
+    store
+        .update_moment_archived_media(original.source, &original.id, &original.media, None)
+        .unwrap();
+    let (saved, _, _) = store.query_moments(None, None, None, true, 10, 0).unwrap();
+    let current = saved.iter().find(|m| m.id == "older").unwrap();
+    assert_eq!(current.media.len(), 2);
+    assert_eq!(current.media[0].token.as_deref(), Some("fresh"));
+}
+
+#[tokio::test]
+async fn source_identity_survives_permutation_and_rejects_replacement() {
+    use md5::{Digest, Md5};
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().to_path_buf();
+    let db = home.join("index.db");
+    let mut store = IndexStore::open(&db).unwrap();
+    let mut image = MediaRef::new(MediaKind::Image).with_url("https://example.org/one");
+    image.sns_media_id = Some("19999999999999999991".into());
+    let mut other = image.clone();
+    other.sns_media_id = Some("19999999999999999992".into());
+    other.md5 = Some("def".into());
+    other.url = Some("https://example.org/two".into());
+    let mut m = Moment {
+        id: "post".into(),
+        timestamp_ms: 1_765_000_000_000,
+        media: vec![other.clone(), image.clone()],
+        ..Default::default()
+    };
+    store
+        .ingest_source(&SimpleMomentSource(vec![m.clone()]))
+        .unwrap();
+    let dir = home.join("moments_media/2025-12/post");
+    fs::create_dir_all(&dir).unwrap();
+    let name = format!("m0-{:x}.source", Md5::digest(b"https://example.org/one"));
+    fs::write(dir.join(&name), b"sample").unwrap();
+    let pass = archive_moments_media_async(db.clone(), home.clone(), false, 50)
+        .await
+        .unwrap();
+    assert_eq!(pass.linked_sources, 1);
+    let read = |db: &IndexStore| {
+        db.query_moments(None, None, None, false, 1, 0)
+            .unwrap()
+            .0
+            .remove(0)
+            .media
+    };
+    let saved = read(&store);
+    assert!(saved[0].source_local_path.is_none());
+    assert!(
+        saved[1]
+            .source_local_path
+            .as_ref()
+            .unwrap()
+            .ends_with(&name)
+    );
+    image.url = Some("https://example.org/refreshed".into());
+    m.media = vec![image.clone(), other];
+    store
+        .ingest_source(&SimpleMomentSource(vec![m.clone()]))
+        .unwrap();
+    store
+        .update_moment_archived_media(m.source, &m.id, &saved, None)
+        .unwrap();
+    assert_eq!(
+        read(&store)[0].source_local_path,
+        saved[1].source_local_path
+    );
+    assert_eq!(
+        compute_moments_vault_stats(&db, &home)
+            .unwrap()
+            .source_only_items,
+        1
+    );
+    image.sns_media_id = Some("19999999999999999993".into());
+    image.md5 = Some("xyz".into());
+    m.media = vec![image];
+    store.ingest_source(&SimpleMomentSource(vec![m])).unwrap();
+    let result = read(&store);
+    assert!(result[0].source_local_path.is_none());
+    assert_eq!(result[1].source_local_path, saved[1].source_local_path);
+    assert_eq!(
+        archive_moments_media_async(db, home, false, 50)
+            .await
+            .unwrap()
+            .linked_sources,
+        0
+    );
+}
+
+#[tokio::test]
+async fn cache_backup_requires_byte_equality_and_restores_offline() {
+    use md5::{Digest, Md5};
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().to_owned();
+    let db = home.join("index.db");
+    let mut store = IndexStore::open(&db).unwrap();
+    let root = home.join("moments_media");
+    let cache = root.join("wechat-cache/2026-01");
+    fs::create_dir_all(&cache).unwrap();
+    let bytes = b"\xff\xd8\xff\xe0aaaa";
+    let rel = format!("m0-{:x}.jpg", Md5::digest(bytes));
+    fs::write(root.join(&rel), bytes).unwrap();
+    fs::write(cache.join("different.jpg"), b"\xff\xd8\xff\xe0bbbb").unwrap();
+    let mut a = MediaRef::new(MediaKind::Image)
+        .with_url("https://example.org/item")
+        .with_md5("image");
+    a.local_path = Some(rel.clone());
+    let m = Moment {
+        id: "a".into(),
+        timestamp_ms: 1_765_000_000_000,
+        media: vec![a],
+        ..Default::default()
+    };
+    store.ingest_source(&SimpleMomentSource(vec![m])).unwrap();
+    let read = || {
+        store
+            .query_moments(None, None, None, false, 1, 0)
+            .unwrap()
+            .0
+            .remove(0)
+            .media
+            .remove(0)
+    };
+    archive_moments_media_async(db.clone(), home.clone(), false, 1)
+        .await
+        .unwrap();
+    assert!(read().cache_local_path.is_none());
+    fs::write(cache.join("match.jpg"), bytes).unwrap();
+    archive_moments_media_async(db.clone(), home.clone(), false, 1)
+        .await
+        .unwrap();
+    assert!(read().cache_local_path.unwrap().ends_with("match.jpg"));
+    fs::remove_file(root.join(rel)).unwrap();
+    archive_moments_media_async(db, home, false, 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read(root.join(read().local_path.unwrap())).unwrap(),
+        bytes
+    );
+}
+
+#[tokio::test]
+async fn new_ingestion_precedes_backlog_without_reordering_the_feed() {
+    use mosu_desktop_core::moments_archive::MomentsArchiveQueue;
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().to_owned();
+    let db = home.join("index.db");
+    let mut store = IndexStore::open(&db).unwrap();
+    let make = |id: &str, ts: i64| Moment {
+        id: id.into(),
+        timestamp_ms: ts,
+        media: vec![MediaRef::new(MediaKind::Image).with_md5(id)],
+        ..Default::default()
+    };
+    let mut old = make("existing", 300);
+    store
+        .ingest_source(&SimpleMomentSource(vec![old.clone()]))
+        .unwrap();
+    store
+        .connection()
+        .execute("UPDATE unified_moments SET meta_json='{}'", [])
+        .unwrap();
+    let new = make("newly-imported", 100);
+    store.ingest_source(&SimpleMomentSource(vec![new])).unwrap();
+    old.likes.push("like".into());
+    store.ingest_source(&SimpleMomentSource(vec![old])).unwrap();
+    assert_eq!(
+        store
+            .query_moments(None, None, None, false, 1, 0)
+            .unwrap()
+            .0[0]
+            .id,
+        "existing"
+    );
+    assert_eq!(
+        store.archive_candidates(1, 0).unwrap().0[0].id,
+        "newly-imported"
+    );
+    let mut queue = MomentsArchiveQueue::default();
+    queue.run(db.clone(), home.clone(), false, 1).await.unwrap();
+    assert!(queue.more);
+    queue.run(db, home, false, 1).await.unwrap();
+    assert!(!queue.more);
+}
+
+#[tokio::test]
+async fn retry_survives_restart_and_is_independent_inside_one_post() {
+    use mosu_desktop_core::moments_archive::MomentsArchiveQueue;
+    use mosu_model::types::ArchiveProblem;
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().to_owned();
+    let db = home.join("index.db");
+    let mut store = IndexStore::open(&db).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        for (target, header) in [
+            ("/missing", "400 Bad Request\r\nX-VideoErrno: -5103144"),
+            ("/busy", "503 Unavailable"),
+            ("/busy", "200 OK"),
+        ] {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 1024];
+            s.read(&mut buf).await.unwrap();
+            assert!(buf.starts_with(format!("GET {target} ").as_bytes()));
+            s.write_all(
+                format!("HTTP/1.1 {header}\r\nContent-Length: 8\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+            s.write_all(b"\xff\xd8\xff\xe0test").await.unwrap();
+        }
+    });
+    let m = Moment {
+        id: "retry".into(),
+        timestamp_ms: 100,
+        media: ["missing", "busy"]
+            .map(|p| MediaRef::new(MediaKind::Image).with_url(format!("http://{addr}/{p}")))
+            .to_vec(),
+        ..Default::default()
+    };
+    store
+        .ingest_source(&SimpleMomentSource(vec![m.clone()]))
+        .unwrap();
+    let mut q = MomentsArchiveQueue::default();
+    let rep = q.run(db.clone(), home.clone(), true, 1).await.unwrap();
+    assert_eq!(rep.failed_files, 2);
+    assert!(q.next_wait().as_secs() <= 60);
+    store.ingest_source(&SimpleMomentSource(vec![m])).unwrap();
+    let mut q = MomentsArchiveQueue::default();
+    let rep = q.run(db.clone(), home.clone(), true, 1).await.unwrap();
+    assert_eq!((rep.updated_moments, rep.failed_files), (0, 0));
+    let read = || store.archive_candidates(1, 0).unwrap().0.remove(0).media;
+    let a = read();
+    assert_eq!(
+        a[0].archive_failure.as_ref().unwrap().reason,
+        ArchiveProblem::MissingToken
+    );
+    assert_eq!(
+        a[1].archive_failure.as_ref().unwrap().reason,
+        ArchiveProblem::Service
+    );
+    store.connection().execute("UPDATE unified_moments SET media_json=json_set(media_json,'$[1].archive_failure.retry_at_ms',0)",[]).unwrap();
+    let rep = q.run(db, home, true, 1).await.unwrap();
+    assert_eq!((rep.archived_files, rep.failed_files), (1, 0));
+    assert!(read()[1].archive_failure.is_none());
+    assert_eq!(read()[0].archive_failure, a[0].archive_failure);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn refreshed_url_wakes_failed_item_without_refetching_saved_siblings() {
+    use mosu_desktop_core::moments_archive::MomentsArchiveQueue;
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().to_owned();
+    let db = home.join("index.db");
+    let mut store = IndexStore::open(&db).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        for (target, header) in [
+            (
+                "/first?token=old",
+                "400 Bad Request\r\nX-VideoErrno: -5103142",
+            ),
+            ("/second", "200 OK"),
+            ("/first?token=new", "404 Not Found"),
+            ("/replaced?sign=ok", "200 OK"),
+        ] {
+            let (mut s, _) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let mut buf = [0; 1024];
+            s.read(&mut buf).await.unwrap();
+            assert!(buf.starts_with(format!("GET {target} ").as_bytes()));
+            s.write_all(
+                format!("HTTP/1.1 {header}\r\nContent-Length: 8\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+            s.write_all(b"\xff\xd8\xff\xe0test").await.unwrap();
+        }
+    });
+    let mut m = Moment {
+        id: "refresh".into(),
+        timestamp_ms: 100,
+        media: ["first", "second"]
+            .map(|p| MediaRef::new(MediaKind::Image).with_url(format!("http://{addr}/{p}")))
+            .to_vec(),
+        ..Default::default()
+    };
+    m.media[0].sns_media_id = Some("7001".into());
+    m.media[0].token = Some("old".into());
+    let mut q = MomentsArchiveQueue::default();
+    let read = |s: &IndexStore| s.archive_candidates(1, 0).unwrap().0.remove(0).media;
+    store
+        .ingest_source(&SimpleMomentSource(vec![m.clone()]))
+        .unwrap();
+    assert_eq!(
+        q.run(db.clone(), home.clone(), true, 1)
+            .await
+            .unwrap()
+            .archived_files,
+        1
+    );
+    let old = read(&store);
+    assert!(
+        old[0]
+            .archive_failure
+            .as_ref()
+            .unwrap()
+            .retry_at_ms
+            .is_none()
+    );
+    m.media[0].token = Some("new".into());
+    store
+        .ingest_source(&SimpleMomentSource(vec![m.clone()]))
+        .unwrap();
+    assert_eq!(
+        q.run(db.clone(), home.clone(), true, 1)
+            .await
+            .unwrap()
+            .failed_files,
+        1
+    );
+    assert_eq!(
+        read(&store)[0].archive_failure.as_ref().unwrap().attempts,
+        1
+    );
+    m.media[0].url = Some(format!("http://{addr}/replaced?sign=ok"));
+    m.media[0].token = None;
+    m.media[0].enc_idx = Some("1".into());
+    store
+        .ingest_source(&SimpleMomentSource(vec![m.clone()]))
+        .unwrap();
+    store
+        .update_moment_archived_media(m.source, &m.id, &old, None)
+        .unwrap();
+    assert!(read(&store)[0].archive_failure.is_none());
+    assert_eq!(q.run(db, home, true, 1).await.unwrap().archived_files, 1);
+    let saved = read(&store);
+    assert_eq!(saved.len(), 2);
+    assert!(
+        saved
+            .iter()
+            .all(|a| a.local_path.is_some() && a.archive_failure.is_none())
+    );
+    assert_eq!(old[1].local_path, saved[1].local_path);
+    server.await.unwrap();
+}
+
+#[test]
+fn pending_filter_keeps_pagination_search_and_rejects_stale_paths() {
+    use mosu_desktop_core::moments_archive::pending_moments_page;
+    use mosu_model::types::{ArchiveFailure, ArchiveProblem};
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    let db = home.join("index.db");
+    let mut store = IndexStore::open(&db).unwrap();
+    fs::create_dir(home.join("moments_media")).unwrap();
+    fs::write(home.join("moments_media/ok.jpg"), b"test").unwrap();
+    let posts: Vec<_> = (0..270)
+        .map(|i| {
+            let mut a =
+                MediaRef::new(MediaKind::Image).with_url(format!("https://example.org/{i}"));
+            a.local_path = Some(if i % 100 == 0 { "gone.jpg" } else { "ok.jpg" }.into());
+            if i == 100 || i == 200 {
+                a.archive_failure = Some(ArchiveFailure {
+                    reason: if i == 100 {
+                        ArchiveProblem::Network
+                    } else {
+                        ArchiveProblem::Expired
+                    },
+                    http_status: None,
+                    last_attempt_ms: 0,
+                    retry_at_ms: (i == 100).then_some(1000),
+                    attempts: 1,
+                });
+            }
+            Moment {
+                id: i.to_string(),
+                timestamp_ms: i,
+                author_name: if i == 0 { "A" } else { "B" }.into(),
+                content: format!("测试 {i}"),
+                media: vec![a],
+                ..Default::default()
+            }
+        })
+        .collect();
+    store.ingest_source(&SimpleMomentSource(posts)).unwrap();
+    let stats = compute_moments_vault_stats(&db, home).unwrap();
+    assert_eq!(
+        (
+            stats.pending_media_items,
+            stats.scheduled_items,
+            stats.waiting_items
+        ),
+        (3, 1, 1)
+    );
+    let first = pending_moments_page(&db, home, None, None, None, 2, 0).unwrap();
+    assert_eq!(first.total, 3);
+    assert!(first.has_more);
+    assert!(first.items[0].media[0].local_path.is_none());
+    let last = pending_moments_page(&db, home, None, None, None, 2, 2).unwrap();
+    assert_eq!(last.items[0].id, "0");
+    assert!(!last.has_more);
+    // Internal queue timestamps must not become keyword hits.
+    store
+        .connection()
+        .execute(
+            "UPDATE unified_moments SET meta_json=json_set(meta_json,'$.archive_queued_at_ms',100)",
+            [],
+        )
+        .unwrap();
+    let matched = pending_moments_page(&db, home, Some("B"), Some("100"), None, 2, 0).unwrap();
+    assert_eq!(matched.total, 1);
+    assert_eq!(matched.items[0].id, "100");
+}
+
+#[tokio::test]
+async fn shared_card_uses_local_preview_and_never_retries_a_blocked_original() {
+    use mosu_desktop_core::moments_archive::{MomentsArchiveQueue, check_display_paths};
+    use mosu_model::types::{ArchiveFailure, ArchiveProblem};
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().to_owned();
+    let db = home.join("index.db");
+    let mut store = IndexStore::open(&db).unwrap();
+    fs::create_dir(home.join("moments_media")).unwrap();
+    fs::write(home.join("moments_media/preview.jpg"), b"test").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let url = format!("http://{addr}/poster");
+    let mut posts = Vec::new();
+    for n in 0..7 {
+        let mut a = MediaRef::new(if n == 1 {
+            MediaKind::Image
+        } else {
+            MediaKind::Video
+        })
+        .with_url(format!("http://{addr}/file{n}"));
+        a.thumb_url = Some(url.clone());
+        if n == 0 {
+            a.archive_failure = Some(ArchiveFailure {
+                reason: ArchiveProblem::Expired,
+                http_status: Some(400),
+                attempts: 1,
+                last_attempt_ms: 0,
+                retry_at_ms: None,
+            });
+        } else {
+            a.local_path = Some("preview.jpg".into());
+            if n != 1 {
+                a.thumb_local_path = Some("preview.jpg".into());
+            }
+        }
+        posts.push(Moment {
+            id: n.to_string(),
+            link_thumb: Some(url.clone()),
+            media: vec![a],
+            ..Default::default()
+        });
+    }
+    store.ingest_source(&SimpleMomentSource(posts)).unwrap();
+    let mut queue = MomentsArchiveQueue::default();
+    let rep = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        queue.run(db, home.clone(), true, 3),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!queue.more);
+    assert_eq!((rep.failed_files, rep.archived_files), (0, 0));
+    for mut m in store.archive_candidates(10, 0).unwrap().0 {
+        check_display_paths(&home, &mut m);
+        assert_eq!(
+            m.link_thumb.as_deref(),
+            (m.id != "0").then_some("preview.jpg")
+        );
+    }
+}
+
+#[tokio::test]
+async fn preview_uses_only_its_own_parameters_after_an_original_expires() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().to_owned();
+    let db = home.join("index.db");
+    let mut store = IndexStore::open(&db).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        for (target, header) in [
+            (
+                "/media?token=original&idx=1",
+                "400 Bad Request\r\nX-VideoErrno: -5103142",
+            ),
+            ("/thumb?token=poster&idx=2", "200 OK"),
+        ] {
+            let (mut s, _) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let mut buf = [0; 1024];
+            s.read(&mut buf).await.unwrap();
+            assert!(buf.starts_with(format!("GET {target} ").as_bytes()));
+            s.write_all(
+                format!("HTTP/1.1 {header}\r\nContent-Length: 8\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+            s.write_all(b"\xff\xd8\xff\xe0test").await.unwrap();
+        }
+    });
+    let mut a = MediaRef::new(MediaKind::Image).with_url(format!("http://{addr}/media"));
+    a.token = Some("original".into());
+    a.enc_idx = Some("1".into());
+    a.thumb_url = Some(format!("http://{addr}/thumb"));
+    a.thumb_token = Some("poster".into());
+    a.thumb_enc_idx = Some("2".into());
+    let m = Moment {
+        id: "thumbnail".into(),
+        timestamp_ms: 42,
+        media: vec![a],
+        ..Default::default()
+    };
+    store.ingest_source(&SimpleMomentSource(vec![m])).unwrap();
+    let rep = archive_moments_media_async(db.clone(), home.clone(), true, 1)
+        .await
+        .unwrap();
+    server.await.unwrap();
+    assert_eq!((rep.archived_files, rep.failed_files), (1, 1));
+    let stats = compute_moments_vault_stats(&db, &home).unwrap();
+    assert_eq!(
+        (
+            stats.archived_media_items,
+            stats.preview_only_items,
+            stats.waiting_items
+        ),
+        (0, 1, 1)
+    );
+}

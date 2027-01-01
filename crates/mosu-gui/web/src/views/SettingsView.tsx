@@ -216,7 +216,7 @@ export function SettingsView({
                     <div>
                       <div className="text-sm font-medium">自动保存朋友圈图片和视频</div>
                       <div className="text-xs text-[var(--text-muted)]">
-                        先读取本地缓存。开启后会尝试下载缺失的媒体文件。
+                        运行期间备份微信朋友圈缓存，并在同步后下载可用媒体。未同步或已过期的内容可能无法补存。
                       </div>
                     </div>
                     <Button
@@ -227,7 +227,7 @@ export function SettingsView({
                         void handleSave({ moments_download_media: next });
                       }}
                     >
-                      {momentsDownloadMedia ? '已开启永久留存' : '仅使用本地缓存'}
+                      {momentsDownloadMedia ? '已开启自动保存' : '已关闭自动保存'}
                     </Button>
                   </div>
 

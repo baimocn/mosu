@@ -144,10 +144,50 @@ pub enum MediaKind {
     Other,
 }
 
+/// Stable reason codes shared by the local archive worker and desktop views.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchiveProblem {
+    MissingToken,
+    Expired,
+    AccessDenied,
+    NoUrl,
+    BlockedUrl,
+    Oversize,
+    Unavailable,
+    Rejected,
+    RateLimited,
+    Network,
+    Service,
+    Incomplete,
+    Storage,
+    Decode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveFailure {
+    pub reason: ArchiveProblem,
+    pub http_status: Option<u16>,
+    pub attempts: u32,
+    pub last_attempt_ms: i64,
+    pub retry_at_ms: Option<i64>,
+}
+
 /// Reference to an attached or embedded media asset.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct MediaRef {
     pub kind: MediaKind,
+    /// WeChat media identity within the feed. Keep as text (may exceed JS integer precision).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sns_media_id: Option<String>,
+    /// Encoded original, never served as an image or video.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_local_path: Option<String>,
+    /// Secondary WeChat cache copy verified byte-for-byte against the local original.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_local_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_failure: Option<ArchiveFailure>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub md5: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -158,6 +198,13 @@ pub struct MediaRef {
     pub url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thumb_url: Option<String>,
+    /// Preview URLs have their own metadata. Never reuse the original's credentials.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumb_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumb_enc_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumb_enc_idx: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thumb_local_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -18,16 +18,33 @@ use serde::{Deserialize, Serialize};
 
 use crate::backend::{self, GuiConfig};
 use crate::demo;
+mod retry;
+use mosu_model::types::ArchiveProblem as Problem;
+use retry::Failure;
 
 const MAX_MOMENT_IMAGE_BYTES: usize = 30 * 1024 * 1024;
 const MAX_MOMENT_VIDEO_BYTES: usize = 120 * 1024 * 1024;
 const MAX_AVATAR_BYTES: usize = 5 * 1024 * 1024;
+
+/// The GUI holds a shared lease while its watcher owns automatic archiving.
+/// The background process probes it without waiting. Process exit releases the lease.
+pub fn watcher_lease(home: &Path) -> std::io::Result<fs::File> {
+    fs::create_dir_all(home)?;
+    fs::File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(home.join(".moments-watcher.lock"))
+}
 
 /// Summary of one Moments media archival pass.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MomentsArchiveReport {
     pub scanned_moments: usize,
     pub archived_files: usize,
+    pub cached_files: usize,
+    pub linked_sources: usize,
     pub already_archived: usize,
     pub failed_files: usize,
     pub media_root: String,
@@ -42,6 +59,11 @@ pub struct MomentsVaultStats {
     pub total_media_items: usize,
     pub archived_media_items: usize,
     pub pending_media_items: usize,
+    pub auto_save_enabled: bool,
+    pub scheduled_items: usize,
+    pub waiting_items: usize,
+    pub preview_only_items: usize,
+    pub source_only_items: usize,
     pub vault_dir: String,
     pub years: Vec<i32>,
 }
@@ -82,7 +104,10 @@ pub fn resolve_archived_moment_media(mosu_home: &Path, raw: &str) -> Option<Path
         root.join(candidate)
     };
     let canonical = fs::canonicalize(&joined).ok()?;
-    if canonical.starts_with(&canonical_root) && canonical.is_file() {
+    if canonical.starts_with(&canonical_root)
+        && canonical.is_file()
+        && canonical.metadata().ok()?.len() > 0
+    {
         Some(canonical)
     } else {
         None
@@ -278,6 +303,10 @@ pub fn decrypt_wechat_sns_media(
 
 fn build_sns_cdn_url(base_url: &str, token: Option<&str>, enc_idx: Option<&str>) -> String {
     let mut url = base_url.trim().to_string();
+    // A signed URL without a separate token is already complete.
+    if token.is_none_or(|t| t.trim().is_empty()) || url.contains("token=") {
+        return url;
+    }
     if let Some(tok) = token.map(str::trim).filter(|s| !s.is_empty())
         && !url.contains("token=")
     {
@@ -322,22 +351,13 @@ fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建归档目录失败: {e}"))?;
     }
-    let tmp = path.with_extension("tmp_part");
-    fs::write(&tmp, bytes).map_err(|e| format!("写入归档媒体失败: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-    }
-    if let Err(first) = fs::rename(&tmp, path) {
-        if path.exists() {
-            let _ = fs::remove_file(path);
-            fs::rename(&tmp, path).map_err(|e| format!("替换归档媒体失败: {e}"))?;
-        } else {
-            let _ = fs::remove_file(&tmp);
-            return Err(format!("提交归档媒体失败: {first}"));
-        }
-    }
+    use std::io::Write;
+    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))
+        .map_err(|e| e.to_string())?;
+    tmp.write_all(bytes)
+        .and_then(|_| tmp.as_file().sync_all())
+        .map_err(|e| e.to_string())?;
+    tmp.persist(path).map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -397,6 +417,82 @@ fn index_local_sns_cache(wechat_root: &Path) -> HashMap<String, PathBuf> {
     map
 }
 
+// WeChat may evict cached previews before the feed supplies a matching media ID.
+// Copy by cache identity only. Never guess a post from times, authors or order.
+fn preserve_sns_cache(
+    root: &Path,
+    vault: &Path,
+    cache: &HashMap<String, PathBuf>,
+    key: Option<&[u8; 16]>,
+) -> usize {
+    let Ok(base) = root.join("cache").canonicalize() else {
+        return 0;
+    };
+    let mut count = 0;
+    for (id, path) in cache {
+        if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let Ok(real) = path.canonicalize() else {
+            continue;
+        };
+        let Ok(rel) = real.strip_prefix(&base) else {
+            continue;
+        };
+        let parts = rel.iter().collect::<Vec<_>>();
+        if parts.len() != 5
+            || parts[1] != "Sns"
+            || !(parts[2] == "Img" || parts[2] == "Video")
+            || real.extension().is_some_and(|e| e == "tmp")
+        {
+            continue;
+        }
+        let Some(month) = parts[0]
+            .to_str()
+            .filter(|v| v.len() == 7 && v.bytes().all(|b| b.is_ascii_digit() || b == b'-'))
+        else {
+            continue;
+        };
+        let Ok(meta) = real.metadata() else { continue };
+        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_MOMENT_VIDEO_BYTES as u64 {
+            continue;
+        }
+        let dir = vault.join("wechat-cache").join(month);
+        let stem = format!("{id}-{}", meta.len());
+        if [
+            "jpg", "jpeg", "png", "gif", "webp", "mp4", "heic", "bmp", "wxgf",
+        ]
+        .iter()
+        .any(|ext| {
+            dir.join(format!("{stem}.{ext}"))
+                .metadata()
+                .is_ok_and(|m| m.len() > 0)
+        }) {
+            continue;
+        }
+        let Ok(raw) = fs::read(real) else { continue };
+        if raw.len() as u64 != meta.len() {
+            continue;
+        }
+        let ext = sniff_media_ext(&raw);
+        let (bytes, ext) = if ext == "bin" {
+            let Some(decoded) = decode_image(&raw, key.map(|k| k.as_slice())) else {
+                continue;
+            };
+            decoded
+        } else {
+            (raw, ext)
+        };
+        if ext != "bin"
+            && !bytes.is_empty()
+            && atomic_write_private(&dir.join(format!("{stem}.{ext}")), &bytes).is_ok()
+        {
+            count += 1;
+        }
+    }
+    count
+}
+
 fn parse_img_key(hex_opt: Option<&str>) -> Option<[u8; 16]> {
     let raw = hex_opt?.trim();
     if raw.is_empty() {
@@ -418,22 +514,59 @@ async fn fetch_and_decode_remote(
     enc_idx: Option<&str>,
     enc_key: Option<&str>,
     max_bytes: usize,
-) -> Option<(Vec<u8>, &'static str)> {
+    source_copy: Option<&Path>,
+) -> Result<(Vec<u8>, &'static str), Failure> {
     let full_url = build_sns_cdn_url(url, token, enc_idx);
-    let resp = client.get(&full_url).send().await.ok()?;
-    if !resp.status().is_success() {
-        return None;
+    let mut target = reqwest::Url::parse(&full_url).map_err(|_| Problem::BlockedUrl)?;
+    let host = target.host_str().ok_or(Problem::BlockedUrl)?;
+    if host.ends_with(".qpic.cn") || host.ends_with(".qq.com") {
+        target
+            .set_scheme("https")
+            .map_err(|_| Problem::BlockedUrl)?;
+    } else if !cfg!(debug_assertions) || !matches!(host, "127.0.0.1" | "localhost" | "[::1]") {
+        return Err(Problem::BlockedUrl.into());
+    }
+    let mut resp = client
+        .get(target)
+        .send()
+        .await
+        .map_err(|_| Problem::Network)?;
+    if resp.status() != reqwest::StatusCode::OK {
+        return Err(Failure::http(resp.status().as_u16(), resp.headers()));
     }
     if let Some(cl) = resp.content_length()
         && cl as usize > max_bytes
     {
-        return None;
+        return Err(Problem::Oversize.into());
     }
-    let bytes = resp.bytes().await.ok()?;
-    if bytes.is_empty() || bytes.len() > max_bytes {
-        return None;
+    let expected = resp.content_length();
+    let media_response = resp
+        .headers()
+        .get("content-type")
+        .and_then(|h| h.to_str().ok())
+        .is_some_and(|v| {
+            v.starts_with("image/") || v.starts_with("video/") || v == "application/octet-stream"
+        });
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|_| Problem::Incomplete)? {
+        if bytes.len() + chunk.len() > max_bytes {
+            return Err(Problem::Oversize.into());
+        }
+        bytes.extend_from_slice(&chunk);
     }
-    decrypt_wechat_sns_media(&bytes, enc_key)
+    if bytes.is_empty() || expected.is_some_and(|n| n != bytes.len() as u64) {
+        return Err(Problem::Incomplete.into());
+    }
+    let decoded = decrypt_wechat_sns_media(&bytes, enc_key);
+    if decoded.is_none()
+        && enc_key.is_some()
+        && media_response
+        && bytes.len() > 512
+        && let Some(path) = source_copy
+    {
+        atomic_write_private(path, &bytes).map_err(|_| Problem::Storage)?;
+    }
+    decoded.ok_or(Problem::Decode.into())
 }
 
 /// Archives Moments media permanently into `$MOSU_HOME/moments_media/<YYYY-MM>/<feed_id>/`
@@ -447,84 +580,575 @@ pub async fn archive_moments_media_async(
     allow_remote_download: bool,
     max_moments: usize,
 ) -> Result<MomentsArchiveReport, String> {
-    let vault_root = moments_media_root(&mosu_home);
-    fs::create_dir_all(&vault_root).map_err(|e| format!("创建朋友圈媒体仓失败: {e}"))?;
+    MomentsArchiveQueue {
+        manual: true,
+        ..Default::default()
+    }
+    .run(db_path, mosu_home, allow_remote_download, max_moments)
+    .await
+}
 
-    let cfg = GuiConfig::load_from(backend::default_config_path()).unwrap_or_default();
-    let img_key = parse_img_key(cfg.img_key_hex.as_deref());
-    let local_cache = backend::configured_wechat_user_dir()
-        .map(|root| index_local_sns_cache(&root))
-        .unwrap_or_default();
+fn stored(home: &Path, path: Option<&str>) -> bool {
+    path.and_then(|p| resolve_archived_moment_media(home, p))
+        .is_some()
+}
 
-    let moments = {
-        let store =
-            IndexStore::open_readonly(&db_path).map_err(|e| format!("读取朋友圈索引失败: {e}"))?;
-        let (items, _, _) = store
-            .query_moments(None, None, None, false, max_moments.max(1), 0)
-            .map_err(|e| format!("查询朋友圈失败: {e}"))?;
-        items
+// Migrate legacy m<position>-<URL digest>.source files. The position alone
+// is never evidence of identity, and ambiguous matches stay unbound.
+fn source_path(home: &Path, dir: &str, item: &MediaRef) -> Option<String> {
+    if let Some(rel) = item.source_local_path.as_ref()
+        && Path::new(rel).parent() == Some(Path::new(dir))
+        && rel.ends_with(".source")
+        && stored(home, Some(rel))
+    {
+        return Some(rel.clone());
+    }
+    let url = item.url.as_deref().filter(|u| !u.is_empty())?;
+    let suffix = format!("-{:x}.source", Md5::digest(url.as_bytes()));
+    let mut matches = fs::read_dir(moments_media_root(home).join(dir))
+        .ok()?
+        .flatten()
+        .filter_map(|file| {
+            let name = file.file_name().into_string().ok()?;
+            let idx = name.strip_prefix('m')?.strip_suffix(&suffix)?;
+            let rel = format!("{dir}/{name}");
+            (!idx.is_empty() && idx.bytes().all(|b| b.is_ascii_digit()) && stored(home, Some(&rel)))
+                .then_some(rel)
+        });
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
+}
+
+fn new_source_path(dir: &str, idx: usize, url: &str) -> String {
+    format!("{dir}/m{idx}-{:x}.source", Md5::digest(url.as_bytes()))
+}
+
+// A card can be a second rendering of the same media. Never let a card
+// request bypass a media item's cooldown or reuse its credentials.
+fn card_media(m: &Moment) -> Option<&MediaRef> {
+    let url = m.link_thumb.as_deref()?;
+    m.media
+        .iter()
+        .find(|a| a.thumb_url.as_deref() == Some(url) || a.url.as_deref() == Some(url))
+}
+
+fn pending(m: &Moment, home: &Path, remote: bool, manual: bool) -> bool {
+    m.media.iter().any(|a| {
+        let missing = !stored(home, a.local_path.as_deref());
+        if missing && !manual && !retry::due(a, chrono::Utc::now().timestamp_millis()) {
+            return false;
+        }
+        (missing
+            && (a.md5.is_some()
+                || a.cache_local_path.is_some()
+                || remote
+                || source_path(
+                    home,
+                    &format!(
+                        "{}/{}",
+                        month_bucket(m.timestamp_ms),
+                        sanitize_id_component(&m.id)
+                    ),
+                    a,
+                )
+                .is_some()))
+            || (remote
+                && (missing || a.kind == MediaKind::Video)
+                && a.thumb_url.is_some()
+                && !stored(home, a.thumb_local_path.as_deref()))
+    }) || (remote
+        && card_media(m).is_none()
+        && m.link_thumb
+            .as_deref()
+            .is_some_and(|v| v.starts_with("https://") || v.starts_with("http://")))
+}
+
+fn signature(m: &Moment) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    for a in &m.media {
+        (
+            &a.md5,
+            &a.url,
+            &a.thumb_url,
+            &a.thumb_token,
+            &a.thumb_enc_key,
+            &a.thumb_enc_idx,
+            &a.token,
+            &a.enc_key,
+            &a.enc_idx,
+        )
+            .hash(&mut h);
+    }
+    m.link_thumb.hash(&mut h);
+    h.finish()
+}
+
+// File sizes only narrow candidates. Never use dimensions, proximity in time,
+// or ordering to identify a photo. A backup must match every byte.
+fn link_cache_copies(db: &Path, home: &Path) -> Result<usize, String> {
+    let root = moments_media_root(home);
+    let mut files: HashMap<u64, Vec<String>> = HashMap::new();
+    let Ok(months) = fs::read_dir(root.join("wechat-cache")) else {
+        return Ok(0);
     };
-
-    let client = reqwest::Client::builder()
-        .user_agent("MicroMessenger Client")
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(45))
-        .build()
-        .map_err(|e| format!("创建媒体下载客户端失败: {e}"))?;
-
-    let mut report = MomentsArchiveReport {
-        scanned_moments: moments.len(),
-        media_root: vault_root.display().to_string(),
-        ..MomentsArchiveReport::default()
-    };
-
-    let mut pending_updates: Vec<(SourceKind, String, Vec<MediaRef>, Option<String>)> = Vec::new();
-
-    for moment in moments {
-        let bucket = month_bucket(moment.timestamp_ms);
-        let feed_dir = sanitize_id_component(&moment.id);
-        let mut updated_media = moment.media.clone();
-        let mut changed = false;
-
-        for (idx, item) in updated_media.iter_mut().enumerate() {
-            // Check if already permanently archived
-            if let Some(lp) = item.local_path.as_deref()
-                && resolve_archived_moment_media(&mosu_home, lp).is_some()
-            {
-                report.already_archived += 1;
-                // Also ensure video thumbnail is archived if missing
-                if item.kind == MediaKind::Video
-                    && item
-                        .thumb_local_path
-                        .as_deref()
-                        .and_then(|p| resolve_archived_moment_media(&mosu_home, p))
-                        .is_none()
-                    && allow_remote_download
-                    && let Some(turl) = item.thumb_url.as_deref()
-                    && let Some((bytes, ext)) = fetch_and_decode_remote(
-                        &client,
-                        turl,
-                        item.token.as_deref(),
-                        item.enc_idx.as_deref(),
-                        item.enc_key.as_deref(),
-                        MAX_MOMENT_IMAGE_BYTES,
-                    )
-                    .await
-                {
-                    let rel = format!("{bucket}/{feed_dir}/m{idx}_thumb.{ext}");
-                    if atomic_write_private(&vault_root.join(&rel), &bytes).is_ok() {
-                        item.thumb_local_path = Some(rel);
-                        report.archived_files += 1;
-                        changed = true;
-                    }
-                }
+    for month in months.flatten() {
+        if !month.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(month.path()) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_MOMENT_IMAGE_BYTES as u64 {
                 continue;
             }
+            if let Ok(rel) = entry.path().strip_prefix(&root) {
+                files
+                    .entry(meta.len())
+                    .or_default()
+                    .push(rel.to_string_lossy().into_owned());
+            }
+        }
+    }
+    if files.is_empty() {
+        return Ok(0);
+    }
+    let store = IndexStore::open_readonly(db).map_err(|e| e.to_string())?;
+    let mut writer = None;
+    let mut links = 0;
+    let mut offset = 0;
+    loop {
+        let (items, _, more) = store
+            .query_moments(None, None, None, true, 256, offset)
+            .map_err(|e| e.to_string())?;
+        offset += items.len();
+        for mut m in items {
+            if m.source != SourceKind::WeChat {
+                continue;
+            }
+            let mut changed = false;
+            for item in &mut m.media {
+                if item.kind != MediaKind::Image || stored(home, item.cache_local_path.as_deref()) {
+                    continue;
+                }
+                let Some(path) = item
+                    .local_path
+                    .as_deref()
+                    .and_then(|v| resolve_archived_moment_media(home, v))
+                else {
+                    continue;
+                };
+                let Ok(meta) = path.metadata() else { continue };
+                let Some(candidates) = files.get(&meta.len()) else {
+                    continue;
+                };
+                let Ok(bytes) = fs::read(&path) else { continue };
+                if let Some(rel) = candidates.iter().find(|rel| {
+                    resolve_archived_moment_media(home, rel).is_some_and(|other| {
+                        other != path && fs::read(other).is_ok_and(|b| b == bytes)
+                    })
+                }) {
+                    item.cache_local_path = Some(rel.clone());
+                    changed = true;
+                    links += 1;
+                }
+            }
+            if changed {
+                if writer.is_none() {
+                    writer = Some(IndexStore::open(db).map_err(|e| e.to_string())?);
+                }
+                writer
+                    .as_ref()
+                    .unwrap()
+                    .update_moment_archived_media(m.source, &m.id, &m.media, None)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        if !more {
+            break;
+        }
+    }
+    Ok(links)
+}
 
+#[derive(Default)]
+pub struct MomentsArchiveQueue {
+    retry: HashMap<(SourceKind, String), (u64, std::time::Instant, u32)>,
+    pub more: bool,
+    cache_checked: bool,
+    manual: bool,
+    next_retry_ms: Option<i64>,
+}
+
+impl MomentsArchiveQueue {
+    pub fn next_wait(&mut self) -> Duration {
+        let now = chrono::Utc::now().timestamp_millis();
+        Duration::from_millis(
+            self.next_retry_ms
+                .take()
+                .map_or(300000, |t| (t - now).clamp(1000, 300000)) as u64,
+        )
+    }
+    fn schedule(&mut self, m: &Moment) {
+        for f in m.media.iter().filter_map(|a| a.archive_failure.as_ref()) {
+            if let Some(t) = f.retry_at_ms
+                && t > chrono::Utc::now().timestamp_millis()
+            {
+                self.next_retry_ms = Some(self.next_retry_ms.map_or(t, |v| v.min(t)));
+            }
+        }
+    }
+    pub async fn run(
+        &mut self,
+        db_path: PathBuf,
+        mosu_home: PathBuf,
+        allow_remote_download: bool,
+        max_moments: usize,
+    ) -> Result<MomentsArchiveReport, String> {
+        use futures_util::{StreamExt, stream};
+        let vault_root = moments_media_root(&mosu_home);
+        fs::create_dir_all(&vault_root).map_err(|e| e.to_string())?;
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(vault_root.join(".archive.lock"))
+            .map_err(|e| e.to_string())?;
+        lock.try_lock()
+            .map_err(|_| "朋友圈媒体正在保存，请稍后再试".to_string())?;
+        self.more = false;
+        let mut report = MomentsArchiveReport {
+            media_root: vault_root.display().to_string(),
+            ..Default::default()
+        };
+        let mut moments = Vec::new();
+        {
+            let store = IndexStore::open_readonly(&db_path).map_err(|e| e.to_string())?;
+            let mut offset = 0;
+            'pages: loop {
+                let (items, _, more) = store
+                    .archive_candidates(256, offset)
+                    .map_err(|e| e.to_string())?;
+                offset += items.len();
+                for m in items {
+                    report.scanned_moments += 1;
+                    self.schedule(&m);
+                    if !pending(&m, &mosu_home, allow_remote_download, self.manual) {
+                        report.already_archived += m
+                            .media
+                            .iter()
+                            .filter(|a| stored(&mosu_home, a.local_path.as_deref()))
+                            .count();
+                        self.retry.remove(&(m.source, m.id));
+                        continue;
+                    }
+                    if self
+                        .retry
+                        .get(&(m.source, m.id.clone()))
+                        .is_some_and(|(sig, until, _)| {
+                            *until > std::time::Instant::now()
+                                && *sig == signature(&m)
+                                && !m.media.iter().any(|a| {
+                                    a.archive_failure.is_some()
+                                        && retry::due(a, chrono::Utc::now().timestamp_millis())
+                                })
+                        })
+                    {
+                        continue;
+                    }
+                    if moments.len() >= max_moments.max(1) {
+                        self.more = true;
+                        break 'pages;
+                    }
+                    moments.push(m);
+                }
+                if !more {
+                    break;
+                }
+            }
+        }
+        let cfg = GuiConfig::load_from(backend::default_config_path())?;
+        let img_key = parse_img_key(cfg.img_key_hex.as_deref());
+        let wechat = backend::configured_wechat_user_dir();
+        let local_cache = wechat
+            .as_deref()
+            .map(index_local_sns_cache)
+            .unwrap_or_default();
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent("MicroMessenger Client")
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(45))
+            .build()
+            .map_err(|e| format!("创建媒体下载客户端失败: {e}"))?;
+
+        let manual = self.manual;
+        let mut work = stream::iter(moments)
+            .map(|moment| {
+                archive_one(
+                    moment,
+                    &mosu_home,
+                    &vault_root,
+                    &local_cache,
+                    img_key,
+                    &client,
+                    allow_remote_download,
+                    manual,
+                )
+            })
+            .buffer_unordered(3);
+        let mut writer = None;
+        while let Some((m, r)) = work.next().await {
+            self.schedule(&m);
+            if r.archived_files > 0
+                || r.linked_sources > 0
+                || (allow_remote_download && r.failed_files > 0)
+            {
+                if writer.is_none() {
+                    writer = Some(IndexStore::open(&db_path).map_err(|e| e.to_string())?);
+                }
+                let thumb = m
+                    .link_thumb
+                    .as_deref()
+                    .filter(|v| stored(&mosu_home, Some(v)));
+                writer
+                    .as_ref()
+                    .unwrap()
+                    .update_moment_archived_media(m.source, &m.id, &m.media, thumb)
+                    .map_err(|e| e.to_string())?;
+                report.updated_moments += 1;
+            }
+            report.linked_sources += r.linked_sources;
+            report.archived_files += r.archived_files;
+            report.failed_files += r.failed_files;
+            report.already_archived += r.already_archived;
+            let key = (m.source, m.id.clone());
+            if pending(&m, &mosu_home, allow_remote_download, false) {
+                let sig = signature(&m);
+                let step = self
+                    .retry
+                    .get(&key)
+                    .filter(|v| v.0 == sig)
+                    .map_or(0, |v| (v.2 + 1).min(5));
+                self.retry.insert(
+                    key,
+                    (
+                        sig,
+                        std::time::Instant::now() + Duration::from_secs(300 << step),
+                        step,
+                    ),
+                );
+            } else {
+                self.retry.remove(&key);
+            }
+        }
+        // Attempt expiring originals first. Bulk cache copying and matching can wait
+        // until the last batch; the next wake always rechecks the newest items.
+        if report.archived_files > 0 {
+            self.cache_checked = false;
+        }
+        if !self.more {
+            if allow_remote_download && let Some(root) = wechat.as_deref() {
+                report.cached_files =
+                    preserve_sns_cache(root, &vault_root, &local_cache, img_key.as_ref());
+            }
+            if !self.cache_checked || report.cached_files > 0 {
+                link_cache_copies(&db_path, &mosu_home)?;
+                self.cache_checked = true;
+            }
+        }
+        Ok(report)
+    }
+}
+
+// Optional Linux reader uses the original media metadata from WeChat.
+// No account DB, URLs, paths, or credentials are passed on the command line.
+#[cfg(target_os = "linux")]
+fn read_moment_source(path: &Path, key: &str, video: bool) -> Option<(Vec<u8>, &'static str)> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    if key.is_empty() || key.len() > 20 || !key.bytes().all(|v| v.is_ascii_digit()) {
+        return None;
+    }
+    let reader = PathBuf::from(std::env::var_os("HOME")?)
+        .join(".local/share/mosu/readers/agent-wechat-dd18662e7f057823479b9f1a308ee0db0efaa7de");
+    if !reader.is_dir() {
+        return None;
+    }
+    let limit = if video {
+        MAX_MOMENT_VIDEO_BYTES
+    } else {
+        MAX_MOMENT_IMAGE_BYTES
+    };
+    let meta = path.symlink_metadata().ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > limit as u64 {
+        return None;
+    }
+    let mut input = fs::File::open(path).ok()?;
+    let mut child = Command::new("/usr/bin/python3")
+        .env_clear()
+        .args(["-IB", "-c", include_str!("moments_reader.py")])
+        .arg(reader)
+        .arg(if video { "video" } else { "image" })
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut pipe = child.stdin.take()?;
+    let sent = writeln!(pipe, "{key}").and_then(|_| std::io::copy(&mut input, &mut pipe));
+    drop(pipe);
+    let output = child.wait_with_output().ok()?;
+    if !output.status.success()
+        || sent.ok()? != meta.len()
+        || output.stdout.len() as u64 != meta.len()
+    {
+        return None;
+    }
+    let ext = sniff_media_ext(&output.stdout);
+    if (video && ext == "mp4") || (!video && matches!(ext, "jpg" | "jpeg" | "png" | "gif" | "webp"))
+    {
+        Some((output.stdout, ext))
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn video_poster(path: &Path) -> Option<Vec<u8>> {
+    let p = std::process::Command::new("/usr/bin/ffmpeg")
+        .args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file",
+            "-f",
+            "mov",
+            "-i",
+        ])
+        .arg(path)
+        .args([
+            "-map",
+            "0:v:0",
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale=480:-2",
+            "-f",
+            "image2pipe",
+            "-c:v",
+            "mjpeg",
+            "pipe:1",
+        ])
+        .output()
+        .ok()?;
+    (p.status.success()
+        && p.stdout.starts_with(&[255, 216, 255])
+        && p.stdout.len() <= MAX_MOMENT_IMAGE_BYTES)
+        .then_some(p.stdout)
+}
+
+async fn fetch_preview(
+    client: &reqwest::Client,
+    item: &MediaRef,
+    url: &str,
+) -> Option<(Vec<u8>, &'static str)> {
+    // The local reader consumes a file. Keep any encoded preview private and
+    // temporary, distinct from the permanent source for the original.
+    let temp = if cfg!(target_os = "linux") && item.thumb_enc_key.is_some() {
+        tempfile::tempdir().ok()
+    } else {
+        None
+    };
+    let path = temp.as_ref().map(|dir| dir.path().join("preview.source"));
+    let result = fetch_and_decode_remote(
+        client,
+        url,
+        item.thumb_token.as_deref(),
+        item.thumb_enc_idx.as_deref(),
+        item.thumb_enc_key.as_deref(),
+        MAX_MOMENT_IMAGE_BYTES,
+        path.as_deref(),
+    )
+    .await;
+    if let Ok((bytes, ext)) = result {
+        return (ext != "mp4").then_some((bytes, ext));
+    }
+    #[cfg(target_os = "linux")]
+    if let (Some(path), Some(key)) = (path, item.thumb_enc_key.clone())
+        && path.is_file()
+    {
+        return tokio::task::spawn_blocking(move || read_moment_source(&path, &key, false))
+            .await
+            .ok()
+            .flatten();
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn archive_one(
+    mut moment: Moment,
+    mosu_home: &Path,
+    vault_root: &Path,
+    local_cache: &HashMap<String, PathBuf>,
+    img_key: Option<[u8; 16]>,
+    client: &reqwest::Client,
+    allow_remote_download: bool,
+    manual: bool,
+) -> (Moment, MomentsArchiveReport) {
+    let mut report = MomentsArchiveReport::default();
+    let bucket = month_bucket(moment.timestamp_ms);
+    let feed_dir = sanitize_id_component(&moment.id);
+    let dir = format!("{bucket}/{feed_dir}");
+    for (idx, item) in moment.media.iter_mut().enumerate() {
+        if !manual
+            && !retry::due(item, chrono::Utc::now().timestamp_millis())
+            && !stored(mosu_home, item.local_path.as_deref())
+        {
+            continue;
+        }
+        let source = source_path(mosu_home, &dir, item);
+        if source.is_some() && source != item.source_local_path {
+            item.source_local_path = source.clone();
+            report.linked_sources += 1;
+        }
+        if stored(mosu_home, item.local_path.as_deref()) {
+            report.already_archived += 1;
+        } else {
+            let mut failure = Failure::from(if source.is_some() {
+                Problem::Decode
+            } else {
+                Problem::NoUrl
+            });
             let mut archived: Option<(Vec<u8>, &'static str)> = None;
 
+            // Only restore a backup if the original content-based filename still agrees.
+            if let Some(rel) = item.cache_local_path.as_deref()
+                && Path::new(rel).starts_with("wechat-cache")
+                && let Some(file) = resolve_archived_moment_media(mosu_home, rel)
+                && file
+                    .metadata()
+                    .is_ok_and(|m| m.len() <= MAX_MOMENT_IMAGE_BYTES as u64)
+                && let Ok(bytes) = fs::read(file)
+                && let Some(lp) = item.local_path.as_deref()
+                && lp.ends_with(&format!(
+                    "-{:x}.{}",
+                    Md5::digest(&bytes),
+                    sniff_media_ext(&bytes)
+                ))
+            {
+                let ext = sniff_media_ext(&bytes);
+                archived = Some((bytes, ext));
+            }
             // Step 1: Try offline WeChat local SNS cache first
-            if let Some(md5) = item.md5.as_deref()
+            if archived.is_none()
+                && let Some(md5) = item.md5.as_deref()
                 && let Some(cache_path) = local_cache.get(&md5.to_ascii_lowercase())
                 && let Ok(raw) = fs::read(cache_path)
             {
@@ -539,118 +1163,202 @@ pub async fn archive_moments_media_async(
                 }
             }
 
-            // Step 2: Optional remote CDN download + ISAAC64 decrypt while token is valid
-            if archived.is_none() && allow_remote_download {
+            // Keep the previous source linked until a replacement has actually landed.
+            // A refreshed URL may provide a usable original after a previous decode failure.
+            let replacement = source
+                .as_ref()
+                .zip(item.url.as_ref())
+                .is_some_and(|(path, url)| {
+                    !path.ends_with(&format!("-{:x}.source", Md5::digest(url.as_bytes())))
+                });
+            if archived.is_none() && allow_remote_download && (source.is_none() || replacement) {
                 let max_bytes = if item.kind == MediaKind::Video {
                     MAX_MOMENT_VIDEO_BYTES
                 } else {
                     MAX_MOMENT_IMAGE_BYTES
                 };
                 if let Some(url) = item.url.as_deref() {
-                    archived = fetch_and_decode_remote(
-                        &client,
+                    let rel = new_source_path(&dir, idx, url);
+                    match fetch_and_decode_remote(
+                        client,
                         url,
                         item.token.as_deref(),
                         item.enc_idx.as_deref(),
                         item.enc_key.as_deref(),
                         max_bytes,
+                        Some(&vault_root.join(&rel)),
                     )
-                    .await;
-                }
-                // Fallback to thumbnail if original expired/unavailable (for images)
-                if archived.is_none()
-                    && item.kind != MediaKind::Video
-                    && let Some(turl) = item.thumb_url.as_deref()
-                {
-                    archived = fetch_and_decode_remote(
-                        &client,
-                        turl,
-                        item.token.as_deref(),
-                        item.enc_idx.as_deref(),
-                        item.enc_key.as_deref(),
-                        MAX_MOMENT_IMAGE_BYTES,
-                    )
-                    .await;
+                    .await
+                    {
+                        Ok(data) => archived = Some(data),
+                        Err(err) => failure = err,
+                    }
+                    if stored(mosu_home, Some(&rel))
+                        && item.source_local_path.as_ref() != Some(&rel)
+                    {
+                        item.source_local_path = Some(rel);
+                        report.linked_sources += 1;
+                    }
                 }
             }
-
-            if let Some((bytes, ext)) = archived {
-                let rel = format!("{bucket}/{feed_dir}/m{idx}.{ext}");
+            #[cfg(target_os = "linux")]
+            if archived.is_none()
+                && let Some(rel) = source_path(mosu_home, &dir, item)
+                && let Some(path) = resolve_archived_moment_media(mosu_home, &rel)
+                && let Some(key) = item.enc_key.clone()
+            {
+                let video = item.kind == MediaKind::Video;
+                archived =
+                    tokio::task::spawn_blocking(move || read_moment_source(&path, &key, video))
+                        .await
+                        .ok()
+                        .flatten();
+            }
+            if archived.is_some() {
+                failure = Problem::Decode.into();
+            }
+            if let Some((bytes, ext)) =
+                archived.filter(|(_, ext)| (*ext == "mp4") == (item.kind == MediaKind::Video))
+            {
+                let rel = format!("{bucket}/{feed_dir}/m{idx}-{:x}.{ext}", Md5::digest(&bytes));
                 if atomic_write_private(&vault_root.join(&rel), &bytes).is_ok() {
                     item.local_path = Some(rel);
+                    item.archive_failure = None;
                     item.size_bytes = Some(bytes.len() as u64);
                     report.archived_files += 1;
-                    changed = true;
                 } else {
-                    report.failed_files += 1;
+                    failure = Problem::Storage.into();
                 }
-            } else if item.url.is_some() || item.thumb_url.is_some() || item.md5.is_some() {
+            }
+            if !stored(mosu_home, item.local_path.as_deref()) {
                 report.failed_files += 1;
-            }
-
-            // For videos, also archive the poster thumbnail separately if available
-            if item.kind == MediaKind::Video
-                && item
-                    .thumb_local_path
-                    .as_deref()
-                    .and_then(|p| resolve_archived_moment_media(&mosu_home, p))
-                    .is_none()
-                && allow_remote_download
-                && let Some(turl) = item.thumb_url.as_deref()
-                && let Some((bytes, ext)) = fetch_and_decode_remote(
-                    &client,
-                    turl,
-                    item.token.as_deref(),
-                    item.enc_idx.as_deref(),
-                    item.enc_key.as_deref(),
-                    MAX_MOMENT_IMAGE_BYTES,
-                )
-                .await
-            {
-                let rel = format!("{bucket}/{feed_dir}/m{idx}_thumb.{ext}");
-                if atomic_write_private(&vault_root.join(&rel), &bytes).is_ok() {
-                    item.thumb_local_path = Some(rel);
-                    report.archived_files += 1;
-                    changed = true;
+                if allow_remote_download {
+                    failure.record(item, chrono::Utc::now().timestamp_millis());
                 }
             }
         }
-
-        // Archive link card thumbnail if remote URL
-        let mut new_link_thumb: Option<String> = None;
-        if let Some(lt) = moment.link_thumb.as_deref()
-            && (lt.starts_with("http://") || lt.starts_with("https://"))
-            && allow_remote_download
-            && let Some((bytes, ext)) =
-                fetch_and_decode_remote(&client, lt, None, None, None, MAX_MOMENT_IMAGE_BYTES).await
+        #[cfg(target_os = "linux")]
+        if item.kind == MediaKind::Video
+            && !stored(mosu_home, item.thumb_local_path.as_deref())
+            && let Some(path) = item
+                .local_path
+                .as_deref()
+                .and_then(|v| resolve_archived_moment_media(mosu_home, v))
+            && let Ok(Some(bytes)) = tokio::task::spawn_blocking(move || video_poster(&path)).await
         {
-            let rel = format!("{bucket}/{feed_dir}/card_thumb.{ext}");
+            let rel = format!("{dir}/m{idx}_thumb-{:x}.jpg", Md5::digest(&bytes));
             if atomic_write_private(&vault_root.join(&rel), &bytes).is_ok() {
-                new_link_thumb = Some(rel);
+                item.thumb_local_path = Some(rel);
                 report.archived_files += 1;
-                changed = true;
             }
         }
-
-        if changed {
-            pending_updates.push((moment.source, moment.id, updated_media, new_link_thumb));
+        // Never count a thumbnail or poster as the original.
+        if (item.kind == MediaKind::Video || !stored(mosu_home, item.local_path.as_deref()))
+            && item
+                .thumb_local_path
+                .as_deref()
+                .and_then(|p| resolve_archived_moment_media(mosu_home, p))
+                .is_none()
+            && allow_remote_download
+            && let Some(turl) = item.thumb_url.as_deref()
+            && Some(turl) != item.url.as_deref()
+            && let Some((bytes, ext)) = fetch_preview(client, item, turl).await
+        {
+            let rel = format!(
+                "{bucket}/{feed_dir}/m{idx}_thumb-{:x}.{ext}",
+                Md5::digest(&bytes)
+            );
+            if atomic_write_private(&vault_root.join(&rel), &bytes).is_ok() {
+                item.thumb_local_path = Some(rel);
+                report.archived_files += 1;
+            }
         }
     }
 
-    if !pending_updates.is_empty() {
-        let store = IndexStore::open(&db_path)
-            .map_err(|e| format!("打开索引回写朋友圈媒体路径失败: {e}"))?;
-        for (source, id, media, link_thumb) in pending_updates {
-            if store
-                .update_moment_archived_media(source, &id, &media, link_thumb.as_deref())
-                .is_ok()
-            {
-                report.updated_moments += 1;
-            }
+    // Only a distinct card URL needs its own download.
+    if card_media(&moment).is_none()
+        && let Some(lt) = moment.link_thumb.as_deref()
+        && (lt.starts_with("http://") || lt.starts_with("https://"))
+        && allow_remote_download
+        && let Ok((bytes, ext)) =
+            fetch_and_decode_remote(client, lt, None, None, None, MAX_MOMENT_IMAGE_BYTES, None)
+                .await
+    {
+        let rel = format!("{bucket}/{feed_dir}/card_thumb.{ext}");
+        if atomic_write_private(&vault_root.join(&rel), &bytes).is_ok() {
+            moment.link_thumb = Some(rel);
+            report.archived_files += 1;
         }
     }
 
-    Ok(report)
+    (moment, report)
+}
+
+/// Use the same file checks as the banner. Stale index paths must not produce
+/// a broken lightbox or count as a successful archive.
+pub fn check_display_paths(home: &Path, m: &mut Moment) -> bool {
+    let mut missing = false;
+    for a in &mut m.media {
+        if !stored(home, a.local_path.as_deref()) {
+            a.local_path = None;
+            missing = true;
+        } else {
+            a.archive_failure = None;
+        }
+        if !stored(home, a.thumb_local_path.as_deref()) {
+            a.thumb_local_path = None;
+        }
+    }
+    if let Some(a) = card_media(m) {
+        m.link_thumb = a.thumb_local_path.clone().or_else(|| {
+            if a.kind == MediaKind::Image {
+                a.local_path.clone()
+            } else {
+                None
+            }
+        });
+    }
+    missing
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn pending_moments_page(
+    db: &Path,
+    home: &Path,
+    author: Option<&str>,
+    keyword: Option<&str>,
+    year: Option<i32>,
+    limit: usize,
+    offset: usize,
+) -> Result<backend::MomentPage, String> {
+    let store = IndexStore::open_readonly(db).map_err(|e| e.to_string())?;
+    let mut items = Vec::new();
+    let mut total = 0;
+    let mut scanned = 0;
+    let limit = limit.clamp(1, 500);
+    loop {
+        let (page, _, more) = store
+            .query_moments(author, keyword, year, true, 256, scanned)
+            .map_err(|e| e.to_string())?;
+        scanned += page.len();
+        for mut m in page {
+            if check_display_paths(home, &mut m) {
+                if total >= offset && items.len() < limit {
+                    items.push(m);
+                }
+                total += 1;
+            }
+        }
+        if !more {
+            break;
+        }
+    }
+    Ok(backend::MomentPage {
+        items,
+        total,
+        offset,
+        has_more: offset.saturating_add(limit) < total,
+    })
 }
 
 /// Computes local permanence statistics for the Moments archive banner.
@@ -660,36 +1368,60 @@ pub fn compute_moments_vault_stats(
 ) -> Result<MomentsVaultStats, String> {
     let vault_root = moments_media_root(mosu_home);
     let store = IndexStore::open_readonly(db_path).map_err(|e| format!("读取索引失败: {e}"))?;
-    let (items, total, _) = store
-        .query_moments(None, None, None, false, 10_000, 0)
-        .map_err(|e| format!("统计朋友圈失败: {e}"))?;
-
     let mut stats = MomentsVaultStats {
-        total_moments: total,
+        auto_save_enabled: GuiConfig::load_from(backend::default_config_path())
+            .is_ok_and(|cfg| cfg.moments_download_media),
         vault_dir: vault_root.display().to_string(),
         ..MomentsVaultStats::default()
     };
     let mut year_set = std::collections::BTreeSet::new();
-    for m in &items {
-        if let Some(dt) = Local.timestamp_millis_opt(m.timestamp_ms).single() {
-            use chrono::Datelike;
-            year_set.insert(dt.year());
-        }
-        if !m.media.is_empty() {
-            stats.moments_with_media += 1;
-        }
-        for item in &m.media {
-            stats.total_media_items += 1;
-            let local_ok = item
-                .local_path
-                .as_deref()
-                .and_then(|p| resolve_archived_moment_media(mosu_home, p))
-                .is_some();
-            if local_ok {
-                stats.archived_media_items += 1;
-            } else {
-                stats.pending_media_items += 1;
+    loop {
+        let (items, _, more) = store
+            .query_moments(None, None, None, false, 256, stats.total_moments)
+            .map_err(|e| format!("统计朋友圈失败: {e}"))?;
+        stats.total_moments += items.len();
+        for m in &items {
+            if let Some(dt) = Local.timestamp_millis_opt(m.timestamp_ms).single() {
+                use chrono::Datelike;
+                year_set.insert(dt.year());
             }
+            if !m.media.is_empty() {
+                stats.moments_with_media += 1;
+            }
+            let dir = format!(
+                "{}/{}",
+                month_bucket(m.timestamp_ms),
+                sanitize_id_component(&m.id)
+            );
+            for item in &m.media {
+                stats.total_media_items += 1;
+                let local_ok = item
+                    .local_path
+                    .as_deref()
+                    .and_then(|p| resolve_archived_moment_media(mosu_home, p))
+                    .is_some();
+                if local_ok {
+                    stats.archived_media_items += 1;
+                } else {
+                    stats.pending_media_items += 1;
+                    if let Some(failure) = &item.archive_failure {
+                        if failure.retry_at_ms.is_some() {
+                            stats.scheduled_items += 1;
+                        } else {
+                            stats.waiting_items += 1;
+                        }
+                    }
+                    if source_path(mosu_home, &dir, item).is_some() {
+                        stats.source_only_items += 1;
+                    }
+                    if stored(mosu_home, item.thumb_local_path.as_deref()) {
+                        stats.preview_only_items += 1;
+                    }
+                }
+            }
+        }
+        if !more {
+            break;
         }
     }
     stats.years = year_set.into_iter().rev().collect();

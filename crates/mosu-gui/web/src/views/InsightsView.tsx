@@ -1,5 +1,9 @@
+import type { DiaryWorkspace } from '@/lib/useDiaryWorkspace';
+import { DiaryReview } from './DiaryReview';
+import { DiaryMemories } from './DiaryMemories';
+import { DiaryStudio } from './DiaryStudio';
 import { RoleInfo } from '@/components/ModelRoutes';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as echarts from 'echarts/core';
 import { BarChart, LineChart } from 'echarts/charts';
 import { GridComponent, TooltipComponent } from 'echarts/components';
@@ -18,7 +22,7 @@ import {
 } from 'lucide-react';
 import type {
   AnalyticsSnapshot,
-  ChatMessage,
+  DiaryDay,
   DuoInteractionReport,
   MomentPage,
   NotebookLoadResult,
@@ -50,6 +54,8 @@ echarts.use([BarChart, LineChart, TooltipComponent, GridComponent, CanvasRendere
 
 export function InsightsView({
   initialSubTab = 'analytics',
+  diaryWorkspace,
+  onSubTab,
   initialReport,
   initialMoments,
   sessions,
@@ -62,6 +68,8 @@ export function InsightsView({
   onOpenLightbox,
   onToast,
 }: {
+  diaryWorkspace: DiaryWorkspace;
+  onSubTab?: (tab: 'analytics' | 'duo' | 'moments' | 'diary') => void;
   initialSubTab?: 'analytics' | 'duo' | 'moments' | 'diary';
   initialReport: AnalyticsSnapshot;
   initialMoments: MomentPage;
@@ -86,7 +94,10 @@ export function InsightsView({
       <div className="section-navigation">
         <SubTabs
           value={subTab}
-          onChange={setSubTab}
+          onChange={(tab) => {
+            setSubTab(tab);
+            onSubTab?.(tab);
+          }}
           tabs={[
             { id: 'analytics', label: '统计与年报' },
             { id: 'duo', label: '双人报告' },
@@ -124,6 +135,7 @@ export function InsightsView({
         )}
         {subTab === 'diary' && (
           <DiarySubView
+            workspace={diaryWorkspace}
             notebook={notebook}
             demoMode={demoMode}
             onNotebookUpdated={onNotebookUpdated}
@@ -766,6 +778,7 @@ function AnalyticsSubView({
 }
 
 function DiarySubView({
+  workspace,
   notebook,
   demoMode,
   onNotebookUpdated,
@@ -773,6 +786,7 @@ function DiarySubView({
   onAskAgentForDay,
   onToast,
 }: {
+  workspace: DiaryWorkspace;
   notebook: NotebookLoadResult;
   demoMode: boolean;
   onNotebookUpdated: (nb: NotebookLoadResult) => void;
@@ -780,43 +794,82 @@ function DiarySubView({
   onAskAgentForDay: (date: string) => void;
   onToast: (msg: string) => void;
 }) {
-  const [selectedDate, setSelectedDate] = useState(todayDateKey());
+  const { selectedDate, setSelectedDate, edits, setEdits } = workspace;
   const [calYear, setCalYear] = useState(new Date().getFullYear());
   const [calMonth, setCalMonth] = useState(new Date().getMonth());
-  const [body, setBody] = useState(notebook.book.notes[todayDateKey()] || '');
-  const [dayMessages, setDayMessages] = useState<ChatMessage[]>([]);
+  const [draftDates, setDraftDates] = useState<string[]>([]);
+  const refreshDates = useCallback(() => {
+    let active = true;
+    if (!demoMode)
+      api
+        .diaryDates()
+        .then((d) => {
+          if (active) setDraftDates(d);
+        })
+        .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [demoMode]);
+  useEffect(refreshDates, [refreshDates]);
+  const [reading, setReading] = useState(false);
+  const saved = notebook.book.notes[selectedDate] ?? '';
+  const edit = edits[selectedDate];
+  const body = edit?.value ?? saved;
+  const changedElsewhere = !!edit && edit.base !== saved && body !== saved;
+  const setBody = (next: string | ((s: string) => string)) => {
+    setEdits((prev) => {
+      const value = typeof next === 'string' ? next : next(prev[selectedDate]?.value ?? saved);
+      return { ...prev, [selectedDate]: { value, base: prev[selectedDate]?.base ?? saved } };
+    });
+    setReading(false);
+  };
+  function clearEdit(date: string) {
+    setEdits((prev) => {
+      const next = { ...prev };
+      delete next[date];
+      return next;
+    });
+  }
+  const [page, setPage] = useState<{
+    date: string;
+    offset: number;
+    result?: DiaryDay;
+    error?: string;
+  }>();
+  const [request, setRequest] = useState({ date: '', offset: 0 });
+  const offset = request.date === selectedDate ? request.offset : 0;
+  const current = !demoMode && page?.date === selectedDate && page.offset === offset ? page : null;
+  const day = current?.result;
+  const dayMessages = day?.messages ?? [];
+  const [showAll, setShowAll] = useState(false);
   const [clipFilter, setClipFilter] = useState('');
   const [confirmDelete, setConfirmDelete] = useState(false);
 
   useEffect(() => {
-    setBody(notebook.book.notes[selectedDate] || '');
+    setReading(false);
+    const month = new Date(selectedDate + 'T12:00:00');
+    setCalYear(month.getFullYear());
+    setCalMonth(month.getMonth());
     setConfirmDelete(false);
-  }, [selectedDate, notebook.book.notes]);
+  }, [selectedDate]);
 
   useEffect(() => {
-    const start = parseDateStartMs(selectedDate);
-    const end = parseDateEndMs(selectedDate);
-    if (start === null || end === null) return;
+    if (demoMode) return;
     let cancelled = false;
+    setPage(undefined);
     api
-      .searchMessages({
-        keyword: '',
-        source: null,
-        session_id: null,
-        start_ts_ms: start,
-        end_ts_ms: end,
-        kinds: ['text'],
-        limit: 50,
-        offset: 0,
+      .diaryDay(selectedDate, offset)
+      .then((result) => {
+        if (!cancelled) setPage({ date: selectedDate, offset, result });
       })
-      .then((res) => {
-        if (!cancelled) setDayMessages(res.hits.map((h) => h.message));
-      })
-      .catch(() => {});
+      .catch((err) => {
+        if (!cancelled) setPage({ date: selectedDate, offset, error: String(err) });
+      });
     return () => {
       cancelled = true;
     };
-  }, [selectedDate]);
+  }, [selectedDate, offset, request, demoMode]);
 
   const calendarDays = useMemo(() => {
     const firstDay = new Date(calYear, calMonth, 1);
@@ -880,10 +933,12 @@ function DiarySubView({
                 day
               ).padStart(2, '0')}`;
               const active = dateKey === selectedDate;
-              const hasNote = Boolean(notebook.book.notes[dateKey]?.trim());
+              const hasNote = !demoMode && Boolean(notebook.book.notes[dateKey]?.trim());
+              const hasDraft = !demoMode && draftDates.includes(dateKey);
               return (
                 <button
                   key={dateKey}
+                  title={dateKey + (hasNote ? ' · 已存档' : '') + (hasDraft ? ' · 有草稿' : '')}
                   type="button"
                   onClick={() => setSelectedDate(dateKey)}
                   className={`relative flex h-8 items-center justify-center rounded-lg text-xs cursor-pointer ${
@@ -893,6 +948,9 @@ function DiarySubView({
                   }`}
                 >
                   {day}
+                  {hasDraft && !active && (
+                    <span className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full border border-[var(--accent-primary)]" />
+                  )}
                   {hasNote && !active && (
                     <span className="absolute bottom-1 h-1 w-1 rounded-full bg-[var(--accent-primary)]" />
                   )}
@@ -902,6 +960,18 @@ function DiarySubView({
           </div>
         </div>
 
+        {!demoMode && draftDates.length > 0 && (
+          <div className="space-y-2 border-t border-[var(--divider)] pt-4">
+            <h3 className="text-xs font-medium">最近的日记草稿</h3>
+            <div className="flex flex-wrap gap-1">
+              {draftDates.slice(0, 5).map((date) => (
+                <Button variant="ghost" size="xs" key={date} onClick={() => setSelectedDate(date)}>
+                  {date}
+                </Button>
+              ))}
+            </div>
+          </div>
+        )}
         <div className="space-y-2 border-t border-[var(--divider)] pt-4">
           <div className="flex items-center justify-between text-xs font-medium">
             <span>摘录库 ({notebook.book.clips.length})</span>
@@ -962,11 +1032,11 @@ function DiarySubView({
 
           <Card className="p-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2.5">
+              <div className="flex flex-wrap items-center gap-2.5">
                 <Calendar className="h-4 w-4 text-[var(--accent-primary)]" />
                 <h2 className="font-serif-cjk text-xl font-semibold">{selectedDate}</h2>
                 <PillBadge tone="neutral">
-                  {notebook.book.notes[selectedDate] ? '已存档' : '新日记'}
+                  {body !== saved ? '未保存' : saved ? '已存档' : '新日记'}
                 </PillBadge>
               </div>
               <div className="flex items-center gap-1.5">
@@ -982,95 +1052,161 @@ function DiarySubView({
               </div>
             </div>
 
-            <textarea
-              rows={9}
-              value={body}
-              onChange={(e) => setBody(e.target.value)}
-              placeholder="记录这一天的聊天回忆、复盘或想法…"
-              className="w-full rounded-xl border border-[var(--divider)] bg-[var(--bg-input)] p-3.5 text-sm leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-primary)] focus:outline-none"
-            />
+            {!demoMode && (
+              <DiaryStudio
+                onChange={refreshDates}
+                key={selectedDate}
+                date={selectedDate}
+                onJump={onJumpToMessage}
+                onToast={onToast}
+                onInsert={(text) => {
+                  setBody((prev) => (prev.trim() ? prev + '\n\n' + text : text));
+                  onToast('已追加到编辑区，保存后生效');
+                }}
+              />
+            )}
+            {!demoMode && changedElsewhere && (
+              <div className="space-y-2 text-xs text-[var(--status-warn)]" role="alert">
+                <p>这一天的正文已在其他地方更新。可以复制当前编辑内容，或合并最新正文。</p>
+                <Button
+                  variant="secondary"
+                  size="xs"
+                  onClick={() =>
+                    setEdits((prev) => ({
+                      ...prev,
+                      [selectedDate]: { base: saved, value: saved + '\n\n' + body },
+                    }))
+                  }
+                >
+                  保留两份正文
+                </Button>
+                <Button variant="ghost" size="xs" onClick={() => clearEdit(selectedDate)}>
+                  放弃本次编辑
+                </Button>
+              </div>
+            )}
+            {!demoMode && (
+              <DiaryMemories
+                key={'mem-' + selectedDate}
+                date={selectedDate}
+                events={day?.events ?? []}
+                onJump={onJumpToMessage}
+              />
+            )}
+            {!demoMode && (
+              <DiaryReview
+                notes={notebook.book.notes}
+                key={'review-' + selectedDate}
+                date={selectedDate}
+                onDay={setSelectedDate}
+                onToast={onToast}
+              />
+            )}
+            {reading || demoMode ? (
+              <article className="diary-prose">
+                {demoMode ? '演示模式下隐藏日记正文' : body || '还没有正文'}
+              </article>
+            ) : (
+              <textarea
+                aria-label="日记正文"
+                rows={7}
+                value={body}
+                onChange={(e) => setBody(e.target.value)}
+                placeholder="记录这一天的聊天回忆、复盘或想法…"
+                className="w-full rounded-xl border border-[var(--divider)] bg-[var(--bg-input)] p-3.5 text-sm leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-primary)] focus:outline-none"
+              />
+            )}
 
-            <div className="flex flex-wrap items-center gap-2">
-              <Button
-                variant="primary"
-                size="sm"
-                onClick={async () => {
-                  try {
-                    const next = await api.saveDiaryNote(selectedDate, body);
-                    onNotebookUpdated(next);
-                    onToast(`已保存 ${selectedDate} 日记`);
-                  } catch (e) {
-                    onToast(String(e));
-                  }
-                }}
-              >
-                <Save className="h-3.5 w-3.5" />
-                保存日记
-              </Button>
-              <Button
-                variant="secondary"
-                size="sm"
-                disabled={!body.trim()}
-                onClick={async () => {
-                  try {
-                    const out = await api.exportDiaryMarkdown(selectedDate, body);
-                    onToast(`已导出 Markdown：${out}`);
-                  } catch (e) {
-                    onToast(String(e));
-                  }
-                }}
-              >
-                <Download className="h-3.5 w-3.5" />
-                导出 Markdown
-              </Button>
-              <Button
-                variant="secondary"
-                size="sm"
-                disabled={!body.trim()}
-                onClick={async () => {
-                  try {
-                    const out = await api.exportDiarySvg(selectedDate, body);
-                    onToast(`已导出日记 SVG：${out}`);
-                  } catch (e) {
-                    onToast(String(e));
-                  }
-                }}
-              >
-                <FileImage className="h-3.5 w-3.5" />
-                导出 SVG 海报
-              </Button>
-              {notebook.book.notes[selectedDate] &&
-                (confirmDelete ? (
-                  <Button
-                    variant="danger"
-                    size="sm"
-                    onClick={async () => {
-                      const next = await api.deleteDiaryNote(selectedDate);
+            {!demoMode && (
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  variant="primary"
+                  disabled={changedElsewhere || !!notebook.problem}
+                  size="sm"
+                  onClick={async () => {
+                    try {
+                      const next = await api.saveDiaryNote(selectedDate, body, saved);
+                      setEdits((prev) => {
+                        const updated = { ...prev };
+                        if (updated[selectedDate]?.value === body) delete updated[selectedDate];
+                        return updated;
+                      });
                       onNotebookUpdated(next);
-                      setBody('');
-                      setConfirmDelete(false);
-                      onToast('已删除该日日记');
-                    }}
-                  >
-                    确认永久删除
-                  </Button>
-                ) : (
-                  <Button variant="ghost" size="sm" onClick={() => setConfirmDelete(true)}>
-                    <Trash2 className="h-3.5 w-3.5" />
-                    删除
-                  </Button>
-                ))}
-            </div>
+                      onToast(`已保存 ${selectedDate} 日记`);
+                    } catch (e) {
+                      onToast(String(e));
+                    }
+                  }}
+                >
+                  <Save className="h-3.5 w-3.5" />
+                  保存日记
+                </Button>
+                <Button variant="ghost" size="sm" onClick={() => setReading(!reading)}>
+                  {reading ? '继续编辑' : '阅读'}
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={!body.trim()}
+                  onClick={async () => {
+                    try {
+                      const out = await api.exportDiaryMarkdown(selectedDate, body);
+                      onToast(`已导出 Markdown：${out}`);
+                    } catch (e) {
+                      onToast(String(e));
+                    }
+                  }}
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  导出 Markdown
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={!body.trim()}
+                  onClick={async () => {
+                    try {
+                      const out = await api.exportDiarySvg(selectedDate, body);
+                      onToast(`已导出日记 SVG：${out}`);
+                    } catch (e) {
+                      onToast(String(e));
+                    }
+                  }}
+                >
+                  <FileImage className="h-3.5 w-3.5" />
+                  导出 SVG 海报
+                </Button>
+                {notebook.book.notes[selectedDate] &&
+                  (confirmDelete ? (
+                    <Button
+                      variant="danger"
+                      size="sm"
+                      onClick={async () => {
+                        const next = await api.deleteDiaryNote(selectedDate);
+                        onNotebookUpdated(next);
+                        clearEdit(selectedDate);
+                        setConfirmDelete(false);
+                        onToast('已删除该日日记');
+                      }}
+                    >
+                      确认永久删除
+                    </Button>
+                  ) : (
+                    <Button variant="ghost" size="sm" onClick={() => setConfirmDelete(true)}>
+                      <Trash2 className="h-3.5 w-3.5" />
+                      删除
+                    </Button>
+                  ))}
+              </div>
+            )}
           </Card>
 
           <Card className="p-4 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <h3 className="font-serif-cjk text-sm font-semibold">
-                  当天聊天记录（最多展示 50 条文字消息）
-                </h3>
+                <h3 className="font-serif-cjk text-sm font-semibold">当天聊天素材</h3>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <Button
                   variant="secondary"
                   size="xs"
@@ -1089,7 +1225,7 @@ function DiarySubView({
                     onToast('已插入最多 6 条当天原文');
                   }}
                 >
-                  插入原文线索
+                  插入本页前 6 条
                 </Button>
                 <Button
                   variant="secondary"
@@ -1101,6 +1237,80 @@ function DiarySubView({
                 </Button>
               </div>
             </div>
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-secondary)]">
+              <span role="status">
+                {demoMode
+                  ? '演示模式下隐藏聊天素材'
+                  : current?.error ||
+                    (!day
+                      ? '正在读取本地索引…'
+                      : `微信 ${day.wechat} · QQ ${day.qqnt} · ${day.sessions} 个会话 · 我发出 ${day.sent} 条`)}
+              </span>
+              {!demoMode && (
+                <div className="flex flex-wrap items-center gap-2">
+                  {day && day.total > 0 && (
+                    <span>
+                      {offset + 1}–{offset + dayMessages.length} / {day.total}
+                    </span>
+                  )}
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    disabled={!offset}
+                    onClick={() =>
+                      setRequest({ date: selectedDate, offset: Math.max(0, offset - 50) })
+                    }
+                  >
+                    上一页
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    disabled={!day || offset + dayMessages.length >= day.total}
+                    onClick={() => setRequest({ date: selectedDate, offset: offset + 50 })}
+                  >
+                    下一页
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    onClick={() => setRequest({ date: selectedDate, offset: 0 })}
+                  >
+                    刷新
+                  </Button>
+                </div>
+              )}
+            </div>
+            {day && day.events.length > 0 && (
+              <section className="space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h4 className="text-sm font-medium">本地筛选 · {day.events.length} 条候选线索</h4>
+                  {day.events.length > 4 && (
+                    <Button size="xs" variant="ghost" onClick={() => setShowAll(!showAll)}>
+                      {showAll ? '收起' : '展开全部'}
+                    </Button>
+                  )}
+                </div>
+                {day.events.slice(0, showAll ? undefined : 4).map(({ label, evidence: m }) => (
+                  <button
+                    type="button"
+                    key={m.source + m.id}
+                    onClick={() => onJumpToMessage(m.source, m.session_id, m.id)}
+                    title="查看聊天原文"
+                    className="flex w-full items-baseline gap-2 rounded-md py-2 text-left text-sm hover:bg-[var(--surface-hover)]"
+                  >
+                    <span className="shrink-0 text-xs tabular-nums text-[var(--text-secondary)]">
+                      {formatDateTime(m.timestamp_ms).slice(11)}
+                    </span>
+                    <span className="shrink-0 text-xs text-[var(--accent-primary)]">{label}</span>
+                    <span className="min-w-0 break-all line-clamp-2">
+                      {m.is_self ? '我' : m.sender_name} · {m.content}
+                    </span>
+                    <ArrowUpRight className="ml-auto h-4 w-4 shrink-0" />
+                  </button>
+                ))}
+              </section>
+            )}
             <div className="divide-y divide-[var(--divider)]">
               {dayMessages.map((m) => (
                 <div
@@ -1108,7 +1318,7 @@ function DiarySubView({
                   className="flex items-start justify-between gap-3 py-2 text-xs"
                 >
                   <div className="min-w-0">
-                    <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+                    <div className="flex items-center gap-1.5 text-xs text-[var(--text-muted)]">
                       <SourceBadge source={m.source} compact />
                       <span className="font-medium text-[var(--text-secondary)]">
                         {m.is_self ? '我' : maskName(m.sender_name, demoMode)}
@@ -1117,22 +1327,22 @@ function DiarySubView({
                         {formatDateTime(m.timestamp_ms).slice(11)}
                       </span>
                     </div>
-                    <div className="mt-0.5 text-[var(--text-primary)]">
+                    <div className="mt-0.5 break-all text-[var(--text-primary)]">
                       {maskContent(m.content, demoMode)}
                     </div>
                   </div>
                   <button
                     type="button"
                     onClick={() => onJumpToMessage(m.source, m.session_id, m.id)}
-                    className="shrink-0 text-[11px] text-[var(--accent-primary)] hover:underline cursor-pointer"
+                    className="shrink-0 text-xs text-[var(--accent-primary)] hover:underline cursor-pointer"
                   >
                     回原文
                   </button>
                 </div>
               ))}
-              {dayMessages.length === 0 && (
+              {day?.total === 0 && (
                 <div className="py-6 text-center text-xs text-[var(--text-muted)]">
-                  {selectedDate} 当天暂无文字聊天记录
+                  {selectedDate} 当天索引中没有聊天记录
                 </div>
               )}
             </div>

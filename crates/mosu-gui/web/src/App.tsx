@@ -1,3 +1,4 @@
+import { useDiaryWorkspace } from '@/lib/useDiaryWorkspace';
 import { ModelRoutes } from '@/components/ModelRoutes';
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import { motion } from 'motion/react';
@@ -117,6 +118,7 @@ export function App() {
   const [bootError, setBootError] = useState<string | null>(null);
   const [ui, setUi] = useState<GlobalUiState | null>(null);
   const [notebook, setNotebook] = useState<NotebookLoadResult | null>(null);
+  const diaryWorkspace = useDiaryWorkspace(notebook?.path);
   const [config, setConfig] = useState<GuiConfig | null>(null);
   const [liveSync, setLiveSync] = useState<LiveSyncStatus | null>(null);
   const [bootStage, setBootStage] = useState<BootstrapStageEvent>({
@@ -1136,15 +1138,14 @@ export function App() {
                       setReturnToAgent(true);
                       handleJumpToMessage(...args);
                     }}
-                    onAppendToDiary={async (text) => {
-                      const today = new Date().toISOString().slice(0, 10);
-                      const prev = notebook.book.notes[today] || '';
-                      const next = await api.saveDiaryNote(
-                        today,
-                        prev.trim() ? `${prev}\n\n${text}` : text
-                      );
-                      setNotebook(next);
-                      showToast(`已追加到 ${today} 日记`);
+                    onAppendToDiary={async (text, date) => {
+                      try {
+                        const next = await api.appendDiaryNote(date, text);
+                        setNotebook(next);
+                        showToast(`已追加到 ${date} 日记`);
+                      } catch (e) {
+                        showToast(String(e));
+                      }
                     }}
                     onDetachAgent={(cid) =>
                       void api.openDetachedWindow({
@@ -1167,6 +1168,8 @@ export function App() {
                 >
                   <InsightsView
                     initialSubTab={insightsSub}
+                    diaryWorkspace={diaryWorkspace}
+                    onSubTab={setInsightsSub}
                     initialReport={boot.snapshot.report}
                     initialMoments={boot.snapshot.moments}
                     sessions={boot.snapshot.sessions}

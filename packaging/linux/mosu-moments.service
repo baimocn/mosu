@@ -1,0 +1,16 @@
+[Unit]
+Description=Mosu Moments media archive
+
+[Service]
+Type=exec
+ExecStart=%h/.local/bin/mosu-moments
+Environment=MOSU_HOME=%h/.mosu
+Restart=on-failure
+RestartSec=15
+UMask=0077
+Nice=10
+NoNewPrivileges=yes
+LimitCORE=0
+
+[Install]
+WantedBy=default.target

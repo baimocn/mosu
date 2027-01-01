@@ -1733,16 +1733,15 @@ fn parse_sns_xml(
             .or_else(|| xml_tag_text(mblock, "coverUrl"))
             .map(|s| unescape_xml_entities(s.trim()))
             .filter(|s| s.starts_with("http://") || s.starts_with("https://"));
-        let enc_idx = xml_attr(mblock, "url", "enc_idx")
-            .or_else(|| xml_attr(mblock, "thumb", "enc_idx"))
-            .filter(|s| !s.is_empty());
-        let enc_key = xml_attr(mblock, "url", "key")
-            .or_else(|| xml_attr(mblock, "thumb", "key"))
-            .or_else(|| xml_attr(mblock, "enc", "key"))
-            .filter(|s| !s.is_empty());
-        let token = xml_attr(mblock, "url", "token")
-            .or_else(|| xml_attr(mblock, "thumb", "token"))
-            .filter(|s| !s.is_empty());
+        let enc_idx = xml_attr(mblock, "url", "enc_idx").filter(|s| !s.is_empty());
+        // The video payload and its cover have separate playback metadata.
+        let enc_key = if xml_tag_text(mblock, "enc").is_some_and(|v| v.trim() == "1") {
+            xml_attr(mblock, "enc", "key")
+        } else {
+            xml_attr(mblock, "url", "key")
+        }
+        .filter(|s| !s.is_empty() && s != "0");
+        let token = xml_attr(mblock, "url", "token").filter(|s| !s.is_empty());
         let size_bytes =
             xml_attr(mblock, "size", "totalSize").and_then(|s| s.trim().parse::<u64>().ok());
         let width = xml_attr(mblock, "size", "width")
@@ -1772,10 +1771,23 @@ fn parse_sns_xml(
             continue;
         }
         let mut mref = MediaRef::new(kind);
+        mref.sns_media_id = xml_tag_text(mblock, "id")
+            .map(|v| v.trim().to_owned())
+            .filter(|v| {
+                !v.is_empty() && v != "0" && v.len() <= 32 && v.bytes().all(|c| c.is_ascii_digit())
+            });
         mref.md5 = md5;
         mref.size_bytes = size_bytes;
         mref.url = url;
         mref.thumb_url = thumb_url;
+        if let Some(tag) = ["thumb", "thumbUrl", "coverUrl"].into_iter().find(|t| {
+            xml_tag_text(mblock, t)
+                .is_some_and(|v| Some(unescape_xml_entities(v.trim())) == mref.thumb_url)
+        }) {
+            mref.thumb_token = xml_attr(mblock, tag, "token").filter(|v| !v.is_empty());
+            mref.thumb_enc_idx = xml_attr(mblock, tag, "enc_idx").filter(|v| !v.is_empty());
+            mref.thumb_enc_key = xml_attr(mblock, tag, "key").filter(|v| !v.is_empty() && v != "0");
+        }
         mref.enc_key = enc_key;
         mref.enc_idx = enc_idx;
         mref.token = token;
@@ -1783,6 +1795,20 @@ fn parse_sns_xml(
         mref.height = height;
         mref.duration_secs = duration_secs;
         media.push(mref);
+    }
+    // Single-video Finder shares may have no <media><id>. The Finder object
+    // is stable across signed URL rotations; never apply it to a multi-item post.
+    if media.len() == 1
+        && media[0].kind == MediaKind::Video
+        && media[0].sns_media_id.is_none()
+        && let [feed] = iter_xml_blocks(timeline_xml, "finderFeed").as_slice()
+        && let Some(id) = xml_tag_text(feed, "objectId")
+        && !id.is_empty()
+        && id != "0"
+        && id.len() <= 32
+        && id.bytes().all(|b| b.is_ascii_digit())
+    {
+        media[0].sns_media_id = Some(format!("finder:{id}"));
     }
 
     // Likes: WeChat 4.x `<like_user_list><user_comment>` + legacy `<like>`
@@ -2049,6 +2075,30 @@ mod tests {
     use super::*;
     use crate::media::DEFAULT_XOR_KEY;
     use crate::msgparse::{T_APPMSG, T_IMAGE, T_TEXT};
+
+    #[test]
+    fn moment_media_keeps_string_ids_and_distinguishes_video_metadata() {
+        let xml=br#"<TimelineObject><id>42</id><createTime>1700000000</createTime><mediaList>
+        <media><id>19999999999999999999</id><type>6</type><url key="22">https://example.org/v</url><enc key="33">1</enc></media>
+        <media><id>123</id><type>2</type><url key="44">https://example.org/i</url><enc key="55">0</enc></media>
+        </mediaList></TimelineObject>"#;
+        let m = parse_sns_xml("42", "test", xml, &HashMap::new()).unwrap();
+        assert_eq!(
+            m.media[0].sns_media_id.as_deref(),
+            Some("19999999999999999999")
+        );
+        assert_eq!(m.media[0].enc_key.as_deref(), Some("33"));
+        assert_eq!(m.media[1].enc_key.as_deref(), Some("44"));
+    }
+
+    #[test]
+    fn finder_identity_is_independent_of_signed_url() {
+        let xml=br#"<TimelineObject><id>3</id><createTime>1700000000</createTime><finderFeed><objectId>12345</objectId><mediaList><media><mediaType>4</mediaType><url>https://example.org/video?idx=6</url><thumb token="poster">https://example.org/poster</thumb></media></mediaList></finderFeed></TimelineObject>"#;
+        let m = parse_sns_xml("3", "test", xml, &HashMap::new()).unwrap();
+        assert_eq!(m.media[0].sns_media_id.as_deref(), Some("finder:12345"));
+        assert_eq!(m.media[0].token, None);
+        assert_eq!(m.media[0].thumb_token.as_deref(), Some("poster"));
+    }
 
     fn create_mock_wechat_dir() -> TempDir {
         let dir = TempDir::new().expect("tempdir");

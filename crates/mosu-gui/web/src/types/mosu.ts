@@ -13,7 +13,21 @@ export type MessageKind =
   | 'unknown';
 export type MediaKind = 'image' | 'voice' | 'video' | 'file' | 'emoticon' | 'thumbnail' | 'other';
 
+export interface ArchiveFailure {
+  reason: 'missing_token' | 'expired' | 'access_denied' | 'unavailable' | 'rejected'
+    | 'no_url' | 'blocked_url' | 'oversize' | 'rate_limited' | 'network'
+    | 'service' | 'incomplete' | 'storage' | 'decode';
+  http_status: number | null;
+  attempts: number;
+  last_attempt_ms: number;
+  retry_at_ms: number | null;
+}
+
 export interface MediaRef {
+  archive_failure?: ArchiveFailure | null;
+  sns_media_id?: string | null;
+  source_local_path?: string | null;
+  cache_local_path?: string | null;
   kind: MediaKind;
   md5?: string | null;
   local_path?: string | null;
@@ -95,6 +109,8 @@ export interface MomentPage {
 export interface MomentsArchiveReport {
   scanned_moments: number;
   archived_files: number;
+  cached_files: number;
+  linked_sources: number;
   already_archived: number;
   failed_files: number;
   media_root: string;
@@ -107,6 +123,11 @@ export interface MomentsVaultStats {
   total_media_items: number;
   archived_media_items: number;
   pending_media_items: number;
+  auto_save_enabled: boolean;
+  scheduled_items: number;
+  waiting_items: number;
+  preview_only_items: number;
+  source_only_items: number;
   vault_dir: string;
   years: number[];
 }
@@ -740,4 +761,58 @@ export interface DuoInteractionReport {
   top_keywords: [string, number][];
   monthly: DuoMonthlyPoint[];
   kind_breakdown: [string, number][];
+}
+
+export type DiaryEvidence = Omit<ChatMessage, 'sender_id' | 'raw_type' | 'media'>;
+export interface DiaryDay {
+  date: string;
+  total: number;
+  wechat: number;
+  qqnt: number;
+  sessions: number;
+  sent: number;
+  messages: DiaryEvidence[];
+  events: DiaryEvent[];
+}
+
+export interface DiaryEvent { label: string; evidence: DiaryEvidence }
+
+export interface DiaryBasis {
+  at: number;
+  label: string;
+  who: string;
+  text: string;
+  source: SourceKind | null;
+  session: string;
+  id: string;
+}
+export interface DiaryDraft {
+  date: string;
+  auto: boolean;
+  created: number;
+  paragraphs: {text: string; refs: number[]}[];
+  basis: DiaryBasis[];
+}
+export interface DiaryTimer {
+  enabled: boolean;
+  since: string;
+  style: string;
+  hour: number;
+  last: string;
+}
+export interface DiaryMemory {
+  date: string;
+  at: number;
+  source: SourceKind;
+  session: string;
+  message: string;
+  category: string;
+  text: string;
+}
+export interface DiaryPeriod {
+  key: string;
+  start: string;
+  end: string;
+  dates: string[];
+  shortened: number;
 }

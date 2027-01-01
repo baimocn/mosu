@@ -1,11 +1,14 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Archive,
+  Clock3,
+  CircleAlert,
   BookImage,
   CheckCircle2,
   Download,
   ExternalLink,
   Film,
+  FolderOpen,
   HardDrive,
   Heart,
   Image as ImageIcon,
@@ -16,12 +19,37 @@ import {
   Search,
 } from 'lucide-react';
 import type { MediaRef, Moment, MomentPage, MomentsVaultStats, SourceKind } from '@/types/mosu';
-import { api, buildAvatarUrl, buildMomentMediaUrl } from '@/lib/ipc';
+import { api, buildAvatarUrl, buildMomentMediaUrl, onConfigChanged, onMomentsArchived } from '@/lib/ipc';
 import { formatCount, formatDateTime } from '@/lib/format';
 import { maskContent, maskName } from '@/lib/demo';
 import { Button, Card, Input, PillBadge, SourceBadge } from '@/components/ui';
 
+import { describeArchiveFailure } from '@/lib/momentStatus';
+
 const PAGE_SIZE = 40;
+
+function ArchiveDetails({ media, enabled }: { media: MediaRef[]; enabled: boolean }) {
+  const problems = media.flatMap((item, index) => {
+    if (item.local_path || !item.archive_failure) return [];
+    const status = describeArchiveFailure(item.archive_failure, enabled);
+    const kind = item.kind === 'video' ? '视频' : '图片';
+    return [{ ...status, index, label: media.length > 1 ? `第 ${index + 1} 项 · ${kind}` : kind }];
+  });
+  if (!problems.length) return null;
+  return (
+    <ul className="mt-2 space-y-1 text-xs leading-5 text-[var(--text-secondary)]">
+      {problems.map(({ index, label, reason, next, scheduled }) => (
+        <li key={index} className="flex flex-wrap items-center gap-x-2">
+          <span className="inline-flex items-center gap-1.5">
+            {scheduled ? <Clock3 className="h-3.5 w-3.5" /> : <CircleAlert className="h-3.5 w-3.5" />}
+            {label} · {reason}
+          </span>
+          <span className="text-[var(--text-muted)]">{next}</span>
+        </li>
+      ))}
+    </ul>
+  );
+}
 
 function ContactAvatar({
   source,
@@ -147,12 +175,12 @@ function MomentMediaGrid({
               ) : (
                 <div className="flex h-full w-full flex-col items-center justify-center gap-1 text-[11px] text-white/70">
                   <Film className="h-5 w-5" />
-                  <span>{mediaUrl ? '视频动态' : '待固化视频'}</span>
+                  <span>{mediaUrl ? '视频动态' : '视频未保存'}</span>
                 </div>
               )}
               <div className="absolute inset-0 flex items-center justify-center bg-black/25 group-hover:bg-black/35">
                 <span className="flex h-10 w-10 items-center justify-center rounded-full bg-black/55 text-white backdrop-blur-xs">
-                  <Play className="ml-0.5 h-5 w-5 fill-white" />
+                  {mediaUrl ? <Play className="ml-0.5 h-5 w-5 fill-white" /> : <span className="text-xs">仅封面</span>}
                 </span>
               </div>
               {item.duration_secs ? (
@@ -165,25 +193,25 @@ function MomentMediaGrid({
           );
         }
 
-        // Image tile
-        if (mediaUrl) {
+        const displayUrl = mediaUrl ?? posterUrl;
+        if (displayUrl) {
           return (
             <button
               key={idx}
               type="button"
               onClick={() =>
                 onOpenLightbox?.(
-                  mediaUrl,
+                  displayUrl,
                   `${moment.author_name} 的朋友圈图片 (${idx + 1}/${items.length})`,
                   `${formatDateTime(moment.timestamp_ms)}${moment.location ? ` · ${moment.location}` : ''}`
                 )
               }
-              className={`group overflow-hidden rounded-lg border border-[var(--divider)] bg-[var(--bg-card-elevated)] cursor-pointer ${
+              className={`group relative overflow-hidden rounded-lg border border-[var(--divider)] bg-[var(--bg-card-elevated)] cursor-pointer ${
                 single ? 'max-h-[300px] w-fit max-w-full' : 'aspect-square w-full'
               }`}
             >
               <img
-                src={mediaUrl}
+                src={displayUrl}
                 alt={`朋友圈配图 ${idx + 1}`}
                 loading="lazy"
                 className={
@@ -192,6 +220,9 @@ function MomentMediaGrid({
                     : 'h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.03]'
                 }
               />
+              {!mediaUrl && (
+                <span className="absolute bottom-1 right-1 rounded bg-black/65 px-1.5 py-0.5 text-xs text-white">仅缩略图</span>
+              )}
             </button>
           );
         }
@@ -204,7 +235,7 @@ function MomentMediaGrid({
             }`}
           >
             <ImageIcon className="h-4 w-4 opacity-70" />
-            <span>待固化原图</span>
+            <span>原图未保存</span>
           </div>
         );
       })}
@@ -229,6 +260,7 @@ export function MomentsFeedView({
   const [keyword, setKeyword] = useState('');
   const [yearFilter, setYearFilter] = useState<number | null>(null);
   const [mediaOnly, setMediaOnly] = useState(false);
+  const [pendingOnly, setPendingOnly] = useState(false);
   const [loading, setLoading] = useState(false);
   const [archiving, setArchiving] = useState(false);
   const [exportingAlbum, setExportingAlbum] = useState(false);
@@ -242,6 +274,8 @@ export function MomentsFeedView({
     }
   }, []);
 
+  const requestId = useRef(0);
+  const applied = useRef({ author: '', keyword: '', year: null as number | null, mediaOnly: false, pendingOnly: false, offset: 0 });
   const runQuery = useCallback(
     async (
       nextOffset: number,
@@ -250,12 +284,16 @@ export function MomentsFeedView({
         keyword?: string;
         year?: number | null;
         mediaOnly?: boolean;
+        pendingOnly?: boolean;
       }
     ) => {
       const a = overrides?.author ?? authorFilter;
       const k = overrides?.keyword ?? keyword;
       const y = overrides?.year !== undefined ? overrides.year : yearFilter;
       const mo = overrides?.mediaOnly !== undefined ? overrides.mediaOnly : mediaOnly;
+      const pending = overrides?.pendingOnly ?? pendingOnly;
+      const id = ++requestId.current;
+      applied.current = { author: a, keyword: k, year: y, mediaOnly: mo, pendingOnly: pending, offset: nextOffset };
       setLoading(true);
       try {
         const res = await api.queryMoments({
@@ -263,17 +301,18 @@ export function MomentsFeedView({
           keyword: k.trim() || null,
           year: y,
           mediaOnly: mo,
+          pendingOnly: pending,
           limit: PAGE_SIZE,
           offset: nextOffset,
         });
-        setPage(res);
+        if (id === requestId.current) setPage(res);
       } catch (e) {
         onToast(`查询朋友圈失败：${String(e)}`);
       } finally {
-        setLoading(false);
+        if (id === requestId.current) setLoading(false);
       }
     },
-    [authorFilter, keyword, yearFilter, mediaOnly, onToast]
+    [authorFilter, keyword, yearFilter, mediaOnly, pendingOnly, onToast]
   );
 
   useEffect(() => {
@@ -282,16 +321,28 @@ export function MomentsFeedView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  useEffect(() => {
+    const config = onConfigChanged(refreshStats).catch(() => undefined);
+    const listener = onMomentsArchived(() => {
+      void refreshStats();
+      void runQuery(applied.current.offset, applied.current);
+    }).catch(() => undefined);
+    return () => {
+      void config.then((stop) => stop?.());
+      void listener.then((stop) => stop?.());
+    };
+  }, [refreshStats, runQuery]);
+
   const handleArchiveMedia = async () => {
     setArchiving(true);
     try {
       const rep = await api.archiveMomentsMedia();
       onToast(
-        `媒体固化完成：新增留存 ${rep.archived_files} 个，已归档 ${rep.already_archived} 个${
-          rep.failed_files > 0 ? `，${rep.failed_files} 个远端已过期或未下载` : ''
+        `补存完成，新增 ${rep.archived_files} 个文件${
+          rep.failed_files > 0 ? `，${rep.failed_files} 项暂不可查看` : ''
         }`
       );
-      await Promise.all([refreshStats(), runQuery(page.offset)]);
+
     } catch (e) {
       onToast(String(e));
     } finally {
@@ -360,7 +411,7 @@ export function MomentsFeedView({
             <div className="space-y-1.5">
               <div className="flex items-center gap-2 text-xs text-[var(--text-on-rail-muted)]">
                 <BookImage className="h-4 w-4 text-[var(--rail-accent)]" />
-                <span>朋友圈永久档案 · 只增不减合并 · 本地媒体固化仓</span>
+                <span>朋友圈档案 · {demoMode ? '演示模式' : stats?.auto_save_enabled ? '自动保存已开启' : '自动保存已暂停'}</span>
               </div>
               <h2 className="font-serif-cjk text-xl font-semibold">
                 已留存 {formatCount(stats?.total_moments ?? totalCount)} 条朋友圈动态
@@ -368,18 +419,45 @@ export function MomentsFeedView({
               <div className="flex flex-wrap items-center gap-3 text-xs text-[var(--text-on-rail-muted)]">
                 <span className="inline-flex items-center gap-1">
                   <HardDrive className="h-3.5 w-3.5 text-[var(--rail-accent)]" />
-                  本地已固化 {formatCount(stats?.archived_media_items ?? 0)} /{' '}
-                  {formatCount(stats?.total_media_items ?? 0)} 项图影
+                  本地可查看 {formatCount(stats?.archived_media_items ?? 0)} /{' '}
+                  {formatCount(stats?.total_media_items ?? 0)} 项图片和视频
                 </span>
-                {(stats?.pending_media_items ?? 0) > 0 && (
-                  <span className="rounded-full bg-white/12 px-2 py-0.5 text-[11px] text-[#ffe1a8]">
-                    {stats?.pending_media_items} 项待固化
-                  </span>
+                {!demoMode && ((stats?.pending_media_items ?? 0) > 0 || pendingOnly) && (
+                  <button
+                    type="button"
+                    aria-pressed={pendingOnly}
+                    onClick={() => {
+                      const next = !pendingOnly;
+                      setPendingOnly(next);
+                      void runQuery(0, { pendingOnly: next });
+                    }}
+                    className="cursor-pointer rounded-full bg-white/15 px-2.5 py-1 font-medium text-[var(--text-on-hero)] hover:bg-white/25"
+                  >
+                    {pendingOnly ? '返回全部动态' : `仅看待补全 · ${stats?.pending_media_items} 项`}
+                  </button>
                 )}
               </div>
+              {!demoMode && !!stats?.pending_media_items && (
+                <div className="flex flex-wrap gap-x-3 text-xs text-[var(--text-on-rail-muted)]">
+                  {!!stats.preview_only_items && <span>{stats.preview_only_items} 项仅有预览</span>}
+                  {!!stats.source_only_items && <span>{stats.source_only_items} 项仅存源文件</span>}
+                  {!!stats.scheduled_items && stats.auto_save_enabled && <span>{stats.scheduled_items} 项将重试</span>}
+                  {!!stats.waiting_items && <span>{stats.waiting_items} 项需更新来源或设置</span>}
+                </div>
+              )}
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
+              <Button
+                variant="secondary"
+                size="xs"
+                disabled={demoMode}
+                onClick={() => void api.openMomentsVault().catch((err) => onToast(String(err)))}
+                className="border-white/20 bg-white/10 text-white hover:bg-white/20"
+              >
+                <FolderOpen className="h-3.5 w-3.5" />
+                打开保存目录
+              </Button>
               <Button
                 variant="secondary"
                 size="xs"
@@ -388,12 +466,13 @@ export function MomentsFeedView({
                 className="border-white/20 bg-white/10 text-white hover:bg-white/20"
               >
                 <Archive className="h-3.5 w-3.5" />
-                {archiving ? '正在固化媒体…' : '立即固化图影到本地'}
+                {archiving ? '正在补存…' : '补存媒体'}
               </Button>
               <Button
                 variant="secondary"
                 size="xs"
-                disabled={exportingAlbum || page.items.length === 0}
+                disabled={pendingOnly || exportingAlbum || page.items.length === 0}
+                title={pendingOnly ? '返回全部动态后可导出相册' : undefined}
                 onClick={() => void handleExportHtmlAlbum()}
                 className="border-white/20 bg-white/10 text-white hover:bg-white/20"
               >
@@ -470,7 +549,7 @@ export function MomentsFeedView({
               MD
             </Button>
           </div>
-          {(authorFilter || keyword || yearFilter || mediaOnly) && (
+          {(authorFilter || keyword || yearFilter || mediaOnly || pendingOnly) && (
             <div className="mt-2 flex items-center justify-between text-[11px] text-[var(--text-muted)]">
               <span>命中 {formatCount(totalCount)} 条归档动态</span>
               <button
@@ -480,7 +559,8 @@ export function MomentsFeedView({
                   setKeyword('');
                   setYearFilter(null);
                   setMediaOnly(false);
-                  void runQuery(0, { author: '', keyword: '', year: null, mediaOnly: false });
+                  setPendingOnly(false);
+                  void runQuery(0, { author: '', keyword: '', year: null, mediaOnly: false, pendingOnly: false });
                 }}
                 className="text-[var(--accent-primary)] hover:underline cursor-pointer"
               >
@@ -497,7 +577,7 @@ export function MomentsFeedView({
             const isLong = text.length > 220;
             const expanded = Boolean(expandedText[m.id]);
             const displayText = isLong && !expanded ? `${text.slice(0, 220)}…` : text;
-            const hasLocalMedia = m.media?.some(
+            const hasLocalMedia = m.media?.every(
               (item) =>
                 item.local_path &&
                 !item.local_path.startsWith('http://') &&
@@ -553,7 +633,7 @@ export function MomentsFeedView({
                             本地留存
                           </span>
                         ) : (
-                          '待固化'
+                          '待补全'
                         )}
                       </PillBadge>
                     )}
@@ -613,6 +693,10 @@ export function MomentsFeedView({
 
                   {/* Native 1 / 4 / 9-grid Media & Video */}
                   <MomentMediaGrid moment={m} demoMode={demoMode} onOpenLightbox={onOpenLightbox} />
+
+                  {!demoMode && (
+                    <ArchiveDetails media={m.media ?? []} enabled={!!stats?.auto_save_enabled} />
+                  )}
 
                   {/* Location + Timestamp footer */}
                   <div className="mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[var(--text-muted)]">
@@ -700,7 +784,7 @@ export function MomentsFeedView({
         {/* Pagination */}
         <div className="flex items-center justify-between pt-1 text-xs text-[var(--text-muted)]">
           <span>
-            第 {page.offset + 1} - {page.offset + page.items.length} 条 / 共{' '}
+            第 {page.items.length ? page.offset + 1 : 0} - {page.offset + page.items.length} 条 / 共{' '}
             {formatCount(totalCount)} 条
           </span>
           <div className="flex gap-2">

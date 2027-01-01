@@ -131,6 +131,17 @@ impl IndexStore {
         ReadOnlySqlSandbox::open(path)
     }
 
+    /// Merge only the Moments snapshot, leaving chat cursors and freshness untouched.
+    pub fn ingest_moments(&mut self, moments: &[Moment]) -> Result<usize> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        let count = upsert_moments_tx(&tx, moments)?;
+        tx.commit().map_err(db_err)?;
+        Ok(count)
+    }
+
     /// Incrementally ingests contacts, sessions, messages, and moments from `source`.
     ///
     /// If messages for `source.source_kind()` already exist in the index, this method
@@ -1088,6 +1099,9 @@ fn upsert_messages_tx(
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct MomentMetaJson {
+    /// Independent of publication order. Likes and comments must not bump old work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    archive_queued_at_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     author_avatar: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1104,6 +1118,7 @@ struct MomentMetaJson {
 
 fn moment_to_meta(m: &Moment) -> MomentMetaJson {
     MomentMetaJson {
+        archive_queued_at_ms: None,
         author_avatar: m.author_avatar.clone(),
         location: m.location.clone(),
         link_title: m.link_title.clone(),
@@ -1111,6 +1126,30 @@ fn moment_to_meta(m: &Moment) -> MomentMetaJson {
         link_thumb: m.link_thumb.clone(),
         content_style: m.content_style,
     }
+}
+
+// Never attach a cached file to a different photo after a partial or reordered sync.
+fn same_moment_media(a: &MediaRef, b: &MediaRef) -> bool {
+    if a.kind != b.kind {
+        return false;
+    }
+    if let (Some(x), Some(y)) = (&a.sns_media_id, &b.sns_media_id) {
+        if x != y {
+            return false;
+        }
+        return !matches!((&a.md5,&b.md5),(Some(l),Some(r)) if !l.eq_ignore_ascii_case(r));
+    }
+    if let (Some(x), Some(y)) = (&a.md5, &b.md5) {
+        return !x.is_empty() && x.eq_ignore_ascii_case(y);
+    }
+    if a.url.is_some() || b.url.is_some() {
+        return a.url.as_ref().is_some_and(|v| !v.is_empty()) && a.url == b.url;
+    }
+    a.thumb_url.as_ref().is_some_and(|v| !v.is_empty()) && a.thumb_url == b.thumb_url
+}
+
+fn same_download(a: &MediaRef, b: &MediaRef) -> bool {
+    a.url == b.url && a.token == b.token && a.enc_idx == b.enc_idx && a.enc_key == b.enc_key
 }
 
 fn merge_media_lists(existing: Vec<MediaRef>, incoming: &[MediaRef]) -> Vec<MediaRef> {
@@ -1121,16 +1160,27 @@ fn merge_media_lists(existing: Vec<MediaRef>, incoming: &[MediaRef]) -> Vec<Medi
         return existing;
     }
     let mut merged = Vec::with_capacity(incoming.len().max(existing.len()));
-    for (idx, inc) in incoming.iter().enumerate() {
+    let mut used = vec![false; existing.len()];
+    for inc in incoming {
         let matched = existing
             .iter()
-            .find(|old| {
-                (inc.md5.is_some() && old.md5 == inc.md5)
-                    || (inc.url.is_some() && old.url == inc.url)
-            })
-            .or_else(|| existing.get(idx));
+            .enumerate()
+            .position(|(i, old)| !used[i] && same_moment_media(inc, old))
+            .map(|i| {
+                used[i] = true;
+                &existing[i]
+            });
         let mut item = inc.clone();
         if let Some(old) = matched {
+            if item.sns_media_id.is_none() {
+                item.sns_media_id.clone_from(&old.sns_media_id);
+            }
+            if item.cache_local_path.is_none() {
+                item.cache_local_path.clone_from(&old.cache_local_path);
+            }
+            if item.source_local_path.is_none() {
+                item.source_local_path.clone_from(&old.source_local_path);
+            }
             // NEVER lose permanently archived local media paths during later syncs!
             if item.local_path.is_none() && old.local_path.is_some() {
                 item.local_path.clone_from(&old.local_path);
@@ -1144,20 +1194,24 @@ fn merge_media_lists(existing: Vec<MediaRef>, incoming: &[MediaRef]) -> Vec<Medi
             if item.size_bytes.is_none() {
                 item.size_bytes = old.size_bytes;
             }
+            // If the original URL was omitted, retain its complete metadata as one
+            // unit. Never attach an old token to a replacement URL.
             if item.url.is_none() {
                 item.url.clone_from(&old.url);
+                item.enc_key.clone_from(&old.enc_key);
+                item.enc_idx.clone_from(&old.enc_idx);
+                item.token.clone_from(&old.token);
             }
             if item.thumb_url.is_none() {
                 item.thumb_url.clone_from(&old.thumb_url);
+                item.thumb_token.clone_from(&old.thumb_token);
+                item.thumb_enc_key.clone_from(&old.thumb_enc_key);
+                item.thumb_enc_idx.clone_from(&old.thumb_enc_idx);
             }
-            if item.enc_key.is_none() {
-                item.enc_key.clone_from(&old.enc_key);
-            }
-            if item.enc_idx.is_none() {
-                item.enc_idx.clone_from(&old.enc_idx);
-            }
-            if item.token.is_none() {
-                item.token.clone_from(&old.token);
+            if same_download(old, &item) {
+                item.archive_failure.clone_from(&old.archive_failure);
+            } else {
+                item.archive_failure = None;
             }
             if item.width.is_none() {
                 item.width = old.width;
@@ -1171,6 +1225,14 @@ fn merge_media_lists(existing: Vec<MediaRef>, incoming: &[MediaRef]) -> Vec<Medi
         }
         merged.push(item);
     }
+    // Some later SNS records carry only a subset of the original album.
+    merged.extend(existing.into_iter().enumerate().filter_map(|(i, old)| {
+        (!used[i]
+            && (old.local_path.is_some()
+                || old.thumb_local_path.is_some()
+                || old.source_local_path.is_some()))
+        .then_some(old)
+    }));
     merged
 }
 
@@ -1241,6 +1303,7 @@ fn upsert_moments_tx(tx: &rusqlite::Transaction<'_>, moments: &[Moment]) -> Resu
         )
         .map_err(db_err)?;
 
+    let batch_time = current_unix_ms();
     for m in moments {
         let existing_row: Option<(String, String, String, String, String)> = select_existing
             .query_row(rusqlite::params![m.source.as_str(), &m.id], |row| {
@@ -1273,7 +1336,18 @@ fn upsert_moments_tx(tx: &rusqlite::Transaction<'_>, moments: &[Moment]) -> Resu
                 } else {
                     m.content.clone()
                 };
+                let merged_media = merge_media_lists(old_media.clone(), &m.media);
+                let added = merged_media.iter().any(|a| {
+                    !old_media.iter().any(|b| {
+                        same_moment_media(a, b) && (a.local_path.is_some() || same_download(a, b))
+                    })
+                });
                 let merged_meta = MomentMetaJson {
+                    archive_queued_at_ms: if added {
+                        Some(batch_time)
+                    } else {
+                        old_meta.archive_queued_at_ms
+                    },
                     author_avatar: new_meta.author_avatar.or(old_meta.author_avatar),
                     location: new_meta.location.or(old_meta.location),
                     link_title: new_meta.link_title.or(old_meta.link_title),
@@ -1289,7 +1363,7 @@ fn upsert_moments_tx(tx: &rusqlite::Transaction<'_>, moments: &[Moment]) -> Resu
                 };
                 (
                     content,
-                    merge_media_lists(old_media, &m.media),
+                    merged_media,
                     merge_likes(old_likes, &m.likes),
                     merge_comments(old_comments, &m.comments),
                     merged_meta,
@@ -1300,7 +1374,10 @@ fn upsert_moments_tx(tx: &rusqlite::Transaction<'_>, moments: &[Moment]) -> Resu
                     m.media.clone(),
                     m.likes.clone(),
                     m.comments.clone(),
-                    moment_to_meta(m),
+                    MomentMetaJson {
+                        archive_queued_at_ms: Some(batch_time),
+                        ..moment_to_meta(m)
+                    },
                 )
             };
 
@@ -1337,38 +1414,66 @@ impl IndexStore {
         media: &[MediaRef],
         link_thumb: Option<&str>,
     ) -> Result<()> {
-        let media_json = serde_json::to_string(media)?;
-        if let Some(thumb) = link_thumb {
-            let existing_meta: Option<String> = self
-                .conn
-                .query_row(
-                    "SELECT meta_json FROM unified_moments WHERE source = ?1 AND id = ?2",
-                    rusqlite::params![source.as_str(), moment_id],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(db_err)?;
-            let mut meta: MomentMetaJson = existing_meta
-                .as_deref()
-                .and_then(|s| serde_json::from_str(s).ok())
-                .unwrap_or_default();
-            meta.link_thumb = Some(thumb.to_string());
-            let meta_json = serde_json::to_string(&meta)?;
-            self.conn
-                .execute(
-                    "UPDATE unified_moments SET media_json = ?1, meta_json = ?2 WHERE source = ?3 AND id = ?4",
-                    rusqlite::params![media_json, meta_json, source.as_str(), moment_id],
-                )
-                .map_err(db_err)?;
-        } else {
-            self.conn
-                .execute(
-                    "UPDATE unified_moments SET media_json = ?1 WHERE source = ?2 AND id = ?3",
-                    rusqlite::params![media_json, source.as_str(), moment_id],
-                )
-                .map_err(db_err)?;
+        // A sync can refresh URLs, add photos or update comments while a download is
+        // in flight. Apply paths to the latest row in a short, network-free transaction.
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .map_err(db_err)?;
+        let (current, meta): (String, String) = tx
+            .query_row(
+                "SELECT media_json, meta_json FROM unified_moments WHERE source = ?1 AND id = ?2",
+                rusqlite::params![source.as_str(), moment_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(db_err)?;
+        let mut latest: Vec<MediaRef> = serde_json::from_str(&current)?;
+        let mut used = vec![false; latest.len()];
+        for saved in media {
+            let Some(pos) = latest
+                .iter()
+                .enumerate()
+                .position(|(i, item)| !used[i] && same_moment_media(saved, item))
+            else {
+                continue;
+            };
+            used[pos] = true;
+            let item = &mut latest[pos];
+            // Ignore a failure from a request that was superseded during sync.
+            let current_download = same_download(saved, item);
+            if current_download || (saved.local_path.is_some() && saved.archive_failure.is_none()) {
+                item.archive_failure.clone_from(&saved.archive_failure);
+            }
+            if saved.sns_media_id.is_some() && item.sns_media_id.is_none() {
+                item.sns_media_id.clone_from(&saved.sns_media_id);
+            }
+            if saved.cache_local_path.is_some() && saved.local_path == item.local_path {
+                item.cache_local_path.clone_from(&saved.cache_local_path);
+            }
+            if current_download && saved.source_local_path.is_some() {
+                item.source_local_path.clone_from(&saved.source_local_path);
+            }
+            if saved.local_path.is_some() {
+                item.local_path.clone_from(&saved.local_path);
+                item.size_bytes = saved.size_bytes.or(item.size_bytes);
+            }
+            if saved.thumb_local_path.is_some() {
+                item.thumb_local_path.clone_from(&saved.thumb_local_path);
+            }
         }
-        Ok(())
+        let updated_meta = if let Some(thumb) = link_thumb {
+            let mut value: serde_json::Value = serde_json::from_str(&meta)?;
+            value["link_thumb"] = thumb.into();
+            serde_json::to_string(&value)?
+        } else {
+            meta
+        };
+        tx.execute(
+            "UPDATE unified_moments SET media_json = ?1, meta_json = ?2 WHERE source = ?3 AND id = ?4",
+            rusqlite::params![serde_json::to_string(&latest)?, updated_meta, source.as_str(), moment_id],
+        ).map_err(db_err)?;
+        tx.commit().map_err(db_err)
     }
 
     /// Queries archived moments with optional author, keyword, year, and media-only filters.
@@ -1383,6 +1488,29 @@ impl IndexStore {
         media_only: bool,
         limit: usize,
         offset: usize,
+    ) -> Result<(Vec<Moment>, usize, bool)> {
+        self.query_moments_ordered(author, keyword, year, media_only, limit, offset, false)
+    }
+
+    /// Newly indexed media (including newly discovered old posts) precede backlog.
+    pub fn archive_candidates(
+        &self,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<Moment>, usize, bool)> {
+        self.query_moments_ordered(None, None, None, false, limit, offset, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn query_moments_ordered(
+        &self,
+        author: Option<&str>,
+        keyword: Option<&str>,
+        year: Option<i32>,
+        media_only: bool,
+        limit: usize,
+        offset: usize,
+        archive_order: bool,
     ) -> Result<(Vec<Moment>, usize, bool)> {
         let has_meta_col: bool = self
             .conn
@@ -1416,7 +1544,7 @@ impl IndexStore {
             let p3 = params.len();
             if has_meta_col {
                 clauses.push(format!(
-                    "(content LIKE ?{p1} ESCAPE '\\' OR comments_json LIKE ?{p2} ESCAPE '\\' OR meta_json LIKE ?{p3} ESCAPE '\\')"
+                    "(content LIKE ?{p1} ESCAPE '\\' OR comments_json LIKE ?{p2} ESCAPE '\\' OR (CASE WHEN json_valid(meta_json) THEN json_remove(meta_json, '$.archive_queued_at_ms') ELSE meta_json END) LIKE ?{p3} ESCAPE '\\')"
                 ));
             } else {
                 clauses.push(format!(
@@ -1456,11 +1584,16 @@ impl IndexStore {
         let off_idx = page_params.len();
 
         let meta_expr = if has_meta_col { "meta_json" } else { "'{}'" };
+        let priority = if archive_order && has_meta_col {
+            "CASE WHEN json_valid(meta_json) THEN json_extract(meta_json, '$.archive_queued_at_ms') END DESC,"
+        } else {
+            ""
+        };
         let sql = format!(
             "SELECT source, id, author_id, author_name, timestamp_ms, content, \
                     media_json, likes_json, comments_json, {meta_expr} \
              FROM unified_moments {where_sql} \
-             ORDER BY timestamp_ms DESC, source, id \
+             ORDER BY {priority} timestamp_ms DESC, source, id \
              LIMIT ?{lim_idx} OFFSET ?{off_idx}"
         );
         let mut stmt = self.conn.prepare(&sql).map_err(db_err)?;

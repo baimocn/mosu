@@ -1056,3 +1056,40 @@ button:disabled {
 .role-info[data-problem='true'] {
   color: var(--status-warn);
 }
+
+.diary-studio {
+  display: grid;
+  gap: var(--space-4);
+  background: var(--bg-card-elevated);
+  border-radius: var(--radius-md);
+  padding: var(--space-4);
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+.diary-select {
+  max-width: 100%;
+  padding: var(--space-1) var(--space-2);
+  color: var(--text-primary);
+  background: var(--bg-input);
+  border: 1px solid var(--divider);
+  border-radius: var(--radius-sm);
+  font-size: var(--text-xs);
+}
+.diary-prose {
+  max-width: 68ch;
+  white-space: pre-wrap;
+  line-height: 1.9;
+  font-size: var(--text-md);
+  overflow-wrap: anywhere;
+}
+.diary-layout :where(summary, button, select, textarea, input):focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 2px;
+}
+@media (max-width: 600px) {
+  .diary-layout :is(button, summary, select, input:not([type=checkbox]), label) {
+    min-height: 2.75rem;
+  }
+  .diary-layout :is(button, summary) {min-width: 2.75rem;}
+  .diary-layout > aside {padding: var(--space-2);}
+}

@@ -5,6 +5,7 @@
 
 mod agent_session;
 pub mod commands;
+mod diary;
 pub mod media_protocol;
 mod model_routes;
 pub mod state;
@@ -34,6 +35,7 @@ pub fn run() {
             windows::restore_main_window_geometry(app.handle());
             windows::setup_tray(app.handle())?;
             sync_watcher::spawn_live_sync_watcher(app.handle().clone());
+            diary::start_timer(app.handle().clone());
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -125,13 +127,27 @@ pub fn run() {
             commands::load_moments_page,
             commands::query_moments,
             commands::get_moments_vault_stats,
+            commands::open_moments_vault,
             commands::archive_moments_media,
             commands::export_moments_html_album,
             commands::export_moments_markdown,
             commands::get_live_sync_status,
             commands::trigger_live_sync_now,
             commands::get_notebook,
+            diary::diary_day,
+            diary::diary_dates,
+            diary::diary_period,
+            diary::generate_review,
+            diary::diary_memories,
+            diary::approve_memory,
+            diary::forget_memory,
+            diary::diary_timer,
+            diary::configure_diary_timer,
+            diary::diary_drafts,
+            diary::discard_draft,
+            diary::generate_diary,
             commands::save_diary_note,
+            commands::append_diary_note,
             commands::delete_diary_note,
             commands::export_diary_svg,
             commands::export_diary_markdown,

@@ -75,6 +75,9 @@ async fn serve_media<R: tauri::Runtime>(
         let Some(abs) = resolve_archived_moment_media(&backend::mosu_home(), rel) else {
             return error_response(StatusCode::NOT_FOUND, "archived moment media not found");
         };
+        if abs.extension().is_some_and(|ext| ext == "source") {
+            return error_response(StatusCode::NOT_FOUND, "not a viewable media file");
+        }
         serve_local_file_with_range(&abs, range_header)
     } else if path.ends_with("/avatar") {
         let source = match params.get("source").map(String::as_str) {

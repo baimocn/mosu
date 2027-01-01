@@ -67,7 +67,10 @@ export function parseDateStartMs(dateStr: string): number | null {
 export function parseDateEndMs(dateStr: string): number | null {
   const start = parseDateStartMs(dateStr);
   if (start === null) return null;
-  return start + 86_400_000 - 1;
+  const next = new Date(start);
+  next.setDate(next.getDate() + 1);
+  next.setHours(0, 0, 0, 0);
+  return next.getTime() - 1;
 }
 
 export function sourceLabel(source: SourceKind | string | null | undefined): string {
@@ -85,4 +88,11 @@ export function avatarInitial(name: string): string {
 export function extractUrls(text: string): string[] {
   const matches = text.match(/https?:\/\/[^\s"'<>)\]]+/g);
   return matches ? Array.from(new Set(matches)) : [];
+}
+
+export function diaryTargetDate(scope: { start_at_ms?: number | null; end_at_ms?: number | null }) {
+  const { start_at_ms: start, end_at_ms: end } = scope;
+  return start != null && end != null && formatDateKey(start) === formatDateKey(end)
+    ? formatDateKey(start)
+    : todayDateKey();
 }

@@ -861,6 +861,7 @@ pub async fn query_moments(
     keyword: Option<String>,
     year: Option<i32>,
     media_only: bool,
+    pending_only: Option<bool>,
     limit: Option<usize>,
     offset: usize,
 ) -> Result<MomentPage, String> {
@@ -887,7 +888,20 @@ pub async fn query_moments(
     let db_path = state.db_path();
     let lim = limit.unwrap_or(backend::MOMENT_PAGE_SIZE);
     tokio::task::spawn_blocking(move || {
-        backend::query_moments_filtered(
+        use mosu_desktop_core::moments_archive::{check_display_paths, pending_moments_page};
+        let home = backend::mosu_home();
+        if pending_only.unwrap_or(false) {
+            return pending_moments_page(
+                &db_path,
+                &home,
+                author.as_deref(),
+                keyword.as_deref(),
+                year,
+                lim,
+                offset,
+            );
+        }
+        let mut page = backend::query_moments_filtered(
             &db_path,
             author.as_deref(),
             keyword.as_deref(),
@@ -895,10 +909,36 @@ pub async fn query_moments(
             media_only,
             lim,
             offset,
-        )
+        )?;
+        for m in &mut page.items {
+            check_display_paths(&home, m);
+        }
+        Ok(page)
     })
     .await
     .map_err(|e| format!("查询朋友圈任务中断：{e}"))?
+}
+
+#[tauri::command]
+pub async fn open_moments_vault(state: State<'_, AppRuntimeState>) -> Result<(), String> {
+    if state.is_media_blocked() || state.using_demo_fallback() {
+        return Err("当前模式无法打开朋友圈媒体目录".into());
+    }
+    let root = mosu_desktop_core::moments_media_root(&backend::mosu_home());
+    if !root.is_dir() {
+        return Err("尚未保存朋友圈媒体".into());
+    }
+    #[cfg(target_os = "linux")]
+    let launcher = "xdg-open";
+    #[cfg(target_os = "macos")]
+    let launcher = "open";
+    #[cfg(target_os = "windows")]
+    let launcher = "explorer.exe";
+    tokio::task::spawn_blocking(move || std::process::Command::new(launcher).arg(root).status())
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -913,6 +953,11 @@ pub async fn get_moments_vault_stats(
             total_media_items: 0,
             archived_media_items: 0,
             pending_media_items: 0,
+            auto_save_enabled: false,
+            scheduled_items: 0,
+            waiting_items: 0,
+            preview_only_items: 0,
+            source_only_items: 0,
             vault_dir: mosu_desktop_core::moments_media_root(&mosu_home)
                 .display()
                 .to_string(),
@@ -940,14 +985,14 @@ pub async fn archive_moments_media(
     allow_remote: Option<bool>,
     max_moments: Option<usize>,
 ) -> Result<mosu_desktop_core::MomentsArchiveReport, String> {
-    if state.demo_mode() {
-        return Err("演示脱敏模式已阻止固化朋友圈媒体文件。".to_string());
+    if state.is_media_blocked() {
+        return Err("演示模式或隐私锁已阻止保存朋友圈媒体。".to_string());
     }
     if state.using_demo_fallback() {
         return Err("当前为内置示例数据，请先同步真实微信索引后再固化朋友圈媒体。".to_string());
     }
-    let cfg = GuiConfig::load_from(backend::default_config_path()).unwrap_or_default();
-    let allow = allow_remote.unwrap_or(cfg.moments_download_media);
+    let cfg = GuiConfig::load_from(backend::default_config_path())?;
+    let allow = allow_remote.unwrap_or(true) && cfg.moments_download_media;
     let report = mosu_desktop_core::archive_moments_media_async(
         state.db_path(),
         backend::mosu_home(),
@@ -1064,16 +1109,50 @@ pub fn get_notebook(state: State<'_, AppRuntimeState>) -> NotebookLoadResult {
 }
 
 #[tauri::command]
-pub fn save_diary_note(
+pub fn append_diary_note(
     app: AppHandle,
     state: State<'_, AppRuntimeState>,
     date: String,
     body: String,
 ) -> Result<NotebookLoadResult, String> {
+    if state.is_media_blocked() {
+        return Err("当前模式已阻止追加日记".to_owned());
+    }
+    mosu_desktop_core::diary::parse_day(&date)?;
     let path = current_notebook_path(&state);
     let mut loaded = load_notebook(&path);
     if let Some(p) = loaded.problem {
         return Err(p);
+    }
+    let note = loaded.book.notes.entry(date).or_default();
+    if !note.is_empty() {
+        note.push_str("\n\n");
+    }
+    note.push_str(&body);
+    save_notebook(&path, &loaded.book)?;
+    emit_notebook_changed(&app, &loaded);
+    Ok(loaded)
+}
+
+#[tauri::command]
+pub fn save_diary_note(
+    app: AppHandle,
+    state: State<'_, AppRuntimeState>,
+    date: String,
+    body: String,
+    expected: String,
+) -> Result<NotebookLoadResult, String> {
+    mosu_desktop_core::diary::parse_day(&date)?;
+    if state.is_media_blocked() {
+        return Err("当前模式下不能修改日记".into());
+    }
+    let path = current_notebook_path(&state);
+    let mut loaded = load_notebook(&path);
+    if let Some(p) = loaded.problem {
+        return Err(p);
+    }
+    if loaded.book.notes.get(&date).map_or("", String::as_str) != expected {
+        return Err("日记正文已变动，请刷新后再保存".into());
     }
     loaded.book.notes.insert(date, body);
     save_notebook(&path, &loaded.book)?;
@@ -1087,6 +1166,10 @@ pub fn delete_diary_note(
     state: State<'_, AppRuntimeState>,
     date: String,
 ) -> Result<NotebookLoadResult, String> {
+    if state.is_media_blocked() {
+        return Err("当前模式下不能删除日记".into());
+    }
+    mosu_desktop_core::diary::parse_day(&date)?;
     let path = current_notebook_path(&state);
     let mut loaded = load_notebook(&path);
     if let Some(p) = loaded.problem {
@@ -1104,6 +1187,11 @@ pub fn export_diary_svg(
     date: String,
     note: String,
 ) -> Result<String, String> {
+    let day = date
+        .strip_prefix("week-")
+        .or_else(|| date.strip_prefix("month-"))
+        .unwrap_or(&date);
+    mosu_desktop_core::diary::parse_day(day)?;
     let content = if state.demo_mode() {
         demo::mask_content(&note, true)
     } else {
@@ -1123,6 +1211,11 @@ pub fn export_diary_markdown(
     date: String,
     note: String,
 ) -> Result<String, String> {
+    let day = date
+        .strip_prefix("week-")
+        .or_else(|| date.strip_prefix("month-"))
+        .unwrap_or(&date);
+    mosu_desktop_core::diary::parse_day(day)?;
     let content = if state.demo_mode() {
         demo::mask_content(&note, true)
     } else {
@@ -1430,6 +1523,7 @@ pub async fn sync_wechat_source(
 ) -> Result<SourceSyncResult, String> {
     let index_path = resolve_index_path();
     let res = backend::sync_wechat_source_async(data_dir, db_key, img_key_hex, index_path).await?;
+    app.state::<LiveSyncController>().notify_moments_archive();
     let _ = app.emit("mosu:freshness-changed", "wechat");
     Ok(res)
 }
@@ -1465,6 +1559,7 @@ pub async fn rebuild_index(
         index_path,
     )
     .await?;
+    app.state::<LiveSyncController>().notify_moments_archive();
     let _ = app.emit("mosu:freshness-changed", "all");
     Ok(res)
 }

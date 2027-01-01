@@ -6,6 +6,7 @@ pub mod attachments;
 pub mod backend;
 pub mod demo;
 pub mod diagnostics;
+pub mod diary;
 pub mod moments_archive;
 pub mod notebook;
 pub mod samples;
