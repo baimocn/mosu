@@ -615,8 +615,7 @@ async fn archive_backlog_skips_complete_pages_defers_failures_and_preserves_prev
     let server = tokio::spawn(async move {
         let mut count = 0;
         while let Ok((mut s, _)) = listener.accept().await {
-            let mut buf = [0; 1024];
-            s.read(&mut buf).await.unwrap();
+            let buf = read_headers(&mut s).await;
             count += 1;
             if buf.starts_with(b"GET /gone ") {
                 s.write_all(b"HTTP/1.1 410 Gone\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
@@ -886,8 +885,7 @@ async fn retry_survives_restart_and_is_independent_inside_one_post() {
             ("/busy", "200 OK"),
         ] {
             let (mut s, _) = listener.accept().await.unwrap();
-            let mut buf = [0; 1024];
-            s.read(&mut buf).await.unwrap();
+            let buf = read_headers(&mut s).await;
             assert!(buf.starts_with(format!("GET {target} ").as_bytes()));
             s.write_all(
                 format!("HTTP/1.1 {header}\r\nContent-Length: 8\r\nConnection: close\r\n\r\n")
@@ -959,8 +957,7 @@ async fn refreshed_url_wakes_failed_item_without_refetching_saved_siblings() {
                     .await
                     .unwrap()
                     .unwrap();
-            let mut buf = [0; 1024];
-            s.read(&mut buf).await.unwrap();
+            let buf = read_headers(&mut s).await;
             assert!(buf.starts_with(format!("GET {target} ").as_bytes()));
             s.write_all(
                 format!("HTTP/1.1 {header}\r\nContent-Length: 8\r\nConnection: close\r\n\r\n")
@@ -1191,8 +1188,7 @@ async fn preview_uses_only_its_own_parameters_after_an_original_expires() {
                     .await
                     .unwrap()
                     .unwrap();
-            let mut buf = [0; 1024];
-            s.read(&mut buf).await.unwrap();
+            let buf = read_headers(&mut s).await;
             assert!(buf.starts_with(format!("GET {target} ").as_bytes()));
             s.write_all(
                 format!("HTTP/1.1 {header}\r\nContent-Length: 8\r\nConnection: close\r\n\r\n")
@@ -1230,4 +1226,13 @@ async fn preview_uses_only_its_own_parameters_after_an_original_expires() {
         ),
         (0, 1, 1)
     );
+}
+
+async fn read_headers(socket: &mut tokio::net::TcpStream) -> Vec<u8> {
+    let mut buf = Vec::new();
+    while !buf.ends_with(b"\r\n\r\n") {
+        assert!(buf.len() < 16384, "oversized test request");
+        buf.push(socket.read_u8().await.unwrap());
+    }
+    buf
 }

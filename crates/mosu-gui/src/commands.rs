@@ -855,6 +855,7 @@ pub async fn load_moments_page(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // Maintain the existing named IPC parameters.
 pub async fn query_moments(
     state: State<'_, AppRuntimeState>,
     author: Option<String>,

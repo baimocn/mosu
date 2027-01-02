@@ -4,7 +4,9 @@
 
 ## 安装
 
-在仓库根目录执行以下命令。若已安装桌面版，先备份原程序。安装脚本会启用并启动当前用户的 systemd 服务。
+使用 Linux 发行包时，解压后在包目录执行 `sh install.sh`。配置好微信并同步后，按需运行 `bash install-moments-service.sh`。可选读取器使用 `bash install-moments-reader.sh` 安装。
+
+从源码安装时，在仓库根目录执行以下命令。若已安装桌面版，先备份原程序。安装脚本会启用并启动当前用户的 systemd 服务。
 
 ```bash
 (cd crates/mosu-gui/web && pnpm install --frozen-lockfile && pnpm run build)
