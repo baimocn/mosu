@@ -3,6 +3,7 @@ import {
   BarChart3,
   BookOpen,
   Bot,
+  Compass,
   Database,
   ExternalLink,
   FolderArchive,
@@ -32,6 +33,7 @@ export function CommandPalette({
   onClose,
   theme,
   demoMode,
+  mindloopOnline = false,
   onNavigate,
   onOpenSearch,
   onToggleTheme,
@@ -43,6 +45,7 @@ export function CommandPalette({
   onClose: () => void;
   theme: 'light' | 'dark';
   demoMode: boolean;
+  mindloopOnline?: boolean;
   onNavigate: (tab: PrimaryWorkspace, sub?: string) => void;
   onOpenSearch: () => void;
   onToggleTheme: () => void;
@@ -135,6 +138,42 @@ export function CommandPalette({
         icon: <Bot className="h-4 w-4" />,
         run: () => onNavigate('companion', 'reminders'),
       },
+      ...(mindloopOnline
+        ? [
+            {
+              id: 'outer-today',
+              label: '外脑中枢 · 今日中枢',
+              hint: '最新一屏简报、待办、研究缺口与随时碎碎念',
+              keywords: 'outer mindloop today 外脑 今日 简报 待办',
+              icon: <Compass className="h-4 w-4" />,
+              run: () => onNavigate('outer', 'today'),
+            },
+            {
+              id: 'outer-gigs',
+              label: '外脑中枢 · 闲鱼与 QQ 接单台',
+              hint: '三总闸开关、买家多轮会话、底价锁与对外规则',
+              keywords: 'gigs xianyu qq 接单 闲鱼 收入',
+              icon: <Compass className="h-4 w-4" />,
+              run: () => onNavigate('outer', 'gigs'),
+            },
+            {
+              id: 'outer-mail',
+              label: '外脑中枢 · QQ 邮箱与 PPT 工坊',
+              hint: '重要邮件阅读、一键保洁与可编辑 PPT 预览',
+              keywords: 'mail ppt 邮箱 邮件 幻灯片',
+              icon: <Compass className="h-4 w-4" />,
+              run: () => onNavigate('outer', 'mail'),
+            },
+            {
+              id: 'outer-mind',
+              label: '外脑中枢 · 第二个我 (Mind Core)',
+              hint: '生命年轮、实体隔离、行为节律图与墨溯吸收箱',
+              keywords: 'mind core 第二个我 年轮 认知 吸收',
+              icon: <Compass className="h-4 w-4" />,
+              run: () => onNavigate('outer', 'mind'),
+            },
+          ]
+        : []),
       {
         id: 'data-sync',
         label: '数据与附件 · 双源同步与索引新鲜度',
@@ -224,7 +263,7 @@ export function CommandPalette({
         run: onToggleLock,
       },
     ],
-    [theme, demoMode, onNavigate, onOpenSearch, onToggleTheme, onToggleDemo, onToggleLock, onOpenWindow]
+    [theme, demoMode, mindloopOnline, onNavigate, onOpenSearch, onToggleTheme, onToggleDemo, onToggleLock, onOpenWindow]
   );
 
   const filtered = useMemo(() => {

@@ -7,6 +7,7 @@ mod agent_session;
 pub mod commands;
 mod diary;
 pub mod media_protocol;
+mod mindloop;
 mod model_routes;
 mod pi;
 pub mod state;
@@ -209,6 +210,10 @@ pub fn run() {
             commands::load_session_media_gallery,
             commands::compute_duo_report,
             commands::export_duo_report_html,
+            mindloop::mindloop_probe,
+            mindloop::mindloop_request,
+            mindloop::mindloop_deliverable_data_url,
+            mindloop::mindloop_open_deliverable,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Mosu Tauri desktop application");

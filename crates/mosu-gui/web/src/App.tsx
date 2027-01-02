@@ -1,4 +1,5 @@
 import { useDiaryWorkspace } from '@/lib/useDiaryWorkspace';
+import { useMindLoopProbe, type MindLoopSubTab } from '@/lib/mindloop';
 import { ModelRoutes } from '@/components/ModelRoutes';
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import { motion } from 'motion/react';
@@ -7,6 +8,7 @@ import {
   BarChart3,
   Bot,
   Command,
+  Compass,
   Database,
   Home,
   Lock,
@@ -66,6 +68,9 @@ import { SettingsView } from '@/views/SettingsView';
 const InsightsView = lazy(() =>
   import('@/views/InsightsView').then((m) => ({ default: m.InsightsView }))
 );
+const MindLoopView = lazy(() =>
+  import('@/views/mindloop/MindLoopView').then((m) => ({ default: m.MindLoopView }))
+);
 
 function parseWindowMode() {
   const params = new URLSearchParams(window.location.search);
@@ -105,6 +110,9 @@ function mapStartTab(raw?: string | null): { tab: PrimaryWorkspace; sub?: string
       return { tab: 'data', sub: 'export' };
     case 'mcp':
       return { tab: 'data', sub: 'mcp' };
+    case 'outer':
+    case 'mindloop':
+      return { tab: 'outer', sub: 'today' };
     case 'settings':
       return { tab: 'settings' };
     default:
@@ -160,7 +168,7 @@ export function App() {
       const saved = window.localStorage.getItem('mosu.activeTab.v1') as PrimaryWorkspace | null;
       if (
         saved &&
-        ['home', 'chat', 'agent', 'insights', 'companion', 'data', 'settings'].includes(saved)
+        ['home', 'chat', 'agent', 'insights', 'companion', 'outer', 'data', 'settings'].includes(saved)
       ) {
         return saved;
       }
@@ -174,6 +182,13 @@ export function App() {
   );
   const [companionSub, setCompanionSub] = useState<'sandbox' | 'channels' | 'reminders'>('sandbox');
   const [dataSub, setDataSub] = useState<'sync' | 'attachments' | 'export' | 'mcp'>('sync');
+  const [outerSub, setOuterSub] = useState<MindLoopSubTab>('today');
+  const mindloop = useMindLoopProbe();
+  useEffect(() => {
+    if (activeTab === 'outer' && !mindloop.checking && !mindloop.status.online) {
+      setActiveTab('home');
+    }
+  }, [activeTab, mindloop.checking, mindloop.status.online]);
 
   // Keep in-progress agent work alive while inspecting sources or editing settings.
   const [visitedAgent, setVisitedAgent] = useState(false);
@@ -447,6 +462,7 @@ export function App() {
       setInsightsSub(sub as 'analytics' | 'duo' | 'moments' | 'diary');
     }
     if (tab === 'companion' && sub) setCompanionSub(sub as 'sandbox' | 'channels' | 'reminders');
+    if (tab === 'outer' && sub) setOuterSub(sub as MindLoopSubTab);
     if (tab === 'data' && sub) setDataSub(sub as 'sync' | 'attachments' | 'export' | 'mcp');
   }, []);
 
@@ -714,6 +730,15 @@ export function App() {
           badge: dueReminders > 0 && !ui.demo_mode ? dueReminders : undefined,
           sealDot: dueReminders > 0 && !ui.demo_mode,
         },
+        ...(mindloop.status.online
+          ? [
+              {
+                id: 'outer' as PrimaryWorkspace,
+                label: '外脑中枢',
+                icon: <Compass className="h-4 w-4 shrink-0" />,
+              },
+            ]
+          : []),
       ],
     },
     {
@@ -731,6 +756,7 @@ export function App() {
     agent: 'IM 管家',
     insights: '记忆洞察',
     companion: '分身与提醒',
+    outer: '外脑中枢',
     data: '数据与附件',
     settings: '系统设置',
   };
@@ -872,6 +898,7 @@ export function App() {
                                 agent: '管家',
                                 insights: '洞察',
                                 companion: '分身',
+                                outer: '外脑',
                                 data: '数据',
                                 settings: '设置',
                               } as const
@@ -1179,7 +1206,9 @@ export function App() {
                     demoMode={ui.demo_mode}
                     onNotebookUpdated={setNotebook}
                     onJumpToMessage={handleJumpToMessage}
-                    onOpenLightbox={(url, title, meta) => setLightbox({ url, title, meta })}
+                    onOpenLightbox={(url, title, meta) =>
+                      setLightbox({ url, title: title ?? 'PPT 预览', meta: meta ?? '' })
+                    }
                     onAskAgentForDay={(date) => {
                       setActiveTab('agent');
                       setAgentSeed({
@@ -1209,6 +1238,29 @@ export function App() {
                   }
                   onToast={showToast}
                 />
+              )}
+
+              {activeTab === 'outer' && mindloop.status.online && (
+                <Suspense
+                  fallback={
+                    <div role="status" className="p-6 text-sm text-[var(--text-muted)]">
+                      正在载入外脑工作区…
+                    </div>
+                  }
+                >
+                  <MindLoopView
+                    status={mindloop.status}
+                    subTab={outerSub}
+                    onSubTabChange={setOuterSub}
+                    onRecheck={() => void mindloop.refresh()}
+                    checking={mindloop.checking}
+                    theme={ui.theme}
+                    onOpenLightbox={(url, title, meta) =>
+                      setLightbox({ url, title: title ?? 'PPT 预览', meta: meta ?? '' })
+                    }
+                    onToast={showToast}
+                  />
+                </Suspense>
               )}
 
               {activeTab === 'data' && (
@@ -1267,6 +1319,7 @@ export function App() {
         onClose={() => setCmdOpen(false)}
         theme={ui.theme}
         demoMode={ui.demo_mode}
+        mindloopOnline={mindloop.status.online}
         onNavigate={handleNavigate}
         onOpenSearch={() => {
           setSearchInitSession(null);

@@ -731,6 +731,7 @@ export type PrimaryWorkspace =
   | 'agent'
   | 'insights'
   | 'companion'
+  | 'outer'
   | 'data'
   | 'settings';
 
