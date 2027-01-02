@@ -14,9 +14,21 @@ export type MessageKind =
 export type MediaKind = 'image' | 'voice' | 'video' | 'file' | 'emoticon' | 'thumbnail' | 'other';
 
 export interface ArchiveFailure {
-  reason: 'missing_token' | 'expired' | 'access_denied' | 'unavailable' | 'rejected'
-    | 'no_url' | 'blocked_url' | 'oversize' | 'rate_limited' | 'network'
-    | 'service' | 'incomplete' | 'storage' | 'decode';
+  reason:
+    | 'missing_token'
+    | 'expired'
+    | 'access_denied'
+    | 'unavailable'
+    | 'rejected'
+    | 'no_url'
+    | 'blocked_url'
+    | 'oversize'
+    | 'rate_limited'
+    | 'network'
+    | 'service'
+    | 'incomplete'
+    | 'storage'
+    | 'decode';
   http_status: number | null;
   attempts: number;
   last_attempt_ms: number;
@@ -260,6 +272,14 @@ export interface RunRecord {
   status: string;
   created_at_ms: number;
   evidence: EvidenceItem[];
+  steps?: {
+    index: number;
+    tool: string;
+    arguments: unknown;
+    ok: boolean;
+    summary: string;
+    elapsed_ms: number;
+  }[];
   context_notices?: string[];
   error?: string | null;
 }
@@ -775,7 +795,10 @@ export interface DiaryDay {
   events: DiaryEvent[];
 }
 
-export interface DiaryEvent { label: string; evidence: DiaryEvidence }
+export interface DiaryEvent {
+  label: string;
+  evidence: DiaryEvidence;
+}
 
 export interface DiaryBasis {
   at: number;
@@ -790,7 +813,7 @@ export interface DiaryDraft {
   date: string;
   auto: boolean;
   created: number;
-  paragraphs: {text: string; refs: number[]}[];
+  paragraphs: { text: string; refs: number[] }[];
   basis: DiaryBasis[];
 }
 export interface DiaryTimer {

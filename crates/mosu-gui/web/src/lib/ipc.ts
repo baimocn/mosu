@@ -185,19 +185,27 @@ export const api = {
     invoke<Conversation>('set_agent_conversation_archived', { conversationId, archived }),
   deleteAgentConversation: (conversationId: string) =>
     invoke<void>('delete_agent_conversation', { conversationId }),
-  sendAgentTurn: (conversationId: string, question: string, scope: Scope, scopeChanged: boolean) =>
+  sendAgentTurn: (
+    conversationId: string,
+    question: string,
+    scope: Scope,
+    scopeChanged: boolean,
+    workspace?: string
+  ) =>
     invoke<Turn>('send_agent_turn', {
       conversationId,
       question,
       scope,
       scopeChanged,
+      workspace,
     }),
   retryAgentTurn: (
     conversationId: string,
     turnId: string,
     previousGeneration: number,
     scope: Scope,
-    resume: boolean
+    resume: boolean,
+    workspace?: string
   ) =>
     invoke<Turn>('retry_agent_turn', {
       conversationId,
@@ -205,6 +213,7 @@ export const api = {
       previousGeneration,
       scope,
       resume,
+      workspace,
     }),
   stopAgentTurn: (conversationId: string) => invoke<boolean>('stop_agent_turn', { conversationId }),
   loadAgentRunRecord: (runId: string) => invoke<RunRecord>('load_agent_run_record', { runId }),

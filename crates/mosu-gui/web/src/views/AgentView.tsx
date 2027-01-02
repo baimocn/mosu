@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
+import { invoke } from '@tauri-apps/api/core';
 import remarkGfm from 'remark-gfm';
 import {
   Archive,
@@ -43,7 +44,8 @@ import type {
   Turn,
 } from '@/types/mosu';
 import { useAgentModels } from './AgentModels';
-import { api, onAgentStream } from '@/lib/ipc';
+import { draftFile } from '@/lib/piPath';
+import { api, onAgentStream, pickFile, pickDirectory } from '@/lib/ipc';
 import {
   diaryTargetDate,
   formatDateKey,
@@ -140,6 +142,44 @@ export function AgentView({
   const [turns, setTurns] = useState<Turn[]>([]);
   const [tasks, setTasks] = useState<TaskRecord[]>([]);
   const [draft, setDraft] = useState('');
+  const [scheduleInterval, setScheduleInterval] = useState(86400);
+  const [scheduling, setScheduling] = useState(false);
+  const scheduleDraft = async () => {
+    if (!draft.trim() || scheduling || sample || model.blocked) return;
+    setScheduling(true);
+    try {
+      await invoke('create_pi_job', {
+        question: draft.trim(),
+        scope,
+        intervalSecs: scheduleInterval,
+      });
+      onToast('定时任务已保存，可在系统设置的管家工作空间中管理');
+    } catch (e) {
+      onToast(String(e));
+    } finally {
+      setScheduling(false);
+    }
+  };
+  const [piChoice, setPiChoice] = useState<{ conversation: string | null; path: string } | null>(
+    null
+  );
+  const [dismissed, setDismissed] = useState('');
+  const detected = draftFile(draft);
+  const piPath =
+    detected && detected !== dismissed
+      ? detected
+      : piChoice?.conversation === activeId
+        ? piChoice.path
+        : undefined;
+  const choosePi = async (directory: boolean) => {
+    const selected = directory
+      ? await pickDirectory('Pi · 选择工作目录')
+      : await pickFile('Pi · 选择只读文件');
+    if (selected && activeRef.current === activeId) {
+      setDismissed(detected ?? '');
+      setPiChoice({ conversation: activeId, path: selected });
+    }
+  };
   const [scope, setScope] = useState<Scope>({});
   const [scopeDirty, setScopeDirty] = useState(false);
   const [seedPreview, setSeedPreview] = useState<{ id: string; messages: ChatMessage[] } | null>(
@@ -337,7 +377,9 @@ export function AgentView({
     setActionText('');
     setActionTarget('');
     if (activeId && !demoMode) void loadDetail(activeId);
-    return () => { ++loaded.current };
+    return () => {
+      ++loaded.current;
+    };
   }, [activeId, loadDetail, demoMode]);
 
   // Handle incoming seed request (e.g. "问管家" from Chat or Diary)
@@ -444,8 +486,8 @@ export function AgentView({
                 startedAtMs: now,
                 text: '',
                 reasoning: '',
-                progress: '正在检索本地只读证据…',
-                traceSteps: [{ label: '正在检索本地只读证据…', atMs: now, status: 'running' }],
+                progress: 'Pi 正在处理任务…',
+                traceSteps: [{ label: 'Pi 正在处理任务…', atMs: now, status: 'running' }],
               };
 
         if (event.kind === 'text_delta') {
@@ -668,7 +710,10 @@ export function AgentView({
       }
       persistDraft(convId);
       await pending.current.get(convId);
-      const turn = await api.sendAgentTurn(convId, q, scope, scopeDirty);
+      if (piPath) setPiChoice({ conversation: convId, path: piPath });
+      if (activeRef.current !== convId) return;
+      const turn = await api.sendAgentTurn(convId, q, scope, scopeDirty, piPath);
+      setDismissed('');
       if (activeRef.current === convId) {
         ++loaded.current;
         showLatest();
@@ -699,8 +744,8 @@ export function AgentView({
           startedAtMs: now,
           text: '',
           reasoning: '',
-          progress: '正在检索本地只读证据…',
-          traceSteps: [{ label: '正在检索本地只读证据…', atMs: now, status: 'running' }],
+          progress: 'Pi 正在处理任务…',
+          traceSteps: [{ label: 'Pi 正在处理任务…', atMs: now, status: 'running' }],
         },
       }));
     } catch (e) {
@@ -717,7 +762,15 @@ export function AgentView({
   const handleRetry = async (turn: Turn, resume: boolean) => {
     if (!activeId) return;
     try {
-      const nextTurn = await api.retryAgentTurn(activeId, turn.id, turn.generation, scope, resume);
+      const nextTurn = await api.retryAgentTurn(
+        activeId,
+        turn.id,
+        turn.generation,
+        scope,
+        resume,
+        draftFile(turn.user_text) ||
+          (piChoice?.conversation === activeId ? piChoice.path : undefined)
+      );
       if ((completed.current.get(nextTurn.id) ?? -1) >= nextTurn.generation) return;
       if (activeRef.current === activeId)
         setTurns((prev) => prev.map((t) => (t.id === nextTurn.id ? nextTurn : t)));
@@ -1315,7 +1368,7 @@ export function AgentView({
                               ? `执行清单 · ${liveTask.steps.filter((s) => s.status === 'completed').length}/${liveTask.steps.length} 步`
                               : isStreamingThis
                                 ? `执行轨迹 · 第 ${traceSteps.length} 阶段`
-                                : `已完成 ${traceSteps.length} 步只读检索与核验`}
+                                : `已完成 ${traceSteps.length} 步操作`}
                           </span>
                           <span className="font-mono-code text-[10px] text-[var(--text-muted)]">
                             {showTrace ? '收起' : '展开审计'}
@@ -1415,7 +1468,7 @@ export function AgentView({
                         <ReactMarkdown remarkPlugins={[remarkGfm]}>{assistantText}</ReactMarkdown>
                       ) : isStreamingThis ? (
                         <p className="text-xs text-[var(--text-muted)]">
-                          {activeStream.progress || '正在分析本地只读记录…'}
+                          {activeStream.progress || 'Pi 正在处理任务…'}
                         </p>
                       ) : (
                         <p className="text-xs text-[var(--text-muted)]">
@@ -1458,13 +1511,28 @@ export function AgentView({
                           if (demoMode) return null;
                           try {
                             const ref = JSON.parse(n.slice('diary-ref:'.length));
-                            if (!['wechat', 'qqnt'].includes(ref.source) || !ref.message || !ref.session) return null;
-                            return <Button key={i} variant="ghost" size="xs"
-                              onClick={() => onJumpToMessage(ref.source, ref.session, ref.message)}>
-                              日记 #{ref.key} · {ref.date} · {sourceLabel(ref.source)}原文
-                              <ArrowUpRight className="h-3 w-3" />
-                            </Button>;
-                          } catch { return null; }
+                            if (
+                              !['wechat', 'qqnt'].includes(ref.source) ||
+                              !ref.message ||
+                              !ref.session
+                            )
+                              return null;
+                            return (
+                              <Button
+                                key={i}
+                                variant="ghost"
+                                size="xs"
+                                onClick={() =>
+                                  onJumpToMessage(ref.source, ref.session, ref.message)
+                                }
+                              >
+                                日记 #{ref.key} · {ref.date} · {sourceLabel(ref.source)}原文
+                                <ArrowUpRight className="h-3 w-3" />
+                              </Button>
+                            );
+                          } catch {
+                            return null;
+                          }
                         })}
                       </div>
                     )}
@@ -1503,7 +1571,12 @@ export function AgentView({
                           variant="ghost"
                           size="xs"
                           disabled={demoMode || isStreamingThis}
-                          onClick={() => onAppendToDiary(assistantText, diaryTargetDate(activeConversation?.scope ?? {}))}
+                          onClick={() =>
+                            onAppendToDiary(
+                              assistantText,
+                              diaryTargetDate(activeConversation?.scope ?? {})
+                            )
+                          }
                         >
                           追加到 {diaryTargetDate(activeConversation?.scope ?? {})} 日记
                         </Button>
@@ -1582,6 +1655,64 @@ export function AgentView({
               </div>
             )}
             <div className="agent-field">
+              <div className="flex min-w-0 items-center gap-2 px-1 pb-1 text-xs text-[var(--text-muted)]">
+                <span className="font-semibold text-[var(--text-primary)]">Pi</span>
+                {piPath ? (
+                  <>
+                    <span title={piPath} className="min-w-0 flex-1 truncate" dir="ltr">
+                      {piPath}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={sending || !!activeStream}
+                      className="shrink-0"
+                      onClick={() => {
+                        setPiChoice(null);
+                        setDismissed(detected ?? '');
+                      }}
+                    >
+                      移除
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      disabled={sample || sending || !!activeStream}
+                      onClick={() => void choosePi(false).catch((e) => onToast(String(e)))}
+                    >
+                      添加文件
+                    </button>
+                    <button
+                      type="button"
+                      disabled={sample || sending || !!activeStream}
+                      onClick={() => void choosePi(true).catch((e) => onToast(String(e)))}
+                    >
+                      工作目录
+                    </button>
+                  </>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-2 px-1 pb-1 text-xs text-[var(--text-muted)]">
+                <select
+                  aria-label="定时周期"
+                  value={scheduleInterval}
+                  onChange={(e) => setScheduleInterval(Number(e.target.value))}
+                >
+                  <option value={3600}>每小时</option>
+                  <option value={86400}>每天</option>
+                  <option value={604800}>每周</option>
+                </select>
+                <button
+                  type="button"
+                  disabled={
+                    !draft.trim() || scheduling || sample || model.blocked || !!activeStream
+                  }
+                  onClick={() => void scheduleDraft()}
+                >
+                  将当前问题设为定时任务
+                </button>
+              </div>
               <textarea
                 aria-label="向管家提问"
                 disabled={loading || sending || !!activeConversation?.archived_at_ms}
@@ -1599,7 +1730,11 @@ export function AgentView({
                   }
                 }}
                 placeholder={
-                  turns.length ? '继续追问，或按 ↑ 取回上一条问题' : '输入问题，Shift + Enter 换行'
+                  piPath
+                    ? '描述任务，访问本机资源时将请求确认'
+                    : turns.length
+                      ? '继续追问，或按 ↑ 取回上一条问题'
+                      : '输入问题，Shift + Enter 换行'
                 }
                 className="max-h-40 w-full resize-none bg-transparent px-1 py-1 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
               />
@@ -1926,6 +2061,38 @@ export function AgentView({
                         导出 MD
                       </Button>
                     </div>
+                    {!!selectedRun.steps?.length && (
+                      <details className="space-y-2 rounded-xl border border-[var(--divider)] p-3">
+                        <summary className="cursor-pointer font-medium">
+                          工具执行记录 · {selectedRun.steps.length} 步
+                        </summary>
+                        {selectedRun.steps.map((step) => {
+                          const path =
+                            step.arguments &&
+                            typeof step.arguments === 'object' &&
+                            'path' in step.arguments
+                              ? String(step.arguments.path)
+                              : '';
+                          return (
+                            <div key={step.index} className="mt-2 break-all text-sm">
+                              <span
+                                className={
+                                  step.ok ? 'text-[var(--status-ok)]' : 'text-[var(--text-muted)]'
+                                }
+                              >
+                                {step.ok ? '完成' : '失败'}
+                              </span>
+                              {' · '}
+                              {step.tool} · {step.elapsed_ms} ms
+                              {path && (
+                                <div className="text-xs text-[var(--text-muted)]">{path}</div>
+                              )}
+                              <div className="text-xs text-[var(--text-muted)]">{step.summary}</div>
+                            </div>
+                          );
+                        })}
+                      </details>
+                    )}
                     {selectedRun.evidence.length === 0 ? (
                       <div className="py-8 text-center text-[var(--text-muted)]">
                         本次运行没有工具证据条目

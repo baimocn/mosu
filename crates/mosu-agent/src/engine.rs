@@ -409,6 +409,7 @@ impl Default for AskOptions {
 pub struct AgentEngine {
     toolbox: Arc<AgentToolBox>,
     collect_llm: Arc<dyn AgentLlm>,
+    host: Option<Arc<dyn crate::pi::HostTools>>,
     write_llm: Option<Arc<dyn AgentLlm>>,
     run_store: Option<RunStore>,
     events_tx: broadcast::Sender<AgentEvent>,
@@ -422,10 +423,17 @@ impl AgentEngine {
         Self {
             toolbox,
             collect_llm,
+            host: None,
             write_llm: None,
             run_store: None,
             events_tx,
         }
+    }
+
+    #[must_use]
+    pub fn with_host(mut self, host: Arc<dyn crate::pi::HostTools>) -> Self {
+        self.host = Some(host);
+        self
     }
 
     /// Attaches a dedicated composition LLM for `distinct_configured_model` cross-checking.
@@ -573,14 +581,30 @@ impl AgentEngine {
         });
 
         let mut messages = Vec::new();
-        messages.push(LlmMessage::system(DEFAULT_SYSTEM_PROMPT));
+        let mut prompt = DEFAULT_SYSTEM_PROMPT.to_string();
+        let mut extra = Vec::new();
+        if let Some(host) = &self.host {
+            prompt = prompt.replace("只读 IM 管家分析助手", "IM 管家。聊天数据库仅允许只读查询");
+            prompt.push_str(&host.instructions());
+            extra = host.definitions();
+        }
+        messages.push(LlmMessage::system(prompt));
         messages.extend(opts.history.iter().cloned());
         messages.push(LlmMessage::user(question));
 
-        let tools = opts.scope.as_ref().map_or_else(
+        let mut tools = opts.scope.as_ref().map_or_else(
             AgentToolBox::tool_definitions,
             AgentToolBox::conversation_tool_definitions,
         );
+        if opts.scope.is_some()
+            && self.host.is_some()
+            && let Some(delegate) = AgentToolBox::tool_definitions()
+                .into_iter()
+                .find(|t| t.name == "delegate_tasks")
+        {
+            tools.push(delegate);
+        }
+        tools.extend(extra.iter().cloned());
         let context_window = opts
             .context_budget
             .model_window_tokens
@@ -596,7 +620,19 @@ impl AgentEngine {
         let mut status = RunStatus::Completed;
         let mut error_msg: Option<String> = None;
 
-        for step_idx in 0..opts.max_steps.max(1) {
+        let mut pi = crate::pi::start(
+            json!({"tools":tools,"model":routing.collect.model,"question":question}),
+        );
+        let mut pending = std::collections::VecDeque::<LlmToolCall>::new();
+        let mut rounds = 0;
+        let mut executed = false;
+        let mut local_used = false;
+        loop {
+            let Some((req, reply)) = pi.recv().await else {
+                status = RunStatus::Failed;
+                error_msg = Some("Pi 内核意外终止".into());
+                break;
+            };
             if cancel.is_cancelled() {
                 status = RunStatus::Cancelled;
                 error_msg = Some("任务已由用户取消".to_string());
@@ -607,59 +643,35 @@ impl AgentEngine {
                 break;
             }
 
-            self.emit(AgentEvent::StepStarted {
-                run_id: run_id.clone(),
-                step_index: step_idx,
-                model: routing.collect.model.clone(),
-            });
-
-            // Enforce the input budget before the call: system prompt, tool schemas,
-            // current question and every accumulated tool result all count. Oversized
-            // tool results are compacted as complete, source-preserving evidence units.
-            // If the request still cannot fit, fail clearly instead of sending it.
-            if let Err(err) = self.enforce_request_budget(
-                &mut messages,
-                &tools,
-                &run_id,
-                context_window,
-                opts.context_budget.output_reserve_tokens,
-                &mut context_notices,
-            ) {
-                status = RunStatus::Failed;
-                error_msg = Some(err.to_string());
-                self.emit(AgentEvent::RunFailed {
-                    run_id: run_id.clone(),
-                    error: err.to_string(),
-                });
+            if req.op == "done" {
+                raw_answer = req.args.as_str().unwrap_or_default().to_owned();
+                let _ = reply.send("null".into());
                 break;
             }
-
-            let resp = match self
-                .complete_with_deltas(
-                    self.collect_llm.clone(),
-                    LlmCompletionRequest {
-                        model: routing.collect.model.clone(),
-                        messages: messages.clone(),
-                        tools: tools.clone(),
-                        temperature: opts.temperature,
-                    },
-                    &run_id,
-                    "collect",
-                    Some(&cancel),
-                )
-                .await
-            {
-                Ok(Some(r)) => r,
-                Ok(None) => {
-                    status = RunStatus::Cancelled;
-                    error_msg = Some("任务已由用户取消".to_string());
-                    self.emit(AgentEvent::RunCancelled {
-                        run_id: run_id.clone(),
-                        reason: "cancelled during collection model request".to_string(),
-                    });
+            if req.op == "next" && pending.is_empty() {
+                if rounds >= opts.max_steps.max(1) {
                     break;
                 }
-                Err(err) => {
+                let step_idx = rounds;
+                rounds += 1;
+                self.emit(AgentEvent::StepStarted {
+                    run_id: run_id.clone(),
+                    step_index: step_idx,
+                    model: routing.collect.model.clone(),
+                });
+
+                // Enforce the input budget before the call: system prompt, tool schemas,
+                // current question and every accumulated tool result all count. Oversized
+                // tool results are compacted as complete, source-preserving evidence units.
+                // If the request still cannot fit, fail clearly instead of sending it.
+                if let Err(err) = self.enforce_request_budget(
+                    &mut messages,
+                    &tools,
+                    &run_id,
+                    context_window,
+                    opts.context_budget.output_reserve_tokens,
+                    &mut context_notices,
+                ) {
                     status = RunStatus::Failed;
                     error_msg = Some(err.to_string());
                     self.emit(AgentEvent::RunFailed {
@@ -668,58 +680,209 @@ impl AgentEngine {
                     });
                     break;
                 }
-            };
 
-            if resp.tool_calls.is_empty() {
-                raw_answer = resp.content;
+                let resp = match self
+                    .complete_with_deltas(
+                        self.collect_llm.clone(),
+                        LlmCompletionRequest {
+                            model: routing.collect.model.clone(),
+                            messages: messages.clone(),
+                            tools: tools.clone(),
+                            temperature: opts.temperature,
+                        },
+                        &run_id,
+                        "collect",
+                        Some(&cancel),
+                    )
+                    .await
+                {
+                    Ok(Some(r)) => r,
+                    Ok(None) => {
+                        status = RunStatus::Cancelled;
+                        error_msg = Some("任务已由用户取消".to_string());
+                        self.emit(AgentEvent::RunCancelled {
+                            run_id: run_id.clone(),
+                            reason: "cancelled during collection model request".to_string(),
+                        });
+                        break;
+                    }
+                    Err(err) => {
+                        status = RunStatus::Failed;
+                        error_msg = Some(err.to_string());
+                        self.emit(AgentEvent::RunFailed {
+                            run_id: run_id.clone(),
+                            error: err.to_string(),
+                        });
+                        break;
+                    }
+                };
+
+                if !resp.tool_calls.is_empty() {
+                    messages.push(LlmMessage::assistant(
+                        resp.content.clone(),
+                        resp.tool_calls.clone(),
+                    ));
+                }
+                let _ =
+                    reply.send(json!({"text":resp.content,"calls":resp.tool_calls}).to_string());
+                pending = resp.tool_calls.into();
+                continue;
+            }
+            let step_idx = rounds.saturating_sub(1);
+            let Some(mut tc) = pending.front().filter(|tc| tc.id == req.id).cloned() else {
+                status = RunStatus::Failed;
+                error_msg = Some(format!("Pi 内核执行失败 ({})", req.op));
+                break;
+            };
+            if req.op == "result" {
+                let content = req.args["content"][0]["text"]
+                    .as_str()
+                    .unwrap_or("工具未返回结果");
+                if !executed {
+                    steps.push(AgentStep {
+                        index: steps.len(),
+                        tool: tc.name.clone(),
+                        arguments: Value::Null,
+                        ok: false,
+                        summary: "Pi 拒绝了未注册工具或无效参数".into(),
+                        evidence_id: None,
+                        elapsed_ms: 0,
+                    });
+                    self.emit(AgentEvent::ToolExecuted {
+                        run_id: run_id.clone(),
+                        step_index: step_idx,
+                        tool: tc.name.clone(),
+                        ok: false,
+                        summary: "工具参数未通过 Pi 校验".into(),
+                    });
+                }
+                messages.push(LlmMessage::tool_result(tc.id, tc.name, content.to_owned()));
+                pending.pop_front();
+                executed = false;
+                let _ = reply.send("null".into());
+                continue;
+            }
+            if req.op != "tool" || executed {
+                status = RunStatus::Failed;
+                error_msg = Some("Pi 工具调用顺序异常".into());
                 break;
             }
-
-            messages.push(LlmMessage::assistant(
-                resp.content.clone(),
-                resp.tool_calls.clone(),
-            ));
-
-            for tc in resp.tool_calls {
-                if cancel.is_cancelled() {
-                    status = RunStatus::Cancelled;
-                    error_msg = Some("任务已由用户取消".to_string());
-                    self.emit(AgentEvent::RunCancelled {
-                        run_id: run_id.clone(),
-                        reason: "cancelled before tool execution".to_string(),
-                    });
-                    break;
+            executed = true;
+            tc.arguments = req.args;
+            let t0 = Instant::now();
+            if let Some(host) = self
+                .host
+                .as_ref()
+                .filter(|_| extra.iter().any(|d| d.name == tc.name))
+            {
+                local_used = true;
+                let result = host.execute(&tc, &cancel, opts.scope.as_ref()).await;
+                let ok = result.is_ok();
+                let summary = if ok {
+                    "本机操作完成"
+                } else {
+                    "本机操作取消或失败"
                 }
-
-                let t0 = Instant::now();
-                if tc.name == "delegate_tasks" && opts.scope.is_none() {
-                    let goals: Vec<String> = tc
+                .to_string();
+                steps.push(AgentStep {
+                    index: steps.len(),
+                    tool: tc.name.clone(),
+                    arguments: tc
                         .arguments
-                        .get("goals")
-                        .and_then(Value::as_array)
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(Value::as_str)
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .take(4)
-                                .map(ToOwned::to_owned)
-                                .collect()
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .filter(|_| {
+                            matches!(tc.name.as_str(), "read" | "grep" | "ls" | "write" | "edit")
                         })
-                        .unwrap_or_default();
+                        .map(|path| json!({"path":path.chars().take(500).collect::<String>()}))
+                        .unwrap_or(Value::Null),
+                    ok,
+                    summary: summary.clone(),
+                    evidence_id: None,
+                    elapsed_ms: u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
+                });
+                self.emit(AgentEvent::ToolExecuted {
+                    run_id: run_id.clone(),
+                    step_index: step_idx,
+                    tool: tc.name,
+                    ok,
+                    summary,
+                });
+                let data = result.unwrap_or_else(|e| json!({"error":e}));
+                let _ = reply.send(json!({"data":data,"failed":!ok}).to_string());
+                continue;
+            }
+            if tc.name == "delegate_tasks" && (opts.scope.is_none() || self.host.is_some()) {
+                let goals: Vec<String> = tc
+                    .arguments
+                    .get("goals")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .take(4)
+                            .map(ToOwned::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
 
-                    let payload = self
-                        .run_delegated_branches(
-                            &run_id,
-                            &goals,
-                            &routing.collect.model,
-                            opts.max_branch_steps,
-                            opts.temperature,
-                            &cancel,
-                            &mut branches,
-                        )
-                        .await;
-                    let summary = format!("派发并回收 {} 个子代理分支", goals.len());
+                let payload = self
+                    .run_delegated_branches(
+                        &run_id,
+                        &goals,
+                        &routing.collect.model,
+                        opts.max_branch_steps,
+                        opts.temperature,
+                        &cancel,
+                        &mut branches,
+                        opts.scope.as_ref(),
+                    )
+                    .await;
+                let summary = format!("派发并回收 {} 个子代理分支", goals.len());
+                let elapsed_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+                steps.push(AgentStep {
+                    index: steps.len(),
+                    tool: tc.name.clone(),
+                    arguments: tc.arguments.clone(),
+                    ok: true,
+                    summary: summary.clone(),
+                    evidence_id: None,
+                    elapsed_ms,
+                });
+                self.emit(AgentEvent::ToolExecuted {
+                    run_id: run_id.clone(),
+                    step_index: step_idx,
+                    tool: tc.name.clone(),
+                    ok: true,
+                    summary,
+                });
+                let _ = reply.send(json!({"data":payload,"failed":false}).to_string());
+                continue;
+            }
+
+            tools_called.push(tc.name.clone());
+            match opts.scope.as_ref().map_or_else(
+                || self.toolbox.execute_tool(&tc.name, &tc.arguments),
+                |scope| {
+                    self.toolbox
+                        .execute_conversation_tool(&tc.name, &tc.arguments, scope)
+                },
+            ) {
+                Ok(ev) => {
+                    primary_numbers.extend(ev.numbers.iter().cloned());
+                    let summary = ev.summary.clone();
+                    let ev_id = ev.id.clone();
+                    let tool_payload = json!({
+                        "evidence_id": ev.id,
+                        "source": ev.source,
+                        "scope": ev.scope,
+                        "summary": ev.summary,
+                        "data": ev.data,
+                    });
+                    evidence.push(ev);
+
                     let elapsed_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
                     steps.push(AgentStep {
                         index: steps.len(),
@@ -727,7 +890,7 @@ impl AgentEngine {
                         arguments: tc.arguments.clone(),
                         ok: true,
                         summary: summary.clone(),
-                        evidence_id: None,
+                        evidence_id: Some(ev_id),
                         elapsed_ms,
                     });
                     self.emit(AgentEvent::ToolExecuted {
@@ -737,94 +900,40 @@ impl AgentEngine {
                         ok: true,
                         summary,
                     });
-                    messages.push(LlmMessage::tool_result(
-                        tc.id,
-                        tc.name,
-                        serde_json::to_string(&payload).unwrap_or_default(),
-                    ));
-                    continue;
+                    let _ = reply.send(json!({"data":tool_payload,"failed":false}).to_string());
                 }
-
-                tools_called.push(tc.name.clone());
-                match opts.scope.as_ref().map_or_else(
-                    || self.toolbox.execute_tool(&tc.name, &tc.arguments),
-                    |scope| {
-                        self.toolbox
-                            .execute_conversation_tool(&tc.name, &tc.arguments, scope)
-                    },
-                ) {
-                    Ok(ev) => {
-                        primary_numbers.extend(ev.numbers.iter().cloned());
-                        let summary = ev.summary.clone();
-                        let ev_id = ev.id.clone();
-                        let tool_payload = serde_json::to_string(&json!({
-                            "evidence_id": ev.id,
-                            "source": ev.source,
-                            "scope": ev.scope,
-                            "summary": ev.summary,
-                            "data": ev.data,
-                        }))
-                        .unwrap_or_default();
-                        evidence.push(ev);
-
-                        let elapsed_ms =
-                            u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
-                        steps.push(AgentStep {
-                            index: steps.len(),
-                            tool: tc.name.clone(),
-                            arguments: tc.arguments.clone(),
-                            ok: true,
-                            summary: summary.clone(),
-                            evidence_id: Some(ev_id),
-                            elapsed_ms,
-                        });
-                        self.emit(AgentEvent::ToolExecuted {
-                            run_id: run_id.clone(),
-                            step_index: step_idx,
-                            tool: tc.name.clone(),
-                            ok: true,
-                            summary,
-                        });
-                        messages.push(LlmMessage::tool_result(tc.id, tc.name, tool_payload));
-                    }
-                    Err(err) => {
-                        let summary = format!("工具执行被拒绝或失败：{err}");
-                        let elapsed_ms =
-                            u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
-                        steps.push(AgentStep {
-                            index: steps.len(),
-                            tool: tc.name.clone(),
-                            arguments: tc.arguments.clone(),
-                            ok: false,
-                            summary: summary.clone(),
-                            evidence_id: None,
-                            elapsed_ms,
-                        });
-                        self.emit(AgentEvent::ToolExecuted {
-                            run_id: run_id.clone(),
-                            step_index: step_idx,
-                            tool: tc.name.clone(),
-                            ok: false,
-                            summary: summary.clone(),
-                        });
-                        messages.push(LlmMessage::tool_result(
-                            tc.id,
-                            tc.name,
-                            json!({ "error": err.to_string() }).to_string(),
-                        ));
-                    }
+                Err(err) => {
+                    let summary = format!("工具执行被拒绝或失败：{err}");
+                    let elapsed_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    steps.push(AgentStep {
+                        index: steps.len(),
+                        tool: tc.name.clone(),
+                        arguments: tc.arguments.clone(),
+                        ok: false,
+                        summary: summary.clone(),
+                        evidence_id: None,
+                        elapsed_ms,
+                    });
+                    self.emit(AgentEvent::ToolExecuted {
+                        run_id: run_id.clone(),
+                        step_index: step_idx,
+                        tool: tc.name.clone(),
+                        ok: false,
+                        summary: summary.clone(),
+                    });
+                    let _ = reply
+                        .send(json!({"data":{"error":err.to_string()},"failed":true}).to_string());
                 }
-            }
-
-            if status != RunStatus::Completed {
-                break;
             }
         }
-
+        drop(pi);
         // If the collector exhausted `max_steps` while still issuing tool calls and
         // never produced a final text answer, request one final tool-free synthesis
         // turn from the already-gathered evidence rather than returning a blank answer.
-        if status == RunStatus::Completed && raw_answer.trim().is_empty() && !evidence.is_empty() {
+        if status == RunStatus::Completed
+            && raw_answer.trim().is_empty()
+            && (local_used || !evidence.is_empty())
+        {
             messages.push(LlmMessage::user(
                 "已达到本轮最大工具调用步数。请停止继续调用工具，直接基于上方已经获取的证据给出简洁、准确的最终回答，并标注无法核实的部分。",
             ));
@@ -877,6 +986,8 @@ impl AgentEngine {
 
         // Optional independent composition stage when distinct_configured_model() holds.
         if status == RunStatus::Completed
+            // An evidence-only writer cannot see private, transient host results.
+            && !local_used
             && routing.distinct_configured_model()
             && let Some(writer) = &self.write_llm
             && let Some(write_spec) = &routing.write
@@ -1065,14 +1176,18 @@ impl AgentEngine {
         temperature: Option<f32>,
         cancel: &CancellationHandle,
         tree: &mut BranchTree,
+        scope: Option<&Scope>,
     ) -> Value {
-        let sub_tools: Vec<ToolDefinition> = AgentToolBox::tool_definitions()
+        let sub_tools: Vec<ToolDefinition> = scope
+            .map_or_else(
+                AgentToolBox::tool_definitions,
+                AgentToolBox::conversation_tool_definitions,
+            )
             .into_iter()
             .filter(|t| t.name != "delegate_tasks")
             .collect();
 
-        let mut rows = Vec::new();
-
+        let mut jobs = Vec::new();
         for goal in goals {
             let branch_id = tree.spawn_root(goal.clone());
             let (lane, color) = tree
@@ -1097,85 +1212,123 @@ impl AgentEngine {
                 state: BranchState::Running,
             });
 
-            let mut sub_msgs = vec![
-                LlmMessage::system(
-                    "你是只读子代理分支，仅负责围绕给定子目标调用只读工具取证并给出简明结论。",
-                ),
-                LlmMessage::user(goal.clone()),
-            ];
-            let mut branch_report = String::new();
-            let mut branch_evidence = Vec::new();
-            let mut branch_numbers = BTreeSet::new();
-            let mut branch_state = BranchState::Complete;
-            let mut branch_error = None;
+            jobs.push((goal.clone(), branch_id));
+        }
+        let results = futures_util::future::join_all(jobs.into_iter().map(|(goal, branch_id)| {
+            let sub_tools = &sub_tools;
+            async move {
+                let mut sub_msgs = vec![
+                    LlmMessage::system(
+                        "你是只读子代理分支，仅负责围绕给定子目标调用只读工具取证并给出简明结论。",
+                    ),
+                    LlmMessage::user(goal.clone()),
+                ];
+                let mut branch_report = String::new();
+                let mut branch_evidence = Vec::new();
+                let mut branch_numbers = BTreeSet::new();
+                let mut branch_state = BranchState::Complete;
+                let mut branch_error = None;
 
-            for _ in 0..max_branch_steps.max(1) {
-                if cancel.is_cancelled() {
-                    branch_state = BranchState::Cancelled;
-                    branch_error = Some("cancelled".to_string());
-                    break;
-                }
-                match self
-                    .complete_with_deltas(
-                        self.collect_llm.clone(),
-                        LlmCompletionRequest {
-                            model: model.to_string(),
-                            messages: sub_msgs.clone(),
-                            tools: sub_tools.clone(),
-                            temperature,
-                        },
-                        run_id,
-                        "branch",
-                        Some(cancel),
-                    )
-                    .await
-                {
-                    Ok(Some(resp)) => {
-                        if resp.tool_calls.is_empty() {
-                            branch_report = resp.content;
-                            break;
-                        }
-                        sub_msgs.push(LlmMessage::assistant(
-                            resp.content.clone(),
-                            resp.tool_calls.clone(),
-                        ));
-                        for tc in resp.tool_calls {
-                            match self.toolbox.execute_tool(&tc.name, &tc.arguments) {
-                                Ok(mut ev) => {
-                                    branch_numbers.extend(ev.numbers.iter().cloned());
-                                    let payload =
-                                        serde_json::to_string(&ev.data).unwrap_or_default();
-                                    ev.source = EvidenceSource::SubagentRelay;
-                                    branch_evidence.push(ev);
-                                    sub_msgs.push(LlmMessage::tool_result(tc.id, tc.name, payload));
-                                }
-                                Err(err) => {
-                                    sub_msgs.push(LlmMessage::tool_result(
-                                        tc.id,
-                                        tc.name,
-                                        json!({ "error": err.to_string() }).to_string(),
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                    Ok(None) => {
+                for _ in 0..max_branch_steps.max(1) {
+                    if cancel.is_cancelled() {
                         branch_state = BranchState::Cancelled;
                         branch_error = Some("cancelled".to_string());
                         break;
                     }
-                    Err(err) => {
-                        branch_state = BranchState::Failed;
-                        branch_error = Some(err.to_string());
-                        break;
+                    match self
+                        .complete_with_deltas(
+                            self.collect_llm.clone(),
+                            LlmCompletionRequest {
+                                model: model.to_string(),
+                                messages: sub_msgs.clone(),
+                                tools: sub_tools.clone(),
+                                temperature,
+                            },
+                            run_id,
+                            "branch",
+                            Some(cancel),
+                        )
+                        .await
+                    {
+                        Ok(Some(resp)) => {
+                            if resp.tool_calls.is_empty() {
+                                branch_report = resp.content;
+                                break;
+                            }
+                            sub_msgs.push(LlmMessage::assistant(
+                                resp.content.clone(),
+                                resp.tool_calls.clone(),
+                            ));
+                            for tc in resp.tool_calls {
+                                match scope.map_or_else(
+                                    || self.toolbox.execute_tool(&tc.name, &tc.arguments),
+                                    |scope| {
+                                        self.toolbox.execute_conversation_tool(
+                                            &tc.name,
+                                            &tc.arguments,
+                                            scope,
+                                        )
+                                    },
+                                ) {
+                                    Ok(mut ev) => {
+                                        branch_numbers.extend(ev.numbers.iter().cloned());
+                                        let payload =
+                                            serde_json::to_string(&ev.data).unwrap_or_default();
+                                        ev.source = EvidenceSource::SubagentRelay;
+                                        branch_evidence.push(ev);
+                                        sub_msgs
+                                            .push(LlmMessage::tool_result(tc.id, tc.name, payload));
+                                    }
+                                    Err(err) => {
+                                        sub_msgs.push(LlmMessage::tool_result(
+                                            tc.id,
+                                            tc.name,
+                                            json!({ "error": err.to_string() }).to_string(),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        Ok(None) => {
+                            branch_state = BranchState::Cancelled;
+                            branch_error = Some("cancelled".to_string());
+                            break;
+                        }
+                        Err(err) => {
+                            branch_state = BranchState::Failed;
+                            branch_error = Some(err.to_string());
+                            break;
+                        }
                     }
                 }
-            }
 
-            if branch_numbers.is_empty() && !branch_report.is_empty() {
-                branch_numbers.extend(extract_numbers(&branch_report));
-            }
+                if branch_numbers.is_empty() && !branch_report.is_empty() {
+                    branch_numbers.extend(extract_numbers(&branch_report));
+                }
 
+                (
+                    goal,
+                    branch_id,
+                    branch_report,
+                    branch_evidence,
+                    branch_numbers,
+                    branch_state,
+                    branch_error,
+                )
+            }
+        }))
+        .await;
+        let mut rows = Vec::new();
+        for (
+            goal,
+            branch_id,
+            branch_report,
+            branch_evidence,
+            branch_numbers,
+            branch_state,
+            branch_error,
+        ) in results
+        {
             if let Some(node) = tree.find_mut(&branch_id) {
                 node.state = branch_state;
                 node.report = branch_report.clone();

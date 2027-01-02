@@ -4,6 +4,7 @@
   "version": "2.0.0-alpha.9",
   "type": "module",
   "scripts": {
+    "build:pi": "node scripts/build-pi.mjs",
     "dev": "vite",
     "build": "tsc -b && vite build",
     "preview": "vite preview",
@@ -12,6 +13,8 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@earendil-works/pi-ai": "1.7.0",
+    "@earendil-works/pi-schema": "1.7.0",
     "@tanstack/react-virtual": "^3.13.6",
     "@tauri-apps/api": "^2.5.0",
     "@tauri-apps/plugin-dialog": "^2.2.1",

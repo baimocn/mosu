@@ -526,6 +526,7 @@ pub fn delete_agent_conversation(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn send_agent_turn(
     app: AppHandle,
     state: State<'_, AppRuntimeState>,
@@ -533,6 +534,7 @@ pub async fn send_agent_turn(
     question: String,
     scope: Scope,
     scope_changed: bool,
+    workspace: Option<String>,
 ) -> Result<Turn, String> {
     if state.demo_mode() {
         return Err("演示脱敏模式已阻止向外部模型发送请求。".to_string());
@@ -575,14 +577,17 @@ pub async fn send_agent_turn(
         },
         llm,
         active,
+        workspace,
     );
 
     Ok(turn)
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn retry_agent_turn(
     app: AppHandle,
+    workspace: Option<String>,
     state: State<'_, AppRuntimeState>,
     conversation_id: String,
     turn_id: String,
@@ -620,6 +625,7 @@ pub async fn retry_agent_turn(
         },
         llm,
         active,
+        workspace,
     );
 
     Ok(turn)
@@ -631,6 +637,7 @@ fn launch_agent_stream(
     request: AgentConversationRequest,
     llm: model_routes::AgentRoutes,
     active: ActiveTurn,
+    workspace: Option<String>,
 ) {
     let cancel = CancellationHandle::new();
     state.register_cancellation(request.conversation_id.clone(), cancel.clone());
@@ -648,7 +655,7 @@ fn launch_agent_stream(
     });
 
     tauri::async_runtime::spawn(async move {
-        backend::stream_agent_ask_with_runtime(
+        backend::stream_agent_ask_with_host(
             db_path,
             rdir,
             aidb,
@@ -663,6 +670,10 @@ fn launch_agent_stream(
             request,
             cancel,
             tx,
+            Some(std::sync::Arc::new(crate::pi::DesktopTools::new(
+                app.clone(),
+                workspace,
+            ))),
         )
         .await;
         let state = app.state::<AppRuntimeState>();

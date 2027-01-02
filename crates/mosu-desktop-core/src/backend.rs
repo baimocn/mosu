@@ -1304,6 +1304,44 @@ pub async fn stream_agent_ask_with_runtime(
     cancellation: CancellationHandle,
     update_tx: mpsc::UnboundedSender<AgentStreamUpdate>,
 ) {
+    stream_agent_ask_with_host(
+        db_path,
+        runs_dir,
+        ai_db_path,
+        base_url,
+        api_key,
+        collect_model,
+        write_base_url,
+        write_api_key,
+        write_model,
+        protocol,
+        runtime,
+        request,
+        cancellation,
+        update_tx,
+        None,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn stream_agent_ask_with_host(
+    db_path: PathBuf,
+    runs_dir: PathBuf,
+    ai_db_path: PathBuf,
+    base_url: String,
+    api_key: String,
+    collect_model: String,
+    write_base_url: Option<String>,
+    write_api_key: Option<String>,
+    write_model: String,
+    protocol: ApiProtocol,
+    runtime: AgentLlmRuntimeOptions,
+    request: AgentConversationRequest,
+    cancellation: CancellationHandle,
+    update_tx: mpsc::UnboundedSender<AgentStreamUpdate>,
+    host: Option<Arc<dyn mosu_agent::pi::HostTools>>,
+) {
     let secrets = [api_key.clone(), write_api_key.clone().unwrap_or_default()];
     let result = run_agent_streaming(
         db_path,
@@ -1320,6 +1358,7 @@ pub async fn stream_agent_ask_with_runtime(
         &request,
         cancellation,
         &update_tx,
+        host,
     )
     .await
     .map_err(|err| mosu_channels::redact_secrets(&err, &secrets));
@@ -1345,6 +1384,7 @@ async fn run_agent_streaming(
     request: &AgentConversationRequest,
     cancellation: CancellationHandle,
     update_tx: &mpsc::UnboundedSender<AgentStreamUpdate>,
+    host: Option<Arc<dyn mosu_agent::pi::HostTools>>,
 ) -> Result<RunRecord, String> {
     let question = request.question.trim().to_string();
     if question.is_empty() {
@@ -1571,6 +1611,9 @@ async fn run_agent_streaming(
     );
     let mut engine =
         AgentEngine::new(toolbox, collect_llm).with_run_store(RunStore::new(&runs_dir));
+    if let Some(host) = host {
+        engine = engine.with_host(host);
+    }
     let write = write_model.trim().to_string();
     let effective_write_url = write_base_url
         .as_deref()

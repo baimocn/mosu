@@ -10,6 +10,7 @@ pub mod audit;
 pub mod context;
 pub mod engine;
 pub mod models;
+pub mod pi;
 pub mod runs;
 pub mod scope_update;
 pub mod summary;
@@ -781,6 +782,70 @@ mod tests {
             .await
             .expect("cancelled ask should return Cancelled record");
         assert_eq!(cancelled.status, RunStatus::Cancelled);
+    }
+
+    struct EmptyHost;
+    #[async_trait]
+    impl crate::pi::HostTools for EmptyHost {
+        fn definitions(&self) -> Vec<ToolDefinition> {
+            vec![]
+        }
+        fn instructions(&self) -> String {
+            String::new()
+        }
+        async fn execute(
+            &self,
+            _: &LlmToolCall,
+            _: &CancellationHandle,
+            _: Option<&mosu_ai::Scope>,
+        ) -> std::result::Result<serde_json::Value, String> {
+            Err("unexpected".into())
+        }
+    }
+
+    #[tokio::test]
+    async fn delegated_tools_cannot_widen_conversation_scope() {
+        let tmp = TempWorkDir::new("scoped-delegate");
+        seed_test_db(&tmp.db_path());
+        let toolbox = Arc::new(AgentToolBox::open(tmp.db_path()).unwrap());
+        let response = |name: &str, args: serde_json::Value| LlmCompletionResponse {
+            content: String::new(),
+            tool_calls: vec![LlmToolCall {
+                id: name.into(),
+                name: name.into(),
+                arguments: args,
+            }],
+            prompt_tokens: 10,
+            completion_tokens: 10,
+        };
+        let done = || LlmCompletionResponse {
+            content: "完成".into(),
+            tool_calls: vec![],
+            prompt_tokens: 10,
+            completion_tokens: 10,
+        };
+        let llm = Arc::new(ScriptedMockLlm::new(
+            "mock",
+            vec![
+                response("delegate_tasks", json!({"goals":["核对当前范围"]})),
+                response("db_health_check", json!({})),
+                done(),
+                done(),
+            ],
+        ));
+        let engine = AgentEngine::new(toolbox, llm).with_host(Arc::new(EmptyHost));
+        let opts = AskOptions {
+            scope: Some(mosu_ai::Scope {
+                source: Some("wechat".into()),
+                session_id: Some("allowed".into()),
+                ..Default::default()
+            }),
+            persist: false,
+            ..Default::default()
+        };
+        let rec = engine.ask("核对当前范围", opts).await.unwrap();
+        assert_eq!(rec.branches.total_count(), 1);
+        assert!(rec.branches.roots[0].evidence.is_empty());
     }
 
     #[tokio::test]

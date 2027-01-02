@@ -5,12 +5,16 @@ import { api, exportDirectory, pickDirectory } from '@/lib/ipc';
 import { maskPath } from '@/lib/demo';
 import { Button, Card, PillBadge } from '@/components/ui';
 import { ModelSettings } from './ModelSettings';
+import { WorkspaceSettings } from './WorkspaceSettings';
+import { McpSettings } from './McpSettings';
+import { ScheduledJobs } from './ScheduledJobs';
 import { Server, SlidersHorizontal, Cpu, Palette, Info } from 'lucide-react';
 const sections = [
   ['connect', '连接服务', Server],
   ['roles', '模型分配', Cpu],
   ['limits', '推理与用量', SlidersHorizontal],
   ['appearance', '外观与同步', Palette],
+  ['workspace', '管家工作空间', Shield],
   ['storage', '存储与关于', Info],
 ] as const;
 type Section = (typeof sections)[number][0];
@@ -72,7 +76,7 @@ export function SettingsView({
       setChoosingDirectory(false);
     }
   }
-  const modelPane = subTab !== 'appearance' && subTab !== 'storage';
+  const modelPane = subTab !== 'appearance' && subTab !== 'storage' && subTab !== 'workspace';
   return (
     <div className="preferences">
       <nav aria-label="设置分类" className="pref-nav">
@@ -102,6 +106,25 @@ export function SettingsView({
       {!modelPane && (
         <div className="flex-1 min-w-0 overflow-auto p-5">
           <div className="max-w-4xl mx-auto space-y-5">
+            {subTab === 'workspace' && (
+              <>
+                <WorkspaceSettings
+                  visible={visible}
+                  blocked={ui.privacy_locked || ui.demo_mode}
+                  onToast={onToast}
+                />
+                <McpSettings
+                  visible={visible}
+                  blocked={ui.privacy_locked || ui.demo_mode}
+                  onToast={onToast}
+                />
+                <ScheduledJobs
+                  visible={visible}
+                  blocked={ui.privacy_locked || ui.demo_mode}
+                  onToast={onToast}
+                />
+              </>
+            )}
             {subTab === 'appearance' && (
               <>
                 <Card className="space-y-4 p-5">
@@ -251,13 +274,16 @@ export function SettingsView({
                 <h3 className="font-serif-cjk text-base font-semibold">本地数据与关于</h3>
                 <section className="space-y-2 border-b border-[var(--divider)] pb-4">
                   <h4 className="text-sm font-medium">默认导出目录</h4>
-                  <p className="break-all font-mono-code">{maskPath(defaultDirectory, ui.demo_mode)}</p>
+                  <p className="break-all font-mono-code">
+                    {maskPath(defaultDirectory, ui.demo_mode)}
+                  </p>
                   <p className="text-[var(--text-muted)]">
                     聊天记录、管家运行记录、报告、日记和朋友圈将默认导出到这里。导出聊天时可临时更换目录。
                   </p>
                   <div className="flex flex-wrap gap-2">
                     <Button disabled={choosingDirectory} onClick={chooseDirectory}>
-                      <FolderOpen size={15} />选择目录
+                      <FolderOpen size={15} />
+                      选择目录
                     </Button>
                     {config.export_dir && (
                       <Button

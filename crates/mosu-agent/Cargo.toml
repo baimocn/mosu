@@ -18,3 +18,5 @@ async-trait = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
 regex = "1"
 uuid = { version = "1", features = ["v4"] }
+rquickjs = "=0.15.0"
+futures-util = "0.3"

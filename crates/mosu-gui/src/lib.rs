@@ -8,6 +8,7 @@ pub mod commands;
 mod diary;
 pub mod media_protocol;
 mod model_routes;
+mod pi;
 pub mod state;
 pub mod sync_watcher;
 pub mod windows;
@@ -27,6 +28,17 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .manage(pi::workspaces::WorkspaceState(
+            pi::workspaces::WorkspaceStore::open(
+                mosu_desktop_core::backend::mosu_home().join("pi-workspaces.json"),
+            ),
+        ))
+        .manage(pi::mcp::Store::open(
+            mosu_desktop_core::backend::mosu_home().join("pi-mcp.json"),
+        ))
+        .manage(pi::schedule::Scheduler::open(
+            mosu_desktop_core::backend::mosu_home().join("pi-schedules.json"),
+        ))
         .manage(runtime_state)
         .manage(live_sync)
         .register_asynchronous_uri_scheme_protocol("mosu-media", media_protocol::handle_request)
@@ -36,6 +48,7 @@ pub fn run() {
             windows::setup_tray(app.handle())?;
             sync_watcher::spawn_live_sync_watcher(app.handle().clone());
             diary::start_timer(app.handle().clone());
+            pi::schedule::start(app.handle().clone());
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -169,6 +182,17 @@ pub fn run() {
             commands::sync_qqnt_source,
             commands::rebuild_index,
             commands::run_chat_export,
+            pi::schedule::list_pi_jobs,
+            pi::schedule::create_pi_job,
+            pi::schedule::modify_pi_job,
+            pi::mcp::list_pi_mcp,
+            pi::mcp::add_pi_mcp,
+            pi::mcp::remove_pi_mcp,
+            pi::workspaces::list_pi_workspaces,
+            pi::workspaces::add_pi_workspace,
+            pi::workspaces::update_pi_workspace,
+            pi::workspaces::remove_pi_workspace,
+            pi::workspaces::default_pi_workspace,
             commands::get_config,
             commands::save_config,
             commands::detect_llm_models,
