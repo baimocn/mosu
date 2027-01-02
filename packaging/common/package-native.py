@@ -36,9 +36,11 @@ with tempfile.TemporaryDirectory(prefix='mosu-package-') as temp:
     for doc in ('README.md','CHANGELOG.md','LICENSE','PRODUCT.md','DESIGN.md'):
         shutil.copy2(repo/doc,stage/doc)
     (stage/'docs').mkdir()
-    for doc in ('desktop-workbench.md','cross-platform-release.md','agent-wechat.md'):
+    for doc in ('desktop-workbench.md','cross-platform-release.md','agent-wechat.md','im-pi-kernel.md'):
         shutil.copy2(repo/'docs'/doc,stage/'docs'/doc)
     shutil.copy2(repo/'crates/mosu-gui/assets/lucide/LICENSE',stage/'LICENSE.lucide')
+    shutil.copy2(repo/'crates/mosu-gui/web/public/pi-LICENSE.txt',stage/'LICENSE.pi')
+    shutil.copy2(repo/'crates/mosu-gui/web/public/typebox-LICENSE.txt',stage/'LICENSE.typebox')
     (stage/'BUILD-INFO.txt').write_text(f'version={version}\ncommit={commit}\ntarget={os_name}-{arch}\n',encoding='utf-8')
     if os_name == 'windows':
         from windows_imports import imports

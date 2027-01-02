@@ -50,7 +50,10 @@ jobs:
         run: |
           pnpm install --frozen-lockfile
           pnpm run typecheck
+          pnpm run build:pi
+          git diff --exit-code -- ../../mosu-agent/pi/kernel.js
           pnpm run build
+          node --experimental-strip-types --test tests/*.test.mjs
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
@@ -59,7 +62,7 @@ jobs:
       - name: Check the workspace
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test the workspace
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked -- --test-threads=1
       - name: Build release binaries
         run: cargo build --release --locked -p mosu-gui -p mosu-cli -p mosu-desktop-core --bins
       - name: Verify personal WeChat channel with local fixtures
@@ -142,7 +145,7 @@ jobs:
           key: ${{ matrix.platform }}
           cache-on-failure: true
       - name: Test on native host
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked -- --test-threads=1
       - name: Build native release binaries
         run: cargo build --release --locked -p mosu-gui -p mosu-cli
       - name: Package native release
