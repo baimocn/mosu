@@ -73,6 +73,8 @@ pub struct Conversation {
     pub draft: String,
     #[serde(default)]
     pub archived_at_ms: Option<i64>,
+    #[serde(default)]
+    pub pinned_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -361,7 +363,7 @@ pub enum ExecutionOutcome {
 const COMPATIBLE_READER: i64 = 4;
 const NEON_ARCHIVE_VERSION: i64 = 5;
 const CONVERSATION_COLUMNS: &str =
-    "id, title, created_at_ms, updated_at_ms, scope_json, draft, archived_at_ms";
+    "id, title, created_at_ms, updated_at_ms, scope_json, draft, archived_at_ms, pinned_at_ms";
 const TURN_COLUMNS: &str = "id, conversation_id, sequence, user_text, assistant_text, status, \
      run_id, generation, error, created_at_ms, updated_at_ms, context_notices";
 
@@ -375,9 +377,18 @@ fn check_reader_compatibility(conn: &Connection) -> Result<i64> {
     match version {
         0..=COMPATIBLE_READER => Ok(version),
         NEON_ARCHIVE_VERSION => {
-            // Only normalize Neon's additive schema, never an arbitrary v5.
+            // Only normalize Neon's additive schema (or with additive nullable pinned_at_ms),
+            // never an arbitrary v5.
             let compatible: bool = conn.query_row(
-                r#"SELECT count(*) = 7
+                r#"SELECT
+                    (
+                        (count(*) = 7
+                            AND sum(name = 'pinned_at_ms') = 0)
+                        OR
+                        (count(*) = 8
+                            AND sum(name = 'pinned_at_ms' AND upper(type) = 'INTEGER'
+                                AND "notnull" = 0 AND dflt_value IS NULL AND pk = 0 AND hidden = 0) = 1)
+                    )
                     AND sum(name IN ('id','title','created_at_ms','updated_at_ms','scope_json','draft')) = 6
                     AND sum(name = 'archived_at_ms' AND upper(type) = 'INTEGER'
                         AND "notnull" = 0 AND dflt_value IS NULL AND pk = 0 AND hidden = 0) = 1
@@ -442,7 +453,8 @@ impl AiStore {
                 updated_at_ms INTEGER NOT NULL,
                 scope_json TEXT NOT NULL,
                 draft TEXT NOT NULL DEFAULT '',
-                archived_at_ms INTEGER
+                archived_at_ms INTEGER,
+                pinned_at_ms INTEGER
             );
             CREATE TABLE IF NOT EXISTS turns (
                 id TEXT PRIMARY KEY,
@@ -504,6 +516,7 @@ impl AiStore {
             "TEXT NOT NULL DEFAULT ''",
         )?;
         ensure_column(&tx, "conversations", "archived_at_ms", "INTEGER")?;
+        ensure_column(&tx, "conversations", "pinned_at_ms", "INTEGER")?;
         if version != COMPATIBLE_READER {
             tx.pragma_update(None, "user_version", COMPATIBLE_READER)?;
         }
@@ -636,7 +649,8 @@ impl AiStore {
 
     pub fn list_conversations(&self) -> Result<Vec<Conversation>> {
         let mut stmt = self.conn.prepare(&format!(
-            "SELECT {CONVERSATION_COLUMNS} FROM conversations ORDER BY updated_at_ms DESC, id"
+            "SELECT {CONVERSATION_COLUMNS} FROM conversations \
+             ORDER BY pinned_at_ms IS NULL ASC, pinned_at_ms DESC, updated_at_ms DESC, id"
         ))?;
         let rows = stmt.query_map([], conversation_from_row)?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
@@ -688,6 +702,19 @@ impl AiStore {
         let changed = self.conn.execute(
             "UPDATE conversations SET archived_at_ms = ?2 WHERE id = ?1",
             params![conversation_id, archived_at_ms],
+        )?;
+        ensure_conversation_changed(changed, conversation_id)?;
+        self.get_conversation(conversation_id)?.ok_or_else(|| {
+            StoreError::NotFound(format!("conversation not found: {conversation_id}"))
+        })
+    }
+
+    /// Pins or unpins a conversation without disturbing its turn history or updated time.
+    pub fn set_pinned(&self, conversation_id: &str, pinned: bool) -> Result<Conversation> {
+        let pinned_at_ms = if pinned { Some(now_ms()) } else { None };
+        let changed = self.conn.execute(
+            "UPDATE conversations SET pinned_at_ms = ?2 WHERE id = ?1",
+            params![conversation_id, pinned_at_ms],
         )?;
         ensure_conversation_changed(changed, conversation_id)?;
         self.get_conversation(conversation_id)?.ok_or_else(|| {
@@ -1248,6 +1275,7 @@ fn conversation_from_row(row: &Row<'_>) -> rusqlite::Result<Conversation> {
         scope,
         draft: row.get(5)?,
         archived_at_ms: row.get(6)?,
+        pinned_at_ms: row.get(7)?,
     })
 }
 
@@ -1394,6 +1422,29 @@ mod tests {
         assert!(store.get_conversation(&conv.id).unwrap().is_none());
         assert!(store.list_turns(&conv.id).unwrap().is_empty());
         assert!(store.delete_conversation(&conv.id).is_err());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn conversation_pin_floats_to_top_without_mutating_turns() {
+        let path = std::env::temp_dir().join(format!(
+            "mosu_ai_pin_{}_{}.db",
+            std::process::id(),
+            now_ms()
+        ));
+        let store = AiStore::open(&path).unwrap();
+        let a = store.create_conversation("conv-a", "A").unwrap();
+        let b = store.create_conversation("conv-b", "B").unwrap();
+        assert!(a.pinned_at_ms.is_none());
+        assert!(b.pinned_at_ms.is_none());
+
+        store.set_pinned(&a.id, true).unwrap();
+        let listed = store.list_conversations().unwrap();
+        assert_eq!(listed[0].id, "conv-a");
+        assert!(listed[0].pinned_at_ms.is_some());
+
+        store.set_pinned(&a.id, false).unwrap();
+        assert!(store.get_conversation(&a.id).unwrap().unwrap().pinned_at_ms.is_none());
         let _ = std::fs::remove_file(path);
     }
 }

@@ -15,6 +15,77 @@ pub enum Access {
     Ask,
     Edit,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnTier {
+    Plan,
+    Confirm,
+    Autonomous,
+    Full,
+}
+
+/// Permissions requested for this conversation turn. Saved workspace grants remain an upper bound.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct TurnAccess {
+    pub mode: Access,
+    pub shell: bool,
+    #[serde(default)]
+    pub tier: Option<TurnTier>,
+}
+impl Default for TurnAccess {
+    fn default() -> Self {
+        Self {
+            mode: Access::Ask,
+            shell: false,
+            tier: Some(TurnTier::Confirm),
+        }
+    }
+}
+impl TurnAccess {
+    #[must_use]
+    pub fn effective_tier(self) -> TurnTier {
+        match (self.tier, self.mode) {
+            (Some(TurnTier::Plan), _) | (None, Access::ReadOnly) => TurnTier::Plan,
+            (Some(TurnTier::Confirm), _) | (None, Access::Ask) => TurnTier::Confirm,
+            (Some(TurnTier::Full), Access::Edit) => TurnTier::Full,
+            (Some(TurnTier::Autonomous), Access::Edit) | (None, Access::Edit) => {
+                TurnTier::Autonomous
+            }
+            (Some(TurnTier::Autonomous | TurnTier::Full), Access::ReadOnly) => TurnTier::Plan,
+            (Some(TurnTier::Autonomous | TurnTier::Full), Access::Ask) => TurnTier::Confirm,
+        }
+    }
+
+    #[must_use]
+    pub fn effective_mode(self) -> Access {
+        match self.effective_tier() {
+            TurnTier::Plan => Access::ReadOnly,
+            TurnTier::Confirm => Access::Ask,
+            TurnTier::Autonomous | TurnTier::Full => Access::Edit,
+        }
+    }
+
+    #[must_use]
+    pub fn is_plan(self) -> bool {
+        self.effective_tier() == TurnTier::Plan
+    }
+
+    #[must_use]
+    pub fn auto_edit(self) -> bool {
+        matches!(self.effective_tier(), TurnTier::Autonomous | TurnTier::Full)
+    }
+
+    #[must_use]
+    pub fn allows_shell(self) -> bool {
+        self.shell && self.effective_mode() != Access::ReadOnly
+    }
+}
+impl Access {
+    pub fn permits(self, requested: Self) -> bool {
+        matches!(requested, Self::ReadOnly)
+            || matches!((self, requested), (Self::Ask, Self::Ask) | (Self::Edit, _))
+    }
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Workspace {
     pub id: String,
@@ -131,6 +202,10 @@ impl WorkspaceStore {
             })
             .max_by_key(|w| w.path.components().count())
     }
+    pub fn permits_path(&self, path: &Path, access: Access) -> bool {
+        self.find(path).is_none_or(|w| w.access.permits(access))
+    }
+    #[cfg(test)]
     pub fn default_workspace(&self) -> Option<Workspace> {
         let r = self.snapshot();
         r.workspaces.into_iter().find(|w| {
@@ -180,7 +255,7 @@ pub async fn add_pi_workspace(
     super::confirm(
         &app,
         format!(
-            "添加工作空间？\\n{}\\n默认允许读取目录及子目录，内容可发送给已配置的模型。",
+            "添加工作空间？\n{}\n默认允许读取目录及子目录，内容可发送给已配置的模型。",
             path.display()
         ),
     )
@@ -212,7 +287,7 @@ pub async fn update_pi_workspace(
     super::confirm(
         &app,
         format!(
-            "更新工作空间权限？\\n{}\\n{policy}\\n命令执行{}。",
+            "更新工作空间权限？\n{}\n{policy}\n命令执行{}。",
             w.path.display(),
             if shell {
                 "启用，每次确认"
@@ -243,6 +318,31 @@ pub fn default_pi_workspace(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn saved_access_is_an_upper_bound() {
+        use Access::*;
+        assert!(ReadOnly.permits(ReadOnly));
+        assert!(!ReadOnly.permits(Ask));
+        assert!(!ReadOnly.permits(Edit));
+        assert!(Ask.permits(ReadOnly) && Ask.permits(Ask));
+        assert!(!Ask.permits(Edit));
+        assert!(Edit.permits(ReadOnly) && Edit.permits(Ask) && Edit.permits(Edit));
+    }
+    #[test]
+    fn nested_workspace_restricts_parent_access() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let child = root.join("private");
+        fs::create_dir(&child).unwrap();
+        let store = WorkspaceStore::open(root.join("registry.json")).unwrap();
+        let parent = store.add(root.clone()).unwrap().workspaces[0].id.clone();
+        store.update(&parent, Access::Edit, false).unwrap();
+        store.add(child.clone()).unwrap();
+        assert!(store.permits_path(&root.join("public.txt"), Access::Edit));
+        assert!(store.permits_path(&child.join("file.txt"), Access::ReadOnly));
+        assert!(!store.permits_path(&child.join("file.txt"), Access::Ask));
+        assert!(!store.permits_path(&child.join("file.txt"), Access::Edit));
+    }
     #[test]
     fn grants_persist_and_revocation_invalidates_active_snapshot() {
         let tmp = tempfile::tempdir().unwrap();
@@ -293,5 +393,56 @@ mod tests {
         std::os::unix::fs::symlink(&other, &dir).unwrap();
         assert!(!store.current(&w));
         assert!(store.find(&other).is_none());
+    }
+    #[test]
+    fn turn_tier_maps_safely_and_respects_legacy_mode() {
+        let legacy_ro = TurnAccess {
+            mode: Access::ReadOnly,
+            shell: false,
+            tier: None,
+        };
+        assert_eq!(legacy_ro.effective_tier(), TurnTier::Plan);
+        assert!(legacy_ro.is_plan());
+        assert!(!legacy_ro.auto_edit());
+        assert!(!legacy_ro.allows_shell());
+
+        let plan = TurnAccess {
+            mode: Access::Edit,
+            shell: true,
+            tier: Some(TurnTier::Plan),
+        };
+        assert_eq!(plan.effective_mode(), Access::ReadOnly);
+        assert!(plan.is_plan());
+        assert!(!plan.allows_shell());
+
+        let confirm = TurnAccess::default();
+        assert_eq!(confirm.effective_tier(), TurnTier::Confirm);
+        assert!(!confirm.auto_edit());
+
+        let auto = TurnAccess {
+            mode: Access::Edit,
+            shell: false,
+            tier: Some(TurnTier::Autonomous),
+        };
+        assert_eq!(auto.effective_tier(), TurnTier::Autonomous);
+        assert!(auto.auto_edit());
+        assert!(!auto.allows_shell());
+
+        let full = TurnAccess {
+            mode: Access::Edit,
+            shell: true,
+            tier: Some(TurnTier::Full),
+        };
+        assert_eq!(full.effective_tier(), TurnTier::Full);
+        assert!(full.auto_edit());
+        assert!(full.allows_shell());
+
+        let capped = TurnAccess {
+            mode: Access::Ask,
+            shell: false,
+            tier: Some(TurnTier::Full),
+        };
+        assert_eq!(capped.effective_tier(), TurnTier::Confirm);
+        assert!(!capped.auto_edit());
     }
 }

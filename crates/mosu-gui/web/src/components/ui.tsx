@@ -393,6 +393,9 @@ export function DialogModal({
       onClick={onClose}
     >
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
         className={cn(
           'flex max-h-[85vh] w-full flex-col overflow-hidden rounded-2xl border border-[var(--divider)] bg-[var(--bg-card)]',
           maxWidthClass

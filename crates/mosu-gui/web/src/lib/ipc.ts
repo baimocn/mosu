@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
+import type { PiTurnAccess } from './piAccess';
 import type {
   AgentStreamUpdate,
   AgentWeChatStatusPayload,
@@ -35,6 +36,8 @@ import type {
   MomentsArchiveReport,
   MomentsVaultStats,
   NotebookLoadResult,
+  PiApprovalEvent,
+  PiArtifactEvent,
   RebuildReport,
   Repeat,
   RunRecord,
@@ -103,6 +106,8 @@ export const api = {
   openDetachedWindow: (request: DetachedWindowRequest) =>
     invoke<string>('open_detached_window', { request }),
   openExternalUrl: (url: string) => invoke<void>('open_external_url', { url }),
+  inspectDroppedPath: (path: string) =>
+    invoke<'file' | 'directory'>('inspect_dropped_path', { path }),
   quitApp: () => invoke<void>('quit_app'),
 
   // Chat & search
@@ -183,14 +188,19 @@ export const api = {
     invoke<void>('rename_agent_conversation', { conversationId, title }),
   setAgentConversationArchived: (conversationId: string, archived: boolean) =>
     invoke<Conversation>('set_agent_conversation_archived', { conversationId, archived }),
+  setAgentConversationPinned: (conversationId: string, pinned: boolean) =>
+    invoke<Conversation>('set_agent_conversation_pinned', { conversationId, pinned }),
   deleteAgentConversation: (conversationId: string) =>
     invoke<void>('delete_agent_conversation', { conversationId }),
+  resolvePiApproval: (requestId: string, approved: boolean) =>
+    invoke<boolean>('resolve_pi_approval', { requestId, approved }),
   sendAgentTurn: (
     conversationId: string,
     question: string,
     scope: Scope,
     scopeChanged: boolean,
-    workspace?: string
+    workspace?: string,
+    access?: PiTurnAccess
   ) =>
     invoke<Turn>('send_agent_turn', {
       conversationId,
@@ -198,6 +208,7 @@ export const api = {
       scope,
       scopeChanged,
       workspace,
+      access,
     }),
   retryAgentTurn: (
     conversationId: string,
@@ -205,7 +216,8 @@ export const api = {
     previousGeneration: number,
     scope: Scope,
     resume: boolean,
-    workspace?: string
+    workspace?: string,
+    access?: PiTurnAccess
   ) =>
     invoke<Turn>('retry_agent_turn', {
       conversationId,
@@ -214,6 +226,7 @@ export const api = {
       scope,
       resume,
       workspace,
+      access,
     }),
   stopAgentTurn: (conversationId: string) => invoke<boolean>('stop_agent_turn', { conversationId }),
   loadAgentRunRecord: (runId: string) => invoke<RunRecord>('load_agent_run_record', { runId }),
@@ -502,4 +515,12 @@ export function onBootstrapStage(cb: (ev: BootstrapStageEvent) => void): Promise
 
 export function onIndexReloaded(cb: (ui: GlobalUiState) => void): Promise<UnlistenFn> {
   return listen<GlobalUiState>('mosu:index-reloaded', (ev) => cb(ev.payload));
+}
+
+export function onPiApproval(cb: (ev: PiApprovalEvent) => void): Promise<UnlistenFn> {
+  return listen<PiApprovalEvent>('mosu:pi-approval', (ev) => cb(ev.payload));
+}
+
+export function onPiArtifact(cb: (ev: PiArtifactEvent) => void): Promise<UnlistenFn> {
+  return listen<PiArtifactEvent>('mosu:pi-artifact', (ev) => cb(ev.payload));
 }

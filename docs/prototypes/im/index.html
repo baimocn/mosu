@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>墨溯 · IM 管家</title>
+  <link rel="stylesheet" href="../../../crates/mosu-gui/web/src/styles/design-tokens.css">
+  <link rel="stylesheet" href="im.css">
+</head>
+<body>
+  <button id="scrim" type="button" data-action="close-nav" aria-label="收起侧栏" tabindex="-1" aria-hidden="true"></button>
+  <nav id="sidebar" aria-label="会话列表">
+    <div class="brand-row">
+      <img src="../../../crates/mosu-gui/web/public/mosu-128.png" width="32" height="32" alt="">
+      <div class="brand-copy"><strong>墨溯</strong><small>本地记忆管家</small></div>
+      <button type="button" data-icon="panel" aria-label="收起侧栏" data-action="toggle"></button>
+    </div>
+    <button class="new-chat" type="button" data-go="new" data-icon="plus">新对话</button>
+    <div class="nav-scroll">
+      <div class="nav-group" aria-labelledby="group-today">
+        <small class="nav-group-label" id="group-today">今天</small>
+        <button class="conversation" type="button" data-go="chat" data-icon="chat">
+          <span class="conversation-copy"><strong>周末考察时间线</strong><small>正在核对班次与开放时间</small></span>
+          <time>10:24</time>
+        </button>
+        <button class="conversation" type="button" data-go="notes" data-icon="note">
+          <span class="conversation-copy"><strong>读书摘记整理</strong><small>已整理 6 条摘记</small></span>
+          <time>09:10</time>
+        </button>
+      </div>
+      <div class="nav-group" aria-labelledby="group-yesterday">
+        <small class="nav-group-label" id="group-yesterday">昨天</small>
+        <button class="conversation" type="button" data-go="week" data-icon="check">
+          <span class="conversation-copy"><strong>周会待办清单</strong><small>待确认 4 项待办</small></span>
+          <time>18:40</time>
+        </button>
+      </div>
+    </div>
+    <footer class="prototype-note">
+      <strong>交互原型</strong>
+      <small>合成会话 · 不读取或写入本机数据</small>
+    </footer>
+  </nav>
+  <main>
+    <header class="row">
+      <button type="button" data-action="toggle" data-icon="panel" aria-label="打开侧栏"></button>
+      <div class="header-copy"><strong id="title"></strong><small id="scene-status"></small></div>
+      <button type="button" data-action="dark" data-icon="moon" aria-label="切换深浅色"></button>
+    </header>
+    <section id="scroll" aria-live="polite"><article id="messages"></article></section>
+    <div id="compose">
+      <div id="hero">
+        <svg viewBox="0 0 320 96" aria-hidden="true">
+          <circle fill="var(--accent-seal)" cx="205" cy="34" r="13"/>
+          <g fill="currentColor">
+            <path opacity=".13" d="M0 75L32 64 41 65 85 41 93 43 119 32 166 59 192 43 223 58 260 44 320 75Z"/>
+            <path opacity=".28" d="M20 75L86 56 105 61 144 43 151 45 163 39 217 67 260 55 299 75Z"/>
+            <path opacity=".65" d="M28 76L76 67 92 60 114 62 155 76ZM155 76L198 67 210 69 240 59 289 76Z"/>
+            <path d="M88 22q7 -2 12 3q5 -7 16 -6q-11 2 -15 10ZM125 13q6 0 8 2q4 -4 10 -4l-10 7Z"/>
+            <path opacity=".5" d="M54 80h186l-92 2ZM106 86h95l-55 2Z"/>
+          </g>
+        </svg>
+        <h1>今天，想整理些什么？</h1>
+      </div>
+      <form id="task-form">
+        <div id="tags"></div>
+        <textarea rows="1" aria-label="任务描述" placeholder="交代一件事，或继续刚才的话题…"></textarea>
+        <div id="feedback" hidden role="status" aria-live="polite">
+          <span class="feedback-dot" aria-hidden="true"></span>
+          <small id="feedback-copy">正在整理你的要求…</small>
+          <button type="button" data-icon="stop" data-action="stop" aria-label="停止处理">停止</button>
+        </div>
+        <div class="row compose-actions">
+          <button type="button" data-icon="plus" data-action="add" aria-label="添加资料" aria-haspopup="menu" aria-expanded="false"></button>
+          <button type="button" data-icon="hand" data-action="access" aria-label="切换任务模式" aria-haspopup="menu" aria-expanded="false">变更前确认</button>
+          <button type="submit" data-icon="send" aria-label="发送"></button>
+        </div>
+        <div id="menu" hidden role="menu"></div>
+      </form>
+      <div id="resume">
+        <button type="button" data-go="run" data-icon="arrow">
+          <span class="resume-copy"><small>继续上次</small><strong>接着核对周末考察的时间线</strong></span>
+          <small>上次停在班次与开放时间</small>
+        </button>
+      </div>
+    </div>
+  </main>
+  <dialog id="file-preview" aria-labelledby="preview-title">
+    <header class="preview-head">
+      <button class="preview-back" type="button" data-action="close" aria-label="返回对话" data-icon="back"></button>
+      <div class="preview-file">
+        <span class="preview-doc" data-icon="doc" aria-hidden="true"></span>
+        <div class="preview-file-copy">
+          <strong id="preview-title">考察时间线.md</strong>
+          <small><span id="preview-status">草稿</span> · 9 个时间节点</small>
+        </div>
+      </div>
+      <button class="preview-close" type="button" data-action="close" aria-label="关闭文件预览" data-icon="close"></button>
+    </header>
+    <div id="paper" class="preview-paper"></div>
+  </dialog>
+  <dialog id="full-access-dialog" aria-labelledby="full-access-title">
+    <header class="row">
+      <strong id="full-access-title">启用完全访问？</strong>
+      <button type="button" data-action="close-full" aria-label="关闭提示" data-icon="close"></button>
+    </header>
+    <div class="confirm-body">
+      <p>完全访问会减少确认次数，但仅在此交互原型中生效。</p>
+      <small>不会修改真实文件权限，也不会更改本机系统设置。</small>
+      <div class="confirm-actions">
+        <button type="button" data-action="cancel-full">取消</button>
+        <button type="button" data-action="confirm-full">仅在原型中启用</button>
+      </div>
+    </div>
+  </dialog>
+  <script src="content.js"></script>
+  <script src="im.js"></script>
+</body>
+</html>

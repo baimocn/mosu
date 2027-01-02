@@ -1115,6 +1115,7 @@ export function App() {
               {(activeTab === 'agent' || visitedAgent) && (
                 <div className="h-full" hidden={activeTab !== 'agent'}>
                   <AgentView
+                    visible={activeTab === 'agent'}
                     sample={ui.using_demo_fallback}
                     onOpenData={() => {
                       setReturnToAgent(true);

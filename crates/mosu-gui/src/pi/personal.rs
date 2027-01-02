@@ -46,6 +46,7 @@ fn in_scope(scope: &Scope, source: &str, session: &str, at: i64) -> bool {
 }
 pub async fn execute(
     app: &AppHandle,
+    conversation_id: Option<&str>,
     call: &LlmToolCall,
     cancel: &CancellationHandle,
     scope: Option<&Scope>,
@@ -76,11 +77,30 @@ pub async fn execute(
             .filter(|s| s.chars().count() <= 100)
             .ok_or("风格参数无效")?
             .to_owned();
-        super::confirm(
-            app,
-            format!("生成并保存日记草稿？\n{date} · {style}\n当日聊天素材将发送给配置的写作模型。"),
-        )
-        .await?;
+        if let Some(conv_id) = conversation_id {
+            super::approval::request_in_app(
+                app,
+                conv_id,
+                super::approval::ApprovalDraft {
+                    kind: super::approval::ApprovalKind::Personal,
+                    title: format!("生成并保存 {date} 日记草稿"),
+                    summary: format!("风格：{style} · 当日聊天素材将发送给配置的写作模型。"),
+                    path: None,
+                    old_text: None,
+                    new_text: None,
+                    command: None,
+                    risk: "medium".into(),
+                },
+                Some(cancel),
+            )
+            .await?;
+        } else {
+            super::confirm(
+                app,
+                format!("生成并保存日记草稿？\n{date} · {style}\n当日聊天素材将发送给配置的写作模型。"),
+            )
+            .await?;
+        }
         if state.is_media_blocked() || cancel.is_cancelled() {
             return Err("操作已停止".into());
         }
@@ -91,14 +111,33 @@ pub async fn execute(
         };
         return Ok(json!({"date":date,"draft_id":result}));
     }
-    super::confirm(
-        app,
-        format!(
-            "允许本次读取个人资料并发送给模型？\n{}\n{}",
-            call.name, call.arguments
-        ),
-    )
-    .await?;
+    if let Some(conv_id) = conversation_id {
+        super::approval::request_in_app(
+            app,
+            conv_id,
+            super::approval::ApprovalDraft {
+                kind: super::approval::ApprovalKind::Personal,
+                title: format!("读取个人资料「{}」", call.name),
+                summary: "允许本次读取并发送给已配置的模型。".into(),
+                path: None,
+                old_text: None,
+                new_text: Some(serde_json::to_string_pretty(&call.arguments).unwrap_or_default()),
+                command: None,
+                risk: "medium".into(),
+            },
+            Some(cancel),
+        )
+        .await?;
+    } else {
+        super::confirm(
+            app,
+            format!(
+                "允许本次读取个人资料并发送给模型？\n{}\n{}",
+                call.name, call.arguments
+            ),
+        )
+        .await?;
+    }
     if state.is_media_blocked() || cancel.is_cancelled() {
         return Err("操作已停止".into());
     }

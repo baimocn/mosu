@@ -184,6 +184,9 @@ pub fn set_demo_mode(
     enabled: bool,
 ) -> GlobalUiState {
     let updated = state.set_demo_mode(enabled);
+    if enabled {
+        crate::pi::approval::cancel_all_for_lock(&app);
+    }
     windows::broadcast_ui_state(&app, &updated);
     updated
 }
@@ -195,6 +198,9 @@ pub fn toggle_privacy_lock(
     locked: Option<bool>,
 ) -> GlobalUiState {
     let updated = state.toggle_privacy_lock(locked);
+    if updated.privacy_locked {
+        crate::pi::approval::cancel_all_for_lock(&app);
+    }
     windows::broadcast_ui_state(&app, &updated);
     updated
 }
@@ -378,6 +384,32 @@ pub async fn open_media_external(
     backend::open_media_external_async(source, media, file_name_hint).await
 }
 
+fn inspect_dropped_path_inner(path: &str) -> Result<&'static str, String> {
+    let target = std::path::Path::new(path);
+    if !target.is_absolute() {
+        return Err("仅接受本机绝对路径".into());
+    }
+    let metadata = fs::metadata(target).map_err(|_| "文件或目录不存在或无法访问".to_string())?;
+    if metadata.is_file() {
+        Ok("file")
+    } else if metadata.is_dir() {
+        Ok("directory")
+    } else {
+        Err("仅支持本机常规文件或目录".into())
+    }
+}
+
+#[tauri::command]
+pub fn inspect_dropped_path(
+    state: State<'_, AppRuntimeState>,
+    path: String,
+) -> Result<&'static str, String> {
+    if state.demo_mode() || state.using_demo_fallback() {
+        return Err("当前模式不支持拖放本机文件或目录".into());
+    }
+    inspect_dropped_path_inner(&path)
+}
+
 #[tauri::command]
 pub async fn open_external_url(
     state: State<'_, AppRuntimeState>,
@@ -514,10 +546,23 @@ pub fn set_agent_conversation_archived(
 }
 
 #[tauri::command]
+pub fn set_agent_conversation_pinned(
+    conversation_id: String,
+    pinned: bool,
+) -> Result<Conversation, String> {
+    let store = open_ai_store()?;
+    store
+        .set_pinned(&conversation_id, pinned)
+        .map_err(|e| format!("更新会话固定状态失败：{e}"))
+}
+
+#[tauri::command]
 pub fn delete_agent_conversation(
+    app: AppHandle,
     state: State<'_, AppRuntimeState>,
     conversation_id: String,
 ) -> Result<(), String> {
+    crate::pi::approval::cancel_for_conversation(&app, &conversation_id);
     let _ = state.cancel_conversation(&conversation_id);
     let store = open_ai_store()?;
     store
@@ -535,6 +580,7 @@ pub async fn send_agent_turn(
     scope: Scope,
     scope_changed: bool,
     workspace: Option<String>,
+    access: Option<crate::pi::workspaces::TurnAccess>,
 ) -> Result<Turn, String> {
     if state.demo_mode() {
         return Err("演示脱敏模式已阻止向外部模型发送请求。".to_string());
@@ -578,6 +624,7 @@ pub async fn send_agent_turn(
         llm,
         active,
         workspace,
+        access.unwrap_or_default(),
     );
 
     Ok(turn)
@@ -594,6 +641,7 @@ pub async fn retry_agent_turn(
     previous_generation: u64,
     scope: Scope,
     resume: bool,
+    access: Option<crate::pi::workspaces::TurnAccess>,
 ) -> Result<Turn, String> {
     if state.demo_mode() {
         return Err("演示脱敏模式已阻止向外部模型发送请求。".to_string());
@@ -626,6 +674,7 @@ pub async fn retry_agent_turn(
         llm,
         active,
         workspace,
+        access.unwrap_or_default(),
     );
 
     Ok(turn)
@@ -638,6 +687,7 @@ fn launch_agent_stream(
     llm: model_routes::AgentRoutes,
     active: ActiveTurn,
     workspace: Option<String>,
+    access: crate::pi::workspaces::TurnAccess,
 ) {
     let cancel = CancellationHandle::new();
     state.register_cancellation(request.conversation_id.clone(), cancel.clone());
@@ -645,6 +695,7 @@ fn launch_agent_stream(
     let rdir = runs_dir();
     let aidb = ai_db_path();
     let conv_id = request.conversation_id.clone();
+    let tools_conv_id = request.conversation_id.clone();
 
     let (tx, mut rx) = mpsc::unbounded_channel();
     let app_for_emit = app.clone();
@@ -672,10 +723,13 @@ fn launch_agent_stream(
             tx,
             Some(std::sync::Arc::new(crate::pi::DesktopTools::new(
                 app.clone(),
+                tools_conv_id,
                 workspace,
+                access,
             ))),
         )
         .await;
+        crate::pi::approval::cancel_for_conversation(&app, &conv_id);
         let state = app.state::<AppRuntimeState>();
         state.clear_cancellation(&conv_id);
         drop(active);
@@ -683,7 +737,12 @@ fn launch_agent_stream(
 }
 
 #[tauri::command]
-pub fn stop_agent_turn(state: State<'_, AppRuntimeState>, conversation_id: String) -> bool {
+pub fn stop_agent_turn(
+    app: AppHandle,
+    state: State<'_, AppRuntimeState>,
+    conversation_id: String,
+) -> bool {
+    crate::pi::approval::cancel_for_conversation(&app, &conversation_id);
     state.cancel_conversation(&conversation_id)
 }
 
@@ -1772,4 +1831,28 @@ pub async fn export_duo_report_html(
         .await
         .map_err(|e| format!("导出双人纪念页失败：{e}"))?
         .map(|p| p.display().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::inspect_dropped_path_inner;
+
+    #[test]
+    fn inspect_dropped_path_validates_absolute_file_and_directory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file_path = dir.path().join("note.txt");
+        std::fs::write(&file_path, "hello").expect("write temp file");
+
+        assert_eq!(
+            inspect_dropped_path_inner(file_path.to_str().unwrap()),
+            Ok("file")
+        );
+        assert_eq!(
+            inspect_dropped_path_inner(dir.path().to_str().unwrap()),
+            Ok("directory")
+        );
+        assert!(inspect_dropped_path_inner("relative/note.txt").is_err());
+        let missing = dir.path().join("missing.txt");
+        assert!(inspect_dropped_path_inner(missing.to_str().unwrap()).is_err());
+    }
 }

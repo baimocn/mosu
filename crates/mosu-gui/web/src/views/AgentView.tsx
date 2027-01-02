@@ -5,8 +5,10 @@ import remarkGfm from 'remark-gfm';
 import {
   Archive,
   ArchiveRestore,
+  ArrowUp,
   ArrowUpRight,
-  PanelLeft,
+  PanelLeftClose,
+  PanelLeftOpen,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -15,14 +17,23 @@ import {
   Download,
   ExternalLink,
   FolderArchive,
+  FolderOpen,
+  FileText,
+  ListChecks,
+  Link2,
   History,
+  MoreHorizontal,
   PanelRight,
+  Pencil,
+  Pin,
+  PinOff,
   Plus,
   RotateCcw,
-  Send,
+  Search,
   ShieldCheck,
   SlidersHorizontal,
   MessagesSquare,
+  CalendarClock,
   Square,
   Trash2,
   XCircle,
@@ -35,6 +46,7 @@ import type {
   Conversation,
   GlobalUiState,
   GuiConfig,
+  PiApprovalRequest,
   RunRecord,
   RunSummary,
   Scope,
@@ -45,7 +57,27 @@ import type {
 } from '@/types/mosu';
 import { useAgentModels } from './AgentModels';
 import { draftFile } from '@/lib/piPath';
-import { api, onAgentStream, pickFile, pickDirectory } from '@/lib/ipc';
+import { effectivePiAccess, pathWithin, turnAccessForTier, workspaceForPath, type PiTurnAccess, type PiWorkspaceRegistry } from '@/lib/piAccess';
+import { PiAccessPanel } from '@/components/PiAccessPanel';
+import { PiApprovalCard } from '@/components/PiApprovalCard';
+import { ArtifactWorkspace } from '@/components/ArtifactWorkspace';
+import {
+  artifactTitleFromPath,
+  buildArtifactFromTurn,
+  hasStructuredArtifact,
+  type ArtifactItem,
+} from '@/lib/artifact';
+import { ContextPicker, contextTimeRange, type ContextSelection } from '@/components/ContextPicker';
+import { AtMentionMenu } from '@/components/AtMentionMenu';
+import {
+  buildAtMentionItems,
+  findAtMention,
+  stripAtMention,
+  type AtMentionItem,
+  type AtMentionMatch,
+} from '@/lib/atMention';
+import { api, onAgentStream, onPiApproval, onPiArtifact, pickFile, pickDirectory } from '@/lib/ipc';
+import { useComposerDrop } from '@/lib/useComposerDrop';
 import {
   diaryTargetDate,
   formatDateKey,
@@ -106,6 +138,102 @@ function formatElapsedSec(ms: number): string {
   return `${(ms / 1000).toFixed(1)}s`;
 }
 
+interface ConversationGroup {
+  key: 'active' | 'pinned' | 'today' | 'yesterday' | 'earlier';
+  label: string;
+  items: Conversation[];
+}
+
+function formatConversationTime(tsMs: number): string {
+  const date = new Date(tsMs);
+  if (Number.isNaN(date.getTime())) return '—';
+  const now = new Date();
+  const todayKey = formatDateKey(now.getTime());
+  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+  const yesterdayKey = formatDateKey(yesterday.getTime());
+  const dayKey = formatDateKey(tsMs);
+  const hh = String(date.getHours()).padStart(2, '0');
+  const mm = String(date.getMinutes()).padStart(2, '0');
+  if (dayKey === todayKey || dayKey === yesterdayKey) return `${hh}:${mm}`;
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return date.getFullYear() === now.getFullYear()
+    ? `${month}-${day}`
+    : `${date.getFullYear()}-${month}-${day}`;
+}
+
+function groupConversationsByLocalDay(
+  items: Conversation[],
+  busyIds?: Set<string>
+): ConversationGroup[] {
+  const now = new Date();
+  const todayKey = formatDateKey(now.getTime());
+  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+  const yesterdayKey = formatDateKey(yesterday.getTime());
+  const active: Conversation[] = [];
+  const pinned: Conversation[] = [];
+  const today: Conversation[] = [];
+  const recentYesterday: Conversation[] = [];
+  const earlier: Conversation[] = [];
+  for (const item of items) {
+    if (busyIds?.has(item.id)) {
+      active.push(item);
+      continue;
+    }
+    if (item.pinned_at_ms) {
+      pinned.push(item);
+      continue;
+    }
+    const key = formatDateKey(item.updated_at_ms);
+    if (key === todayKey) today.push(item);
+    else if (key === yesterdayKey) recentYesterday.push(item);
+    else earlier.push(item);
+  }
+  const groups: ConversationGroup[] = [
+    { key: 'active', label: '进行中 / 待确认', items: active },
+    { key: 'pinned', label: '已固定', items: pinned },
+    { key: 'today', label: '今天', items: today },
+    { key: 'yesterday', label: '昨天', items: recentYesterday },
+    { key: 'earlier', label: '更早', items: earlier },
+  ];
+  return groups.filter((group) => group.items.length > 0);
+}
+
+const AGENT_QUICK_STARTS: Array<{
+  title: string;
+  description: string;
+  icon: typeof FileText;
+  prompt: string;
+  pick?: boolean;
+}> = [
+  {
+    title: '分析本机文件',
+    description: '读取所选文件，整理结论并标注行号',
+    icon: FileText,
+    prompt: '分析所选文件，整理关键结论并标注行号',
+    pick: false,
+  },
+  {
+    title: '处理项目目录',
+    description: '选择工作目录和本轮允许的操作',
+    icon: FolderOpen,
+    prompt: '检查所选项目目录，概述结构并提出下一步建议',
+    pick: true,
+  },
+  {
+    title: '梳理待办与未决事项',
+    description: '从当前聊天范围提取事项和原话',
+    icon: ListChecks,
+    prompt: '整理这个范围最近讨论的事项，列出尚未解决的问题并附原文',
+  },
+  {
+    title: '提取文件与链接清单',
+    description: '汇总聊天中提到的资料',
+    icon: Link2,
+    prompt: '列出这个范围内发送过的所有文件、课件和链接清单',
+  },
+];
+
 export function AgentView({
   sessions,
   demoMode,
@@ -117,6 +245,7 @@ export function AgentView({
   onConfigUpdated,
   onOpenModelSettings,
   detached = false,
+  visible = true,
   onJumpToMessage,
   onAppendToDiary,
   onDetachAgent,
@@ -132,12 +261,14 @@ export function AgentView({
   onConfigUpdated?: (cfg: GuiConfig, nextUi?: GlobalUiState) => void;
   onOpenModelSettings?: () => void;
   detached?: boolean;
+  visible?: boolean;
   onJumpToMessage: (source: SourceKind, sessionId: string, messageId: string) => void;
   onAppendToDiary?: (text: string, date: string) => void;
   onDetachAgent?: (conversationId?: string) => void;
   onToast: (msg: string) => void;
 }) {
   const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [conversationPreviews, setConversationPreviews] = useState<Record<string, string>>({});
   const [activeId, setActiveId] = useState<string | null>(null);
   const [turns, setTurns] = useState<Turn[]>([]);
   const [tasks, setTasks] = useState<TaskRecord[]>([]);
@@ -160,28 +291,91 @@ export function AgentView({
       setScheduling(false);
     }
   };
-  const [piChoice, setPiChoice] = useState<{ conversation: string | null; path: string } | null>(
-    null
-  );
-  const [dismissed, setDismissed] = useState('');
+  type PiChoice = { conversation: string | null; path?: string; file: boolean };
+  const [piChoices, setPiChoices] = useState<Record<string, PiChoice>>({});
+  const [piRegistry, setPiRegistry] = useState<PiWorkspaceRegistry | null>(null);
+  const [piAccessByConversation, setPiAccessByConversation] = useState<Record<string, PiTurnAccess>>({});
+  const accessKey = activeId ?? 'new';
+  const piChoice = piChoices[accessKey];
+  const setPiChoice = (choice: PiChoice) =>
+    setPiChoices((prev) => ({ ...prev, [choice.conversation ?? 'new']: choice }));
+  const requestedAccess = piAccessByConversation[accessKey] ?? { mode: 'ask' as const, shell: false };
+  const setRequestedAccess = (access: PiTurnAccess) =>
+    setPiAccessByConversation((prev) => ({ ...prev, [accessKey]: access }));
+  useEffect(() => {
+    let alive = true;
+    const refresh = () => void invoke<PiWorkspaceRegistry>('list_pi_workspaces')
+      .then((r) => { if (alive) setPiRegistry(r); }).catch(() => {});
+    if (!demoMode && visible) {
+      refresh();
+      window.addEventListener('focus', refresh);
+    }
+    return () => { alive = false; window.removeEventListener('focus', refresh); };
+  }, [demoMode, visible]);
+  const [dismissedByConversation, setDismissedByConversation] = useState<Record<string, string>>({});
+  const dismissedKey = activeId ?? 'new';
+  const dismissed = dismissedByConversation[dismissedKey] ?? '';
+  const setDismissedFor = (conversation: string | null, value: string) =>
+    setDismissedByConversation((prev) => ({
+      ...prev,
+      [conversation ?? 'new']: value,
+    }));
+  const setDismissed = (value: string) => setDismissedFor(activeId, value);
   const detected = draftFile(draft);
-  const piPath =
-    detected && detected !== dismissed
-      ? detected
-      : piChoice?.conversation === activeId
-        ? piChoice.path
-        : undefined;
+  const detectedFile = detected !== dismissed ? detected : undefined;
+  const selectedPath = piChoice ? piChoice.path
+    : piRegistry?.workspaces.find((w) => w.id === piRegistry.default_id)?.path;
+  const inSelectedDirectory = Boolean(detectedFile && piChoice?.path && !piChoice.file &&
+    pathWithin(detectedFile, piChoice.path));
+  const piPath = detectedFile && !inSelectedDirectory ? detectedFile : selectedPath;
+  const piFile = detectedFile && !inSelectedDirectory ? true : Boolean(piChoice?.file);
+  const savedWorkspace = workspaceForPath(piPath, piRegistry);
+  const piAccess = effectivePiAccess(requestedAccess, savedWorkspace, piFile);
+  const [scope, setScope] = useState<Scope>({});
+  const [scopeDirty, setScopeDirty] = useState(false);
+  const applyPiContext = (path: string, file: boolean) => {
+    setDismissed(detected ?? '');
+    setPiChoice({ conversation: activeId, path, file });
+    setRequestedAccess({ mode: 'ask', shell: false });
+  };
+  const clearPiContext = () => {
+    setPiChoice({ conversation: activeId, file: false });
+    setDismissed(detected ?? '');
+    setRequestedAccess({ mode: 'ask', shell: false });
+  };
+  // Shared selection entry point for the context menu and future @ / drop paths.
+  const applyContextSelection = (selection: ContextSelection) => {
+    if (selection.kind === 'session') {
+      setScope((prev) => ({
+        ...prev,
+        source: selection.source,
+        session_id: selection.sessionId,
+      }));
+      setScopeDirty(true);
+      return true;
+    }
+    if (selection.kind === 'time') {
+      setScope((prev) => ({
+        ...prev,
+        start_at_ms: selection.startMs,
+        end_at_ms: selection.endMs,
+      }));
+      setScopeDirty(true);
+      return true;
+    }
+    applyPiContext(selection.path, selection.kind === 'file');
+    return true;
+  };
   const choosePi = async (directory: boolean) => {
     const selected = directory
       ? await pickDirectory('Pi · 选择工作目录')
       : await pickFile('Pi · 选择只读文件');
     if (selected && activeRef.current === activeId) {
-      setDismissed(detected ?? '');
-      setPiChoice({ conversation: activeId, path: selected });
+      applyContextSelection({ kind: directory ? 'directory' : 'file', path: selected });
+      return true;
     }
+    return false;
   };
-  const [scope, setScope] = useState<Scope>({});
-  const [scopeDirty, setScopeDirty] = useState(false);
   const [seedPreview, setSeedPreview] = useState<{ id: string; messages: ChatMessage[] } | null>(
     null
   );
@@ -205,7 +399,38 @@ export function AgentView({
   const [direction, setDirection] = useState<AttachmentDirection>('all');
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
-  const model = useAgentModels({ config, demoMode, onConfigUpdated, onOpenModelSettings, onToast });
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [compactHistory, setCompactHistory] = useState(false);
+  const [topMenuOpen, setTopMenuOpen] = useState(false);
+  const [composerOverlay, setComposerOverlay] = useState<
+    'pi' | 'models' | 'schedule' | 'context' | 'mention' | null
+  >(null);
+  const [atMention, setAtMention] = useState<AtMentionMatch | null>(null);
+  const [mentionIndex, setMentionIndex] = useState(0);
+  const composingRef = useRef(false);
+  const stoppedPendingRef = useRef<Record<string, string>>({});
+  const justSelectedMentionRef = useRef(0);
+  const onModelMenuOpenChange = useCallback(
+    (open: boolean) => setComposerOverlay(open ? 'models' : null),
+    []
+  );
+  const onPiMenuOpenChange = useCallback(
+    (open: boolean) => setComposerOverlay(open ? 'pi' : null),
+    []
+  );
+  const onContextMenuOpenChange = useCallback(
+    (open: boolean) => setComposerOverlay(open ? 'context' : null),
+    []
+  );
+  const model = useAgentModels({
+    config,
+    demoMode,
+    onConfigUpdated,
+    onOpenModelSettings,
+    onToast,
+    menuOpen: composerOverlay === 'models',
+    onMenuOpenChange: onModelMenuOpenChange,
+  });
   const seenSeed = useRef<number | null>(null);
   const [drawerTab, setDrawerTab] = useState<'scope' | 'task' | 'evidence' | 'attachments'>(
     'scope'
@@ -214,8 +439,27 @@ export function AgentView({
   const [legacyRunsOpen, setLegacyRunsOpen] = useState(false);
   const [legacyRuns, setLegacyRuns] = useState<RunSummary[]>([]);
   const [listFilter, setListFilter] = useState<'active' | 'archived'>('active');
+  const [sidebarQuery, setSidebarQuery] = useState('');
   const [deleteTarget, setDeleteTarget] = useState<Conversation | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [renameTarget, setRenameTarget] = useState<Conversation | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
+  const [renaming, setRenaming] = useState(false);
+  const [fullAccessConfirmOpen, setFullAccessConfirmOpen] = useState(false);
+  const [pendingApprovals, setPendingApprovals] = useState<Record<string, PiApprovalRequest>>({});
+  const [resolvingApprovalId, setResolvingApprovalId] = useState<string | null>(null);
+  const [artifactsByConversation, setArtifactsByConversation] = useState<
+    Record<string, ArtifactItem[]>
+  >({});
+  const [openArtifact, setOpenArtifact] = useState<ArtifactItem | null>(null);
+  const [artifactChecklistState, setArtifactChecklistState] = useState<
+    Record<string, Record<string, boolean>>
+  >({});
+  const artifactTriggerRef = useRef<HTMLElement | null>(null);
+  const [widePreview, setWidePreview] = useState(() =>
+    typeof window !== 'undefined' ? window.matchMedia('(min-width: 1100px)').matches : true
+  );
+  const [stoppedPrompts, setStoppedPrompts] = useState<Record<string, string>>({});
   const [scopeAttachments, setScopeAttachments] = useState<AttachmentEntry[]>([]);
   const [loadingScopeAttachments, setLoadingScopeAttachments] = useState(false);
   const [copyDialogOpen, setCopyDialogOpen] = useState(false);
@@ -235,12 +479,222 @@ export function AgentView({
   const [nowTick, setNowTick] = useState(() => Date.now());
   const threadRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
+  const agentSpaceRef = useRef<HTMLDivElement>(null);
+  const topMenuRef = useRef<HTMLDivElement>(null);
+  const topMenuTriggerRef = useRef<HTMLButtonElement>(null);
+  const composerInputRef = useRef<HTMLTextAreaElement>(null);
+  const composerFieldRef = useRef<HTMLDivElement>(null);
+  const scheduleBoxRef = useRef<HTMLDivElement>(null);
+  const scheduleTriggerRef = useRef<HTMLButtonElement>(null);
   const followLatest = useRef(true);
   const showLatest = useCallback(() => {
     followLatest.current = true;
     const thread = threadRef.current;
     if (thread?.clientHeight) thread.scrollTop = thread.scrollHeight;
   }, []);
+  const scheduleOpen = composerOverlay === 'schedule';
+  const showEmptyStage = !loading && turns.length === 0;
+
+  const resizeComposerInput = useCallback(() => {
+    const input = composerInputRef.current;
+    if (
+      !input ||
+      document.visibilityState === 'hidden' ||
+      input.getClientRects().length === 0
+    ) {
+      return;
+    }
+    const maxHeight = parseFloat(getComputedStyle(input).maxHeight);
+    input.style.height = 'auto';
+    const nextHeight = Number.isFinite(maxHeight)
+      ? Math.min(input.scrollHeight, maxHeight)
+      : input.scrollHeight;
+    input.style.height = `${nextHeight}px`;
+    input.style.overflowY =
+      Number.isFinite(maxHeight) && input.scrollHeight > maxHeight ? 'auto' : 'hidden';
+  }, []);
+
+  useLayoutEffect(() => {
+    resizeComposerInput();
+  }, [draft, activeId, resizeComposerInput, showEmptyStage]);
+
+  useLayoutEffect(() => {
+    const input = composerInputRef.current;
+    if (!input) return;
+    let frame = 0;
+    let lastWidth = -1;
+    const schedule = () => {
+      if (frame) return;
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        resizeComposerInput();
+      });
+    };
+    const observer = new ResizeObserver((entries) => {
+      const width = entries[0]?.contentRect.width ?? 0;
+      if (width <= 0) {
+        lastWidth = -1;
+        return;
+      }
+      if (Math.abs(width - lastWidth) < 0.5) return;
+      lastWidth = width;
+      schedule();
+    });
+    const intersection = new IntersectionObserver((entries) => {
+      if (entries.some((entry) => entry.isIntersecting)) schedule();
+    });
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') schedule();
+    };
+    observer.observe(input);
+    intersection.observe(input);
+    window.addEventListener('resize', schedule);
+    window.visualViewport?.addEventListener('resize', schedule);
+    window.addEventListener('focus', schedule);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      if (frame) cancelAnimationFrame(frame);
+      observer.disconnect();
+      intersection.disconnect();
+      window.removeEventListener('resize', schedule);
+      window.visualViewport?.removeEventListener('resize', schedule);
+      window.removeEventListener('focus', schedule);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [resizeComposerInput, showEmptyStage]);
+
+  useEffect(() => {
+    if (!scheduleOpen) return;
+    const pointer = (event: PointerEvent) => {
+      if (!scheduleBoxRef.current?.contains(event.target as Node)) setComposerOverlay(null);
+    };
+    const key = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setComposerOverlay(null);
+        scheduleTriggerRef.current?.focus();
+      }
+    };
+    document.addEventListener('pointerdown', pointer);
+    document.addEventListener('keydown', key);
+    return () => {
+      document.removeEventListener('pointerdown', pointer);
+      document.removeEventListener('keydown', key);
+    };
+  }, [scheduleOpen]);
+
+  useLayoutEffect(() => {
+    if (!showEmptyStage || !composerOverlay) return;
+    const stage = agentSpaceRef.current?.querySelector<HTMLElement>('.agent-empty-stage');
+    if (!stage) return;
+    const panelSelector =
+      composerOverlay === 'pi'
+        ? '.pi-access-panel'
+        : composerOverlay === 'models'
+          ? '.agent-model-panel'
+          : composerOverlay === 'context'
+            ? '.pi-context-panel'
+            : composerOverlay === 'mention'
+              ? '.pi-mention-panel'
+              : '.pi-schedule-panel';
+    const measure = () => {
+      const panel = stage.querySelector<HTMLElement>(panelSelector);
+      if (!panel) return;
+      const stageTop = stage.getBoundingClientRect().top;
+      const panelBottom = panel.getBoundingClientRect().bottom;
+      const available = Math.max(96, Math.floor(panelBottom - stageTop - 8));
+      stage.style.setProperty('--agent-empty-popover-max-height', `${available}px`);
+    };
+    measure();
+    const resize = new ResizeObserver(measure);
+    resize.observe(stage);
+    const onScroll = () => measure();
+    stage.addEventListener('scroll', onScroll, { passive: true });
+    window.addEventListener('resize', measure);
+    return () => {
+      stage.style.removeProperty('--agent-empty-popover-max-height');
+      resize.disconnect();
+      stage.removeEventListener('scroll', onScroll);
+      window.removeEventListener('resize', measure);
+    };
+  }, [composerOverlay, showEmptyStage]);
+
+  useLayoutEffect(() => {
+    const space = agentSpaceRef.current;
+    if (!space) return;
+    let previous: boolean | null = null;
+    const update = () => {
+      const compact = space.getBoundingClientRect().width <= 960;
+      setCompactHistory(compact);
+      // The same state controls a desktop rail and a narrow overlay. Closing
+      // the overlay whenever the layout crosses the breakpoint prevents a
+      // drawer opened at one width from unexpectedly staying open at another.
+      if (previous !== null && previous !== compact) setHistoryOpen(false);
+      else if (!compact) setHistoryOpen(false);
+      previous = compact;
+    };
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(space);
+    return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
+    if (!topMenuOpen) return;
+    const pointer = (event: PointerEvent) => {
+      if (!topMenuRef.current?.contains(event.target as Node)) setTopMenuOpen(false);
+    };
+    const key = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setTopMenuOpen(false);
+        topMenuTriggerRef.current?.focus();
+      }
+    };
+    document.addEventListener('pointerdown', pointer);
+    document.addEventListener('keydown', key);
+    return () => {
+      document.removeEventListener('pointerdown', pointer);
+      document.removeEventListener('keydown', key);
+    };
+  }, [topMenuOpen]);
+
+  useEffect(() => {
+    const mq = window.matchMedia('(min-width: 1100px)');
+    const sync = () => setWidePreview(mq.matches);
+    sync();
+    mq.addEventListener('change', sync);
+    return () => mq.removeEventListener('change', sync);
+  }, []);
+
+  useEffect(() => {
+    const key = (event: KeyboardEvent) => {
+      if (
+        event.key !== 'Escape' ||
+        topMenuOpen ||
+        composerOverlay ||
+        fullAccessConfirmOpen ||
+        Boolean(renameTarget) ||
+        Boolean(deleteTarget) ||
+        Boolean(openArtifact)
+      )
+        return;
+      if (historyOpen) {
+        setHistoryOpen(false);
+        return;
+      }
+      if (drawerOpen) setDrawerOpen(false);
+    };
+    document.addEventListener('keydown', key);
+    return () => document.removeEventListener('keydown', key);
+  }, [
+    topMenuOpen,
+    composerOverlay,
+    fullAccessConfirmOpen,
+    renameTarget,
+    deleteTarget,
+    openArtifact,
+    historyOpen,
+    drawerOpen,
+  ]);
 
   // History arrives after selection. Keep the bottom pinned across late layout
   // and streaming updates only while the reader hasn't scrolled up.
@@ -255,7 +709,7 @@ export function AgentView({
     resize.observe(thread, { box: 'border-box' });
     resize.observe(content, { box: 'border-box' });
     return () => resize.disconnect();
-  }, [activeId, demoMode, showLatest]);
+  }, [activeId, demoMode, showLatest, showEmptyStage]);
   useLayoutEffect(() => {
     if (followLatest.current && !loading) showLatest();
   }, [activeId, loading, turns, showLatest]);
@@ -327,6 +781,29 @@ export function AgentView({
         if (!current()) return;
         setTurns(detail.turns);
         setTasks(detail.tasks);
+        const pendingStopTurnId = stoppedPendingRef.current[convId];
+        if (pendingStopTurnId) {
+          const stoppedTurn =
+            detail.turns.find((t) => t.id === pendingStopTurnId) ??
+            [...detail.turns].reverse().find((t) => t.status.toLowerCase() === 'stopped');
+          if (stoppedTurn?.user_text) {
+            delete stoppedPendingRef.current[convId];
+            setStoppedPrompts((prev) => ({ ...prev, [convId]: stoppedTurn.user_text }));
+          }
+        }
+        const latestSummaryTurn = [...detail.turns]
+          .reverse()
+          .find((turn) => (turn.assistant_text || turn.user_text).trim());
+        if (latestSummaryTurn) {
+          const summary = (latestSummaryTurn.assistant_text || latestSummaryTurn.user_text)
+            .replace(/\s+/g, ' ')
+            .trim();
+          if (summary) {
+            setConversationPreviews((prev) =>
+              prev[convId] === summary ? prev : { ...prev, [convId]: summary }
+            );
+          }
+        }
         if (!refreshOnly) {
           setDraft(detail.conversation.draft || '');
           setScope(detail.conversation.scope || {});
@@ -373,6 +850,9 @@ export function AgentView({
     setHistoryOpen(false);
     setLoading(false);
     setDrawerOpen(false);
+    setTopMenuOpen(false);
+    setComposerOverlay(null);
+    setOpenArtifact(null);
     setActionApproved(false);
     setActionText('');
     setActionTarget('');
@@ -555,6 +1035,69 @@ export function AgentView({
     };
   }, [loadDetail, refreshConversations, onToast, demoMode, setStreams]);
 
+  useEffect(() => {
+    if (demoMode) {
+      setPendingApprovals({});
+      return;
+    }
+    let disposed = false;
+    let unlistenApproval: (() => void) | null = null;
+    let unlistenArtifact: (() => void) | null = null;
+    onPiApproval((ev) => {
+      if (disposed) return;
+      if (ev.status === 'pending') {
+        setPendingApprovals((prev) => ({
+          ...prev,
+          [ev.request.request_id]: ev.request,
+        }));
+      } else {
+        setPendingApprovals((prev) => {
+          if (!prev[ev.request_id]) return prev;
+          const next = { ...prev };
+          delete next[ev.request_id];
+          return next;
+        });
+        setOpenArtifact((prev) =>
+          prev && prev.approvalRequestId === ev.request_id
+            ? ev.approved
+              ? { ...prev, status: 'saved', approvalRequestId: undefined }
+              : null
+            : prev
+        );
+      }
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlistenApproval = fn;
+    });
+    onPiArtifact((ev) => {
+      if (disposed) return;
+      const item: ArtifactItem = {
+        id: ev.id,
+        conversationId: ev.conversation_id,
+        path: ev.path,
+        title: ev.title || artifactTitleFromPath(ev.path),
+        kind: ev.kind === 'edit' ? 'edit' : 'write',
+        status: 'saved',
+        oldText: ev.old_text ?? undefined,
+        content: ev.content,
+        updatedAtMs: ev.updated_at_ms,
+      };
+      setArtifactsByConversation((prev) => {
+        const list = prev[ev.conversation_id] ?? [];
+        const withoutSamePath = list.filter((x) => !x.path || x.path !== item.path);
+        return { ...prev, [ev.conversation_id]: [item, ...withoutSamePath].slice(0, 20) };
+      });
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlistenArtifact = fn;
+    });
+    return () => {
+      disposed = true;
+      unlistenApproval?.();
+      unlistenArtifact?.();
+    };
+  }, [demoMode]);
+
   // Load scoped attachments when switching drawer to attachments
   useEffect(() => {
     if (demoMode || !drawerOpen || drawerTab !== 'attachments') return;
@@ -615,6 +1158,120 @@ export function AgentView({
       return conv.title === '新会话' && subject ? subject : conv.title;
     },
     [sessions]
+  );
+
+  const handleTogglePin = async (conv: Conversation) => {
+    const nextPinned = !conv.pinned_at_ms;
+    try {
+      await api.setAgentConversationPinned(conv.id, nextPinned);
+      const list = await api.listAgentConversations();
+      setConversations(list);
+      onToast(
+        nextPinned
+          ? `已固定会话「${getConversationDisplayLabel(conv)}」`
+          : `已取消固定「${getConversationDisplayLabel(conv)}」`
+      );
+    } catch (e) {
+      onToast(String(e));
+    }
+  };
+
+  const handleConfirmRename = async () => {
+    if (!renameTarget) return;
+    const title = renameDraft.trim();
+    if (!title) return;
+    setRenaming(true);
+    try {
+      await api.renameAgentConversation(renameTarget.id, title);
+      const list = await api.listAgentConversations();
+      setConversations(list);
+      setRenameTarget(null);
+      setRenameDraft('');
+      onToast(`已重命名为「${title}」`);
+    } catch (e) {
+      onToast(String(e));
+    } finally {
+      setRenaming(false);
+    }
+  };
+
+  const handleResolveApproval = async (request: PiApprovalRequest, approved: boolean) => {
+    if (resolvingApprovalId) return;
+    setResolvingApprovalId(request.request_id);
+    try {
+      await api.resolvePiApproval(request.request_id, approved);
+      setPendingApprovals((prev) => {
+        const next = { ...prev };
+        delete next[request.request_id];
+        return next;
+      });
+      setOpenArtifact((prev) =>
+        prev && prev.approvalRequestId === request.request_id
+          ? approved
+            ? { ...prev, status: 'saved', approvalRequestId: undefined }
+            : null
+          : prev
+      );
+      onToast(approved ? '已允许本次操作' : '已暂缓执行该操作');
+    } catch (e) {
+      onToast(String(e));
+    } finally {
+      setResolvingApprovalId(null);
+    }
+  };
+
+  const openArtifactPanel = useCallback((item: ArtifactItem, trigger?: HTMLElement | null) => {
+    artifactTriggerRef.current = trigger ?? (document.activeElement as HTMLElement | null);
+    setDrawerOpen(false);
+    setHistoryOpen(false);
+    setOpenArtifact(item);
+  }, []);
+
+  const closeArtifactPanel = useCallback(() => {
+    setOpenArtifact(null);
+    const trigger = artifactTriggerRef.current;
+    artifactTriggerRef.current = null;
+    if (trigger?.isConnected) {
+      requestAnimationFrame(() => trigger.focus());
+    }
+  }, []);
+
+  const openApprovalDiff = useCallback(
+    (request: PiApprovalRequest, trigger?: HTMLElement | null) => {
+      const item: ArtifactItem = {
+        id: `apr_art_${request.request_id}`,
+        conversationId: request.conversation_id,
+        path: request.path ?? undefined,
+        title: request.path ? artifactTitleFromPath(request.path) : request.title,
+        kind: request.kind === 'edit' ? 'edit' : 'write',
+        status: 'draft',
+        oldText: request.old_text ?? undefined,
+        content: request.new_text ?? '',
+        updatedAtMs: request.created_at_ms,
+        approvalRequestId: request.request_id,
+      };
+      openArtifactPanel(item, trigger);
+    },
+    [openArtifactPanel]
+  );
+
+  const handleToggleChecklist = useCallback(
+    (artifactId: string, itemId: string, defaultChecked: boolean) => {
+      if (!activeId) return;
+      const scopeKey = `${activeId}:${artifactId}`;
+      setArtifactChecklistState((prev) => {
+        const cur = prev[scopeKey] ?? {};
+        const currentVal = cur[itemId] !== undefined ? cur[itemId] : defaultChecked;
+        return {
+          ...prev,
+          [scopeKey]: {
+            ...cur,
+            [itemId]: !currentVal,
+          },
+        };
+      });
+    },
+    [activeId]
   );
 
   const handleToggleArchive = async (conv: Conversation) => {
@@ -706,20 +1363,27 @@ export function AgentView({
         if (activeRef.current !== null) return;
         setActiveId(convId);
         activeRef.current = convId;
+        setPiAccessByConversation((prev) => ({ ...prev, [convId!]: requestedAccess }));
         void refreshConversations();
       }
       persistDraft(convId);
       await pending.current.get(convId);
-      if (piPath) setPiChoice({ conversation: convId, path: piPath });
+      setPiChoice({ conversation: convId, path: piPath, file: Boolean(piFile) });
       if (activeRef.current !== convId) return;
-      const turn = await api.sendAgentTurn(convId, q, scope, scopeDirty, piPath);
-      setDismissed('');
+      const turn = await api.sendAgentTurn(convId, q, scope, scopeDirty, piPath, piAccess);
+      setDismissedFor(convId, '');
       if (activeRef.current === convId) {
         ++loaded.current;
         showLatest();
         setLoading(false);
         setDraft('');
         setScopeDirty(false);
+        setStoppedPrompts((prev) => {
+          if (!prev[convId!]) return prev;
+          const next = { ...prev };
+          delete next[convId!];
+          return next;
+        });
         if ((completed.current.get(turn.id) ?? -1) >= turn.generation) {
           void loadDetail(convId, true);
           return;
@@ -762,14 +1426,19 @@ export function AgentView({
   const handleRetry = async (turn: Turn, resume: boolean) => {
     if (!activeId) return;
     try {
+      const retryFile = draftFile(turn.user_text);
+      const useDirectory = Boolean(retryFile && piChoice?.path && !piChoice.file && pathWithin(retryFile, piChoice.path));
+      const retryPath = retryFile && !useDirectory ? retryFile : (useDirectory ? piChoice?.path : piPath);
+      const retryAccess = effectivePiAccess(requestedAccess, workspaceForPath(retryPath, piRegistry),
+        retryFile ? !useDirectory : Boolean(piFile));
       const nextTurn = await api.retryAgentTurn(
         activeId,
         turn.id,
         turn.generation,
         scope,
         resume,
-        draftFile(turn.user_text) ||
-          (piChoice?.conversation === activeId ? piChoice.path : undefined)
+        retryPath,
+        retryAccess
       );
       if ((completed.current.get(nextTurn.id) ?? -1) >= nextTurn.generation) return;
       if (activeRef.current === activeId)
@@ -800,8 +1469,20 @@ export function AgentView({
 
   const handleStop = async () => {
     if (!activeId) return;
+    const stopTurnId = activeStream?.turnId;
+    const currentTurn = stopTurnId
+      ? turns.find((t) => t.id === stopTurnId)
+      : undefined;
+    if (currentTurn?.user_text) {
+      setStoppedPrompts((prev) => ({ ...prev, [activeId]: currentTurn.user_text }));
+      delete stoppedPendingRef.current[activeId];
+    } else if (stopTurnId) {
+      stoppedPendingRef.current[activeId] = stopTurnId;
+    } else {
+      stoppedPendingRef.current[activeId] = '__latest__';
+    }
     await api.stopAgentTurn(activeId);
-    onToast('已发送停止请求');
+    onToast('已中断处理，可将问题放回输入框继续调整');
   };
 
   const activeStream = activeId ? streams[activeId] : undefined;
@@ -828,6 +1509,33 @@ export function AgentView({
     return parts.join(' · ');
   }, [scope, scopeSessionObj, demoMode]);
 
+  const pendingApprovalList = useMemo(
+    () => Object.values(pendingApprovals),
+    [pendingApprovals]
+  );
+  const pendingApprovalConversationIds = useMemo(
+    () => new Set(pendingApprovalList.map((req) => req.conversation_id)),
+    [pendingApprovalList]
+  );
+  const activePendingApprovals = useMemo(
+    () =>
+      activeId
+        ? pendingApprovalList
+            .filter((req) => req.conversation_id === activeId)
+            .sort((a, b) => a.created_at_ms - b.created_at_ms)
+        : [],
+    [pendingApprovalList, activeId]
+  );
+  const activeArtifacts = useMemo(
+    () => (activeId ? artifactsByConversation[activeId] ?? [] : []),
+    [artifactsByConversation, activeId]
+  );
+  const busyConversationIds = useMemo(() => {
+    const ids = new Set<string>(Object.keys(streams));
+    for (const id of pendingApprovalConversationIds) ids.add(id);
+    return ids;
+  }, [streams, pendingApprovalConversationIds]);
+
   const activeConversations = useMemo(
     () => conversations.filter((c) => !c.archived_at_ms),
     [conversations]
@@ -836,11 +1544,551 @@ export function AgentView({
     () => conversations.filter((c) => Boolean(c.archived_at_ms)),
     [conversations]
   );
-  const visibleConversations =
-    listFilter === 'archived' ? archivedConversations : activeConversations;
+  const filteredConversations = useMemo(() => {
+    const base = listFilter === 'archived' ? archivedConversations : activeConversations;
+    const q = sidebarQuery.trim().toLowerCase();
+    if (!q) return base;
+    return base.filter((conv) => {
+      const label = getConversationDisplayLabel(conv).toLowerCase();
+      const preview = (conversationPreviews[conv.id] ?? '').toLowerCase();
+      const convDraft = (conv.draft ?? '').toLowerCase();
+      return label.includes(q) || preview.includes(q) || convDraft.includes(q);
+    });
+  }, [
+    listFilter,
+    archivedConversations,
+    activeConversations,
+    sidebarQuery,
+    getConversationDisplayLabel,
+    conversationPreviews,
+  ]);
+  const visibleConversations = filteredConversations;
+  const conversationGroups = useMemo(
+    () =>
+      listFilter === 'archived'
+        ? groupConversationsByLocalDay(visibleConversations)
+        : groupConversationsByLocalDay(visibleConversations, busyConversationIds),
+    [listFilter, visibleConversations, busyConversationIds]
+  );
   const activeConversation = useMemo(
     () => conversations.find((c) => c.id === activeId) ?? null,
     [conversations, activeId]
+  );
+  const activeConversationLabel = activeConversation
+    ? getConversationDisplayLabel(activeConversation)
+    : '新对话';
+  const openInspector = useCallback(
+    (tab: 'scope' | 'task' | 'evidence' | 'attachments' = 'scope') => {
+      setHistoryOpen(false);
+      setDrawerTab(tab);
+      setDrawerOpen(true);
+    },
+    []
+  );
+  const toggleHistoryPane = useCallback(() => {
+    setTopMenuOpen(false);
+    if (!compactHistory) {
+      setSidebarCollapsed((collapsed) => !collapsed);
+      return;
+    }
+    setHistoryOpen((open) => {
+      const next = !open;
+      if (next) setDrawerOpen(false);
+      return next;
+    });
+  }, [compactHistory]);
+  const toggleInspector = useCallback(() => {
+    setHistoryOpen(false);
+    setDrawerOpen((open) => !open);
+  }, []);
+  const getConversationSummary = useCallback(
+    (conv: Conversation) => {
+      const waiting = pendingApprovalList.find((req) => req.conversation_id === conv.id);
+      if (waiting) {
+        return { tone: 'approval' as const, text: `等待你的确认：${waiting.title}` };
+      }
+      const stream = streams[conv.id];
+      if (stream) {
+        return { tone: 'running' as const, text: stream.progress.trim() || '正在处理…' };
+      }
+      const draftText = (conv.id === activeId ? draft : conv.draft || '').trim();
+      if (draftText) {
+        const cleaned = draftText.replace(/^草稿[:：]\s*/, '');
+        return { tone: 'draft' as const, text: `草稿：${cleaned}` };
+      }
+      const cached = conversationPreviews[conv.id]?.trim();
+      if (cached) return { tone: 'recent' as const, text: cached };
+      const scopeParts: string[] = [];
+      if (conv.scope?.source) scopeParts.push(sourceLabel(conv.scope.source));
+      if (conv.scope?.session_id) scopeParts.push('指定会话');
+      if (conv.scope?.start_at_ms || conv.scope?.end_at_ms) scopeParts.push('限定日期');
+      if (scopeParts.length) {
+        return { tone: 'recent' as const, text: `范围：${scopeParts.join(' · ')}` };
+      }
+      if (conv.archived_at_ms) {
+        return { tone: 'recent' as const, text: '已归档 · 历史记录已保留' };
+      }
+      return { tone: 'recent' as const, text: '最近对话 · 已保存' };
+    },
+    [streams, pendingApprovalList, activeId, draft, conversationPreviews]
+  );
+  const mentionOpen = composerOverlay === 'mention' && Boolean(atMention);
+  const mentionItems = useMemo(
+    () =>
+      mentionOpen && atMention
+        ? buildAtMentionItems({
+            query: atMention.query,
+            sessions,
+            displayName: (title) => maskName(title, demoMode),
+            registry: piRegistry,
+          })
+        : [],
+    [mentionOpen, atMention, sessions, demoMode, piRegistry]
+  );
+
+  useEffect(() => {
+    if (composerOverlay !== 'mention') {
+      setAtMention(null);
+      setMentionIndex(0);
+    }
+  }, [composerOverlay]);
+
+  useEffect(() => {
+    setMentionIndex((prev) =>
+      mentionItems.length === 0 ? 0 : Math.min(prev, mentionItems.length - 1)
+    );
+  }, [mentionItems.length]);
+
+  const closeAtMention = useCallback(() => {
+    setAtMention(null);
+    setMentionIndex(0);
+    setComposerOverlay((prev) => (prev === 'mention' ? null : prev));
+  }, []);
+
+  const syncAtMention = useCallback(
+    (value: string, caret: number | null | undefined) => {
+      if (
+        composingRef.current ||
+        sample ||
+        sending ||
+        Boolean(activeStream) ||
+        Boolean(activeConversation?.archived_at_ms)
+      ) {
+        closeAtMention();
+        return;
+      }
+      const pos = typeof caret === 'number' ? caret : value.length;
+      const match = findAtMention(value, pos);
+      if (!match) {
+        setAtMention(null);
+        setComposerOverlay((prev) => (prev === 'mention' ? null : prev));
+        return;
+      }
+      setAtMention(match);
+      setMentionIndex(0);
+      setComposerOverlay('mention');
+    },
+    [sample, sending, activeStream, activeConversation?.archived_at_ms, closeAtMention]
+  );
+
+  const selectMentionItem = (item: AtMentionItem, viaKeyboard = false) => {
+    const match = atMention;
+    closeAtMention();
+    if (match) {
+      if (viaKeyboard) justSelectedMentionRef.current = Date.now();
+      const { nextText, nextCaret } = stripAtMention(draft, match);
+      const cleanText = viaKeyboard ? nextText.replace(/\r?\n$/, '') : nextText;
+      handleDraftChange(cleanText);
+      requestAnimationFrame(() => {
+        const input = composerInputRef.current;
+        if (input) {
+          input.focus();
+          const pos = Math.min(nextCaret, cleanText.length);
+          input.setSelectionRange(pos, pos);
+        }
+      });
+    }
+    if (item.kind === 'session') {
+      applyContextSelection({
+        kind: 'session',
+        source: item.source,
+        sessionId: item.sessionId,
+      });
+      return;
+    }
+    if (item.kind === 'workspace') {
+      applyContextSelection({ kind: 'workspace', path: item.path });
+      return;
+    }
+    if (item.kind === 'time') {
+      const range = contextTimeRange(item.preset);
+      applyContextSelection({ kind: 'time', preset: item.preset, ...range });
+      return;
+    }
+    void choosePi(item.kind === 'pick_directory').catch((e) => onToast(String(e)));
+  };
+
+  const dropEnabled =
+    !demoMode &&
+    !sample &&
+    visible &&
+    !sending &&
+    !activeStream &&
+    !activeConversation?.archived_at_ms;
+  const dropState = useComposerDrop({
+    targetRef: composerFieldRef,
+    enabled: dropEnabled,
+    identity: activeId ?? 'new',
+    onSelect: (selection) => {
+      applyContextSelection({ kind: selection.kind, path: selection.path });
+    },
+    onNotice: (msg) => onToast(msg),
+  });
+
+  const activeStoppedPrompt = activeId ? stoppedPrompts[activeId] : undefined;
+  const composerNode = (
+    <div className="agent-composer-inner">
+      {activeStoppedPrompt && !activeStream && (
+        <div role="status" className="agent-stopped-bar">
+          <span>已中断处理，可继续调整后重新发送</span>
+          <div>
+            <button
+              type="button"
+              onClick={() => {
+                handleDraftChange(activeStoppedPrompt);
+                setStoppedPrompts((prev) => {
+                  if (!activeId) return prev;
+                  const next = { ...prev };
+                  delete next[activeId];
+                  return next;
+                });
+                requestAnimationFrame(() => composerInputRef.current?.focus());
+              }}
+            >
+              放回输入框
+            </button>
+            <button
+              type="button"
+              aria-label="忽略提示"
+              onClick={() => {
+                if (!activeId) return;
+                setStoppedPrompts((prev) => {
+                  const next = { ...prev };
+                  delete next[activeId];
+                  return next;
+                });
+              }}
+            >
+              <X size={13} />
+            </button>
+          </div>
+        </div>
+      )}
+      {(sample || model.problem || failure) && (
+        <div role="status" className="agent-alert">
+          <span>
+            {failure ||
+              (sample ? '示例档案仅供浏览。接入本地聊天后即可提问。' : model.problem)}
+          </span>
+          {failure ? (
+            <button
+              onClick={() => {
+                setFailure('');
+                if (activeId && loadFailed) void loadDetail(activeId);
+              }}
+            >
+              {loadFailed ? '重新载入' : '知道了'}
+            </button>
+          ) : sample && onOpenData ? (
+            <button onClick={onOpenData}>接入数据</button>
+          ) : null}
+        </div>
+      )}
+      <div
+        ref={composerFieldRef}
+        className={`agent-field${dropState.active ? ' is-drop-active' : ''}`}
+      >
+        {dropState.active && (
+          <div className="agent-drop-hint" role="status" aria-live="polite">
+            {dropState.message}
+          </div>
+        )}
+        <AtMentionMenu
+          open={mentionOpen}
+          query={atMention?.query ?? ''}
+          items={mentionItems}
+          activeIndex={mentionIndex}
+          onHover={setMentionIndex}
+          onSelect={selectMentionItem}
+          onClose={closeAtMention}
+        />
+        {(scope.source || scope.session_id || scope.start_at_ms || scope.end_at_ms || piPath) && (
+          <div className="pi-context-tags" aria-label="已选上下文">
+            {(scope.source || scope.session_id) && (
+              <span className="pi-context-tag">
+                <MessagesSquare size={14} aria-hidden="true" />
+                <span className="pi-context-tag-label">
+                  {sourceLabel(scope.source)} ·{' '}
+                  {scopeSessionObj
+                    ? maskName(scopeSessionObj.title, demoMode)
+                    : scope.session_id || '全部会话'}
+                </span>
+                <button
+                  type="button"
+                  aria-label="移除聊天会话上下文"
+                  onClick={() => {
+                    setScope((prev) => ({ ...prev, source: null, session_id: null }));
+                    setScopeDirty(true);
+                  }}
+                >
+                  <X size={13} />
+                </button>
+              </span>
+            )}
+            {(scope.start_at_ms || scope.end_at_ms) && (
+              <span className="pi-context-tag">
+                <Clock size={14} aria-hidden="true" />
+                <span className="pi-context-tag-label">
+                  {scope.start_at_ms ? formatDateKey(scope.start_at_ms) : '不限'} ~{' '}
+                  {scope.end_at_ms ? formatDateKey(scope.end_at_ms) : '不限'}
+                </span>
+                <button
+                  type="button"
+                  aria-label="移除时间范围上下文"
+                  onClick={() => {
+                    setScope((prev) => ({
+                      ...prev,
+                      start_at_ms: null,
+                      end_at_ms: null,
+                    }));
+                    setScopeDirty(true);
+                  }}
+                >
+                  <X size={13} />
+                </button>
+              </span>
+            )}
+            {piPath && (
+              <span className="pi-context-tag" title={piPath}>
+                {piFile ? (
+                  <FileText size={14} aria-hidden="true" />
+                ) : (
+                  <FolderOpen size={14} aria-hidden="true" />
+                )}
+                <span className="pi-context-tag-label">
+                  {piFile ? '只读文件' : '目录'} · {piPath.split(/[\\/]/).filter(Boolean).at(-1) || piPath}
+                </span>
+                <button
+                  type="button"
+                  aria-label="移除文件或目录上下文"
+                  onClick={clearPiContext}
+                >
+                  <X size={13} />
+                </button>
+              </span>
+            )}
+          </div>
+        )}
+        <textarea
+          ref={composerInputRef}
+          aria-label="向管家提问"
+          aria-expanded={mentionOpen}
+          aria-controls={mentionOpen ? 'pi-mention-panel' : undefined}
+          disabled={loading || sending || !!activeConversation?.archived_at_ms}
+          rows={1}
+          value={draft}
+          onCompositionStart={() => {
+            composingRef.current = true;
+          }}
+          onCompositionEnd={(e) => {
+            composingRef.current = false;
+            syncAtMention(e.currentTarget.value, e.currentTarget.selectionStart);
+          }}
+          onChange={(e) => {
+            const rawValue = e.target.value;
+            const elapsed = Date.now() - justSelectedMentionRef.current;
+            const nextValue =
+              elapsed >= 0 && elapsed < 150 && (rawValue === '\n' || rawValue === '\r\n' || rawValue === `${draft}\n`)
+                ? rawValue.replace(/\r?\n$/, '')
+                : rawValue;
+            handleDraftChange(nextValue);
+            syncAtMention(nextValue, Math.min(e.target.selectionStart ?? nextValue.length, nextValue.length));
+          }}
+          onClick={(e) => {
+            if (mentionOpen) syncAtMention(e.currentTarget.value, e.currentTarget.selectionStart);
+          }}
+          onKeyUp={(e) => {
+            if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Home' || e.key === 'End') {
+              if (mentionOpen) syncAtMention(e.currentTarget.value, e.currentTarget.selectionStart);
+            }
+          }}
+          onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
+            if (mentionOpen) {
+              if (e.key === 'Escape') {
+                e.preventDefault();
+                e.stopPropagation();
+                closeAtMention();
+                return;
+              }
+              if (mentionItems.length > 0) {
+                if (e.key === 'ArrowDown') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setMentionIndex((idx) => (idx + 1) % mentionItems.length);
+                  return;
+                }
+                if (e.key === 'ArrowUp') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setMentionIndex((idx) => (idx - 1 + mentionItems.length) % mentionItems.length);
+                  return;
+                }
+                if ((e.key === 'Enter' && !e.shiftKey) || e.key === 'Tab') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  selectMentionItem(mentionItems[mentionIndex] ?? mentionItems[0], true);
+                  return;
+                }
+              }
+            }
+            if (e.key === 'Enter' && !e.shiftKey) {
+              e.preventDefault();
+              if (!activeStream) void handleSend();
+            } else if (e.key === 'ArrowUp' && draft.trim() === '' && turns.length > 0) {
+              e.preventDefault();
+              handleDraftChange(turns[turns.length - 1].user_text);
+            }
+          }}
+          placeholder={
+            piPath
+              ? '描述任务，管家将按所选权限访问资源'
+              : turns.length
+                ? '继续追问，输入 @ 引用上下文，或按 ↑ 取回上一条'
+                : '交代一件事，输入 @ 引用聊天或文件…'
+          }
+          className="agent-input"
+        />
+
+        <div className="agent-tools">
+          <div className="pi-composer-options">
+            <ContextPicker
+              disabled={sample || sending || !!activeStream}
+              open={composerOverlay === 'context'}
+              onOpenChange={onContextMenuOpenChange}
+              sessions={sessions}
+              demoMode={demoMode}
+              selectedSession={
+                scope.source && scope.session_id
+                  ? { source: scope.source as SourceKind, id: scope.session_id }
+                  : null
+              }
+              activePath={piPath}
+              registry={piRegistry}
+              onSelect={(selection) => applyContextSelection(selection)}
+              onPickFile={() => void choosePi(false).catch((e) => onToast(String(e)))}
+              onPickDirectory={() => void choosePi(true).catch((e) => onToast(String(e)))}
+            />
+            <PiAccessPanel
+              path={piPath}
+              file={Boolean(piFile)}
+              access={piAccess}
+              registry={piRegistry}
+              savedAccess={savedWorkspace?.access}
+              savedShell={savedWorkspace?.shell}
+              disabled={sample || sending || !!activeStream}
+              open={composerOverlay === 'pi'}
+              onOpenChange={onPiMenuOpenChange}
+              onPick={(directory) => void choosePi(directory).catch((e) => onToast(String(e)))}
+              onSelect={(path) => {
+                applyContextSelection({ kind: 'workspace', path });
+              }}
+              onClear={clearPiContext}
+              onAccess={setRequestedAccess}
+              onRequestFullAccess={() => setFullAccessConfirmOpen(true)}
+            />
+            <div className="pi-schedule" ref={scheduleBoxRef}>
+              <button
+                ref={scheduleTriggerRef}
+                type="button"
+                className="pi-schedule-trigger"
+                title="定时任务"
+                aria-expanded={scheduleOpen}
+                aria-controls="pi-schedule-panel"
+                onClick={() => setComposerOverlay(scheduleOpen ? null : 'schedule')}
+              >
+                <CalendarClock size={16} />
+                <span>定时</span>
+              </button>
+              {scheduleOpen && (
+                <div
+                  id="pi-schedule-panel"
+                  role="dialog"
+                  aria-label="定时任务"
+                  className="pi-schedule-panel"
+                >
+                  <strong>定时任务</strong>
+                  <label>
+                    运行周期
+                    <select
+                      aria-label="定时周期"
+                      value={scheduleInterval}
+                      onChange={(e) => setScheduleInterval(Number(e.target.value))}
+                    >
+                      <option value={3600}>每小时</option>
+                      <option value={86400}>每天</option>
+                      <option value={604800}>每周</option>
+                    </select>
+                  </label>
+                  <button
+                    type="button"
+                    disabled={
+                      !draft.trim() || scheduling || sample || model.blocked || !!activeStream
+                    }
+                    onClick={() => void scheduleDraft()}
+                  >
+                    保存当前问题
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+          {model.controls}
+          <div className="agent-send-wrap">
+            {activeStream ? (
+              <button
+                type="button"
+                className="agent-send-button is-stop"
+                aria-label="停止生成"
+                title="停止生成"
+                onClick={() => void handleStop()}
+              >
+                <Square className="h-3.5 w-3.5" />
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="agent-send-button"
+                aria-label="发送消息"
+                title="发送消息"
+                disabled={
+                  !draft.trim() ||
+                  model.blocked ||
+                  sending ||
+                  loading ||
+                  loadFailed ||
+                  sample ||
+                  !!activeConversation?.archived_at_ms
+                }
+                onClick={() => void handleSend()}
+              >
+                <ArrowUp className="h-4 w-4" />
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
   );
 
   if (demoMode) {
@@ -856,10 +2104,15 @@ export function AgentView({
   }
 
   return (
-    <div className="agent-space relative flex h-full w-full overflow-hidden bg-[var(--bg-canvas)]">
+    <div
+      ref={agentSpaceRef}
+      className={`agent-space relative flex h-full w-full overflow-hidden bg-[var(--bg-canvas)]${openArtifact && widePreview ? ' artifact-open' : ''}`}
+      data-sidebar-collapsed={sidebarCollapsed ? 'true' : 'false'}
+    >
       {/* Left: Durable Conversation List */}
       {historyOpen && (
         <button
+          type="button"
           aria-label="收起会话"
           className="history-mask"
           onClick={() => setHistoryOpen(false)}
@@ -867,152 +2120,230 @@ export function AgentView({
       )}
       <aside
         data-open={historyOpen}
-        className="history-pane flex w-[264px] shrink-0 flex-col border-r border-[var(--divider)] bg-[var(--bg-sidebar)]"
+        data-collapsed={sidebarCollapsed ? 'true' : 'false'}
+        className="history-pane agent-conversation-sidebar flex w-[264px] shrink-0 flex-col border-r border-[var(--divider)] bg-[var(--bg-sidebar)]"
       >
-        <div className="space-y-2 border-b border-[var(--divider)] px-3 py-3">
-          <div className="flex items-center justify-between">
-            <span className="font-serif-cjk text-sm font-semibold text-[var(--text-primary)]">
-              管家会话
-            </span>
-            <Button variant="secondary" size="xs" onClick={() => void handleCreateNew()}>
-              <Plus className="h-3.5 w-3.5" />
-              新建
-            </Button>
+        <div className="agent-sidebar-head">
+          <div className="agent-sidebar-title">
+            <MessagesSquare size={17} aria-hidden="true" />
+            <div>
+              <strong>管家会话</strong>
+              <small>本地保存</small>
+            </div>
           </div>
-          <div className="grid grid-cols-2 gap-1 rounded-lg border border-[var(--divider)] bg-[var(--bg-card-elevated)] p-0.5 text-[11px]">
+          <button
+            type="button"
+            className="agent-sidebar-collapse"
+            title="收起会话列表"
+            aria-label="收起会话列表"
+            onClick={() => {
+              setSidebarCollapsed(true);
+              setHistoryOpen(false);
+            }}
+          >
+            <PanelLeftClose size={16} />
+          </button>
+          <button
+            type="button"
+            className="agent-sidebar-close"
+            title="关闭会话列表"
+            aria-label="关闭会话列表"
+            onClick={() => setHistoryOpen(false)}
+          >
+            <X size={16} />
+          </button>
+        </div>
+        <div className="agent-sidebar-body">
+          <button
+            type="button"
+            className="agent-new-conversation"
+            onClick={() => void handleCreateNew()}
+          >
+            <Plus size={16} />
+            <span>新对话</span>
+          </button>
+          <div className="agent-sidebar-search">
+            <Search size={14} aria-hidden="true" />
+            <input
+              type="search"
+              aria-label="搜索会话"
+              value={sidebarQuery}
+              onChange={(e) => setSidebarQuery(e.target.value)}
+              placeholder="搜索会话、摘要或草稿…"
+            />
+            {sidebarQuery && (
+              <button
+                type="button"
+                aria-label="清空搜索"
+                onClick={() => setSidebarQuery('')}
+              >
+                <X size={13} />
+              </button>
+            )}
+          </div>
+          <div className="agent-conversation-filter" role="group" aria-label="会话筛选">
             <button
               type="button"
+              aria-pressed={listFilter === 'active'}
               onClick={() => {
                 setListFilter('active');
                 if (activeConversation?.archived_at_ms) {
                   setActiveId(activeConversations[0]?.id ?? null);
                 }
               }}
-              className={`inline-flex h-6 items-center justify-center gap-1 rounded-md font-medium transition-colors cursor-pointer ${
-                listFilter === 'active'
-                  ? 'bg-[var(--bg-card)] text-[var(--text-primary)] shadow-xs'
-                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-              }`}
             >
               <span>进行中</span>
-              <span className="font-mono-code text-[10px] tabular-nums-strict text-[var(--text-muted)]">
-                {activeConversations.length}
-              </span>
+              <span className="agent-conversation-count">{activeConversations.length}</span>
             </button>
             <button
               type="button"
+              aria-pressed={listFilter === 'archived'}
               onClick={() => {
                 setListFilter('archived');
                 if (activeConversation && !activeConversation.archived_at_ms) {
                   setActiveId(archivedConversations[0]?.id ?? null);
                 }
               }}
-              className={`inline-flex h-6 items-center justify-center gap-1 rounded-md font-medium transition-colors cursor-pointer ${
-                listFilter === 'archived'
-                  ? 'bg-[var(--bg-card)] text-[var(--text-primary)] shadow-xs'
-                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-              }`}
             >
               <span>已归档</span>
-              <span className="font-mono-code text-[10px] tabular-nums-strict text-[var(--text-muted)]">
-                {archivedConversations.length}
-              </span>
+              <span className="agent-conversation-count">{archivedConversations.length}</span>
             </button>
           </div>
         </div>
-        <div className="flex-1 overflow-y-auto p-2 space-y-1">
-          {visibleConversations.map((conv) => {
-            const active = conv.id === activeId;
-            const running = Boolean(streams[conv.id]);
-            const isArchived = Boolean(conv.archived_at_ms);
-            const label = getConversationDisplayLabel(conv);
-            return (
+        <div className="agent-conversation-list">
+          {conversationGroups.map((group) => (
+            <section
+              key={group.key}
+              className="agent-conversation-group"
+              aria-labelledby={`agent-conversation-group-${group.key}`}
+            >
               <div
-                key={conv.id}
-                className={`group relative flex items-center gap-1 rounded-lg transition-colors ${
-                  active
-                    ? 'bg-[var(--surface-selected)] text-[var(--text-primary)]'
-                    : 'hover:bg-[var(--surface-hover)] text-[var(--text-secondary)]'
-                }`}
+                className="agent-conversation-group-label"
+                id={`agent-conversation-group-${group.key}`}
               >
-                <button
-                  type="button"
-                  onClick={() => {
-                    setActiveId(conv.id);
-                    if (conv.id === activeId) showLatest();
-                    setHistoryOpen(false);
-                    setDrawerOpen(false);
-                  }}
-                  className="min-w-0 flex-1 px-2.5 py-2 text-left cursor-pointer"
-                >
-                  <div className="flex items-center justify-between gap-1.5">
-                    <span className="truncate text-[13px] font-medium text-[var(--text-primary)]">
-                      {label}
-                    </span>
-                    {running && (
-                      <span className="h-2 w-2 shrink-0 rounded-full bg-[var(--accent-primary)] animate-pulse" />
-                    )}
-                  </div>
-                  <div className="mt-0.5 truncate text-[11px] text-[var(--text-muted)]">
-                    {running
-                      ? streams[conv.id].progress
-                      : conv.draft?.trim()
-                        ? `草稿：${conv.draft}`
-                        : formatDateTime(conv.updated_at_ms)}
-                  </div>
-                </button>
-                <div
-                  className={`flex shrink-0 items-center gap-0.5 pr-1.5 transition-opacity ${
-                    active
-                      ? 'opacity-100'
-                      : 'opacity-0 group-hover:opacity-100 focus-within:opacity-100'
-                  }`}
-                >
-                  <button
-                    type="button"
-                    title={isArchived ? '恢复到进行中' : '归档会话'}
-                    aria-label={isArchived ? '恢复到进行中' : '归档会话'}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void handleToggleArchive(conv);
-                    }}
-                    className="rounded-md p-1 text-[var(--text-muted)] hover:bg-[var(--bg-card)] hover:text-[var(--accent-primary)] cursor-pointer"
-                  >
-                    {isArchived ? (
-                      <ArchiveRestore className="h-3.5 w-3.5" />
-                    ) : (
-                      <Archive className="h-3.5 w-3.5" />
-                    )}
-                  </button>
-                  <button
-                    type="button"
-                    title="彻底删除会话"
-                    aria-label="彻底删除会话"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setDeleteTarget(conv);
-                    }}
-                    className="rounded-md p-1 text-[var(--text-muted)] hover:bg-[var(--bg-card)] hover:text-[var(--status-err)] cursor-pointer"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
-                </div>
+                <span>{group.label}</span>
+                <span className="agent-conversation-count">{group.items.length}</span>
               </div>
-            );
-          })}
+              <div className="agent-conversation-group-items">
+                {group.items.map((conv) => {
+                  const active = conv.id === activeId;
+                  const isArchived = Boolean(conv.archived_at_ms);
+                  const label = getConversationDisplayLabel(conv);
+                  const summary = getConversationSummary(conv);
+                  return (
+                    <div
+                      key={conv.id}
+                      className={`agent-conversation-item ${active ? 'is-active' : ''}`}
+                    >
+                      <button
+                        type="button"
+                        aria-current={active ? 'page' : undefined}
+                        className="agent-conversation-select"
+                        onClick={() => {
+                          setActiveId(conv.id);
+                          if (conv.id === activeId) showLatest();
+                          setHistoryOpen(false);
+                          setDrawerOpen(false);
+                        }}
+                      >
+                        <span className="agent-conversation-head">
+                          <strong>{label}</strong>
+                          <time
+                            dateTime={new Date(conv.updated_at_ms).toISOString()}
+                            title={formatDateTime(conv.updated_at_ms)}
+                          >
+                            {formatConversationTime(conv.updated_at_ms)}
+                          </time>
+                        </span>
+                        <span
+                          className="agent-conversation-summary"
+                          data-tone={summary.tone}
+                          title={summary.text}
+                        >
+                          {summary.tone === 'running' && (
+                            <span
+                              className="agent-running-dot animate-pulse"
+                              aria-hidden="true"
+                            />
+                          )}
+                          {summary.tone === 'approval' && (
+                            <span
+                              className="agent-approval-dot"
+                              aria-hidden="true"
+                            />
+                          )}
+                          <span>{summary.text}</span>
+                        </span>
+                      </button>
+                      <div className="agent-conversation-actions">
+                        <button
+                          type="button"
+                          title={conv.pinned_at_ms ? '取消固定' : '固定到顶部'}
+                          aria-label={conv.pinned_at_ms ? '取消固定' : '固定到顶部'}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleTogglePin(conv);
+                          }}
+                        >
+                          {conv.pinned_at_ms ? <PinOff size={14} /> : <Pin size={14} />}
+                        </button>
+                        <button
+                          type="button"
+                          title="重命名会话"
+                          aria-label="重命名会话"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setRenameTarget(conv);
+                            setRenameDraft(getConversationDisplayLabel(conv));
+                          }}
+                        >
+                          <Pencil size={14} />
+                        </button>
+                        <button
+                          type="button"
+                          title={isArchived ? '恢复到进行中' : '归档会话'}
+                          aria-label={isArchived ? '恢复到进行中' : '归档会话'}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleToggleArchive(conv);
+                          }}
+                        >
+                          {isArchived ? <ArchiveRestore size={14} /> : <Archive size={14} />}
+                        </button>
+                        <button
+                          type="button"
+                          data-danger="true"
+                          title="彻底删除会话"
+                          aria-label="彻底删除会话"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setDeleteTarget(conv);
+                          }}
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+          ))}
           {visibleConversations.length === 0 && (
-            <div className="p-4 text-center text-xs text-[var(--text-muted)]">
-              {listFilter === 'archived'
-                ? '暂无已归档会话'
-                : '发送第一条问题后，会话会保存在这里。'}
+            <div className="agent-conversation-empty">
+              {sidebarQuery.trim()
+                ? '没有找到匹配的会话'
+                : listFilter === 'archived'
+                  ? '暂无已归档会话'
+                  : '发送第一条问题后，会话会保存在这里。'}
             </div>
           )}
         </div>
-        <div className="border-t border-[var(--divider)] p-2">
+        <div className="agent-sidebar-footer">
           <Button
             variant={legacyRunsOpen ? 'secondary' : 'ghost'}
             size="xs"
-            className="w-full justify-start"
+            className="agent-legacy-runs w-full justify-start"
             onClick={async () => {
               const next = !legacyRunsOpen;
               setLegacyRunsOpen(next);
@@ -1033,84 +2364,164 @@ export function AgentView({
 
       {/* Center: Multi-turn Markdown Stream */}
       <section className="flex min-w-0 flex-1 flex-col bg-[var(--bg-canvas)]">
-        <header className="agent-top flex h-12 shrink-0 items-center justify-between gap-2 border-b border-[var(--divider)] bg-[var(--bg-card)] px-4">
+        <header className="agent-top">
           <button
             className="history-button"
             type="button"
-            aria-label="管家会话"
-            aria-expanded={historyOpen}
-            onClick={() => {
-              setHistoryOpen(true);
-              setDrawerOpen(false);
-            }}
+            aria-label={compactHistory && historyOpen ? '收起会话列表' : '打开会话列表'}
+            title={compactHistory && historyOpen ? '收起会话列表' : '打开会话列表'}
+            aria-expanded={compactHistory ? historyOpen : !sidebarCollapsed}
+            onClick={toggleHistoryPane}
           >
-            <PanelLeft size={18} />
+            <PanelLeftOpen size={18} />
           </button>
-          <button
-            type="button"
-            onClick={() => {
-              setDrawerOpen(true);
-              setDrawerTab('scope');
-            }}
-            className="flex min-w-0 items-center gap-2 rounded-lg bg-[var(--bg-card-elevated)] px-2.5 py-1 text-xs hover:bg-[var(--surface-hover)] cursor-pointer"
-          >
-            <SlidersHorizontal className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
-            <span className="truncate font-medium text-[var(--text-primary)]">
-              {scopeSummaryText}
-            </span>
-          </button>
-          <div className="flex items-center gap-1.5">
-            {activeConversation && (
-              <>
-                <Button
-                  variant="ghost"
-                  size="xs"
-                  title={activeConversation.archived_at_ms ? '恢复此会话到进行中' : '归档此会话'}
-                  onClick={() => void handleToggleArchive(activeConversation)}
-                >
-                  {activeConversation.archived_at_ms ? (
-                    <>
-                      <ArchiveRestore className="h-3.5 w-3.5" />
-                      <span className="hidden sm:inline">恢复</span>
-                    </>
-                  ) : (
-                    <>
-                      <Archive className="h-3.5 w-3.5" />
-                      <span className="hidden sm:inline">归档</span>
-                    </>
-                  )}
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="xs"
-                  title="删除当前管家会话"
-                  className="hover:text-[var(--status-err)]"
-                  onClick={() => setDeleteTarget(activeConversation)}
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                </Button>
-              </>
-            )}
-            {onDetachAgent && !detached && (
-              <Button
-                variant="ghost"
-                size="xs"
-                title="拆分为独立 IM 管家窗口"
-                onClick={() => onDetachAgent(activeId ?? undefined)}
+          <div className="agent-heading">
+            <div className="agent-heading-copy">
+              <strong className="agent-conversation-title" title={activeConversationLabel}>
+                {activeConversationLabel}
+              </strong>
+              <button
+                type="button"
+                className="agent-scope-button"
+                onClick={() => openInspector('scope')}
+                title={`查询范围：${scopeSummaryText}`}
+                aria-label={`查询范围：${scopeSummaryText}`}
               >
-                <ExternalLink className="h-3.5 w-3.5" />
-                <span className="hidden lg:inline">独立窗口</span>
-              </Button>
-            )}
-            <Button
+                <SlidersHorizontal size={14} aria-hidden="true" />
+                <span>{scopeSummaryText}</span>
+              </button>
+            </div>
+          </div>
+          <div className="agent-top-actions">
+            <button
+              type="button"
+              className={`agent-icon-button agent-inspector-button ${drawerOpen ? 'is-active' : ''}`}
+              title="范围与证据"
+              aria-label="范围与证据"
               aria-expanded={drawerOpen}
-              variant={drawerOpen ? 'secondary' : 'ghost'}
-              size="xs"
-              onClick={() => setDrawerOpen((v) => !v)}
+              onClick={toggleInspector}
             >
-              <PanelRight className="h-3.5 w-3.5" />
-              范围与证据
-            </Button>
+              <PanelRight size={17} />
+              <span className="agent-action-label">范围与证据</span>
+            </button>
+            {(activeConversation || (onDetachAgent && !detached)) && (
+              <div className="agent-more" ref={topMenuRef}>
+                <button
+                  ref={topMenuTriggerRef}
+                  type="button"
+                  className={`agent-icon-button agent-more-trigger ${topMenuOpen ? 'is-active' : ''}`}
+                  title="更多会话操作"
+                  aria-label="更多会话操作"
+                  aria-haspopup="menu"
+                  aria-expanded={topMenuOpen}
+                  onClick={() => setTopMenuOpen((open) => !open)}
+                >
+                  <MoreHorizontal size={18} />
+                </button>
+                {topMenuOpen && (
+                  <div className="agent-more-menu" role="menu" aria-label="会话操作">
+                    {activeConversation && (
+                      <>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setTopMenuOpen(false);
+                            void handleTogglePin(activeConversation);
+                          }}
+                        >
+                          {activeConversation.pinned_at_ms ? (
+                            <PinOff size={16} />
+                          ) : (
+                            <Pin size={16} />
+                          )}
+                          <span>
+                            <strong>
+                              {activeConversation.pinned_at_ms ? '取消固定' : '固定会话'}
+                            </strong>
+                            <small>
+                              {activeConversation.pinned_at_ms
+                                ? '恢复按日期分组显示'
+                                : '置顶方便随时继续'}
+                            </small>
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setTopMenuOpen(false);
+                            setRenameTarget(activeConversation);
+                            setRenameDraft(getConversationDisplayLabel(activeConversation));
+                          }}
+                        >
+                          <Pencil size={16} />
+                          <span>
+                            <strong>重命名会话</strong>
+                            <small>修改侧栏与标题显示</small>
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setTopMenuOpen(false);
+                            void handleToggleArchive(activeConversation);
+                          }}
+                        >
+                          {activeConversation.archived_at_ms ? (
+                            <ArchiveRestore size={16} />
+                          ) : (
+                            <Archive size={16} />
+                          )}
+                          <span>
+                            <strong>
+                              {activeConversation.archived_at_ms ? '恢复会话' : '归档会话'}
+                            </strong>
+                            <small>
+                              {activeConversation.archived_at_ms
+                                ? '放回进行中列表'
+                                : '保留问答与证据'}
+                            </small>
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          data-danger="true"
+                          onClick={() => {
+                            setTopMenuOpen(false);
+                            setDeleteTarget(activeConversation);
+                          }}
+                        >
+                          <Trash2 size={16} />
+                          <span>
+                            <strong>删除会话</strong>
+                            <small>彻底移除这段记录</small>
+                          </span>
+                        </button>
+                      </>
+                    )}
+                    {onDetachAgent && !detached && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setTopMenuOpen(false);
+                          onDetachAgent(activeId ?? undefined);
+                        }}
+                      >
+                        <ExternalLink size={16} />
+                        <span>
+                          <strong>在独立窗口打开</strong>
+                          <small>继续当前会话</small>
+                        </span>
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </header>
 
@@ -1155,8 +2566,7 @@ export function AgentView({
                       const rec = await api.loadAgentRunRecord(run.id);
                       if (activeRef.current !== activeId) return;
                       setSelectedRun(rec);
-                      setDrawerOpen(true);
-                      setDrawerTab('evidence');
+                      openInspector('evidence');
                     } catch (e) {
                       onToast(String(e));
                     }
@@ -1173,88 +2583,123 @@ export function AgentView({
           </div>
         )}
 
-        {/* Turn Stream */}
-        <div
-          ref={threadRef}
-          className="agent-thread flex-1 overflow-y-auto px-6 py-6"
-          onScroll={({ currentTarget: el }) => {
-            if (el.clientHeight) {
-              followLatest.current = el.scrollHeight - el.clientHeight - el.scrollTop <= 32;
-            }
-          }}
-        >
-          <div ref={contentRef} className="mx-auto max-w-3xl space-y-6">
-            {loading && <p role="status">正在载入会话…</p>}
-            {!loading && turns.length === 0 && (
-              <div className="agent-start">
-                <MessagesSquare size={28} className="text-[var(--accent-primary)]" />
-                <h2 className="font-serif-cjk text-2xl font-semibold">
-                  {scopeSessionObj
-                    ? '继续整理与「' + scopeSessionObj.title + '」的对话'
-                    : '想从聊天记录里找什么？'}
-                </h2>
-                <p>
-                  可以连续追问，点击引用可回到聊天原文。提问时，相关消息会交给所选的模型服务处理。
-                </p>
-                {previewMessages.length > 0 && (
-                  <div className="mt-5 w-full space-y-2 text-left">
-                    <div className="text-[11px] font-medium text-[var(--text-muted)]">
-                      带入的原文线索（点击可回到聊天定位）
-                    </div>
-                    {previewMessages.slice(-3).map((pm) => (
-                      <button
-                        key={pm.id}
-                        type="button"
-                        onClick={() => onJumpToMessage(pm.source, pm.session_id, pm.id)}
-                        className="w-full rounded-xl border border-[var(--divider)] bg-[var(--bg-card)] px-3.5 py-2.5 text-left text-xs transition-colors hover:border-[var(--accent-primary)] cursor-pointer"
-                      >
-                        <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)]">
-                          <span>{pm.is_self ? '我' : pm.sender_name}</span>
-                          <span className="font-mono-code tabular-nums-strict">
-                            {formatDateTime(pm.timestamp_ms)}
-                          </span>
-                        </div>
-                        <div className="mt-1 line-clamp-2 text-[var(--text-primary)]">
-                          {pm.content}
-                        </div>
-                      </button>
-                    ))}
-                  </div>
-                )}
+        {/* Empty state puts the composer first; turns keep the composer docked below. */}
+        {showEmptyStage ? (
+          <div className="agent-empty-stage">
+            <div className="agent-empty-inner">
+              <div className="agent-empty-hero">
+                <svg className="agent-landscape" viewBox="0 0 320 96" aria-hidden="true">
+                  <circle fill="var(--accent-seal)" cx="205" cy="34" r="13" />
+                  <g fill="currentColor">
+                    <path
+                      opacity=".13"
+                      d="M0 75L32 64 41 65 85 41 93 43 119 32 166 59 192 43 223 58 260 44 320 75Z"
+                    />
+                    <path
+                      opacity=".28"
+                      d="M20 75L86 56 105 61 144 43 151 45 163 39 217 67 260 55 299 75Z"
+                    />
+                    <path opacity=".65" d="M28 76L76 67 92 60 114 62 155 76ZM155 76L198 67 210 69 240 59 289 76Z" />
+                    <path d="M88 22q7 -2 12 3q5 -7 16 -6q-11 2 -15 10ZM125 13q6 0 8 2q4 -4 10 -4l-10 7Z" />
+                    <path opacity=".5" d="M54 80h186l-92 2ZM106 86h95l-55 2Z" />
+                  </g>
+                </svg>
+                <h1>今天，想整理些什么？</h1>
+              </div>
 
-                <div className="agent-starters">
-                  {[
-                    {
-                      title: '梳理待办与未决事项',
-                      prompt: '整理这个范围最近讨论的事项，列出尚未解决的问题并附原文',
-                    },
-                    {
-                      title: '提取文件与链接清单',
-                      prompt: '列出这个范围内发送过的所有文件、课件和链接清单',
-                    },
-                    {
-                      title: '提炼关键时间与约定',
-                      prompt: '总结双方近期关注的重点和时间约定，全部给出原话依据',
-                    },
-                    {
-                      title: '按月统计互动趋势',
-                      prompt: '统计这个范围最近几个月的消息频率变化与高频讨论主题',
-                    },
-                  ].map((item) => (
+              {(scopeSessionObj || previewMessages.length > 0) && (
+                <div className="agent-empty-context">
+                  {scopeSessionObj && (
                     <button
-                      key={item.title}
                       type="button"
-                      onClick={() => handleDraftChange(item.prompt)}
-                      className="group"
-                      title={item.prompt}
+                      className="agent-context-object"
+                      onClick={() => openInspector('scope')}
+                      title={`查看限定对象：${scopeSessionObj.title}`}
                     >
-                      <span>{item.title}</span>
-                      <ArrowUpRight size={16} />
+                      <MessagesSquare size={14} aria-hidden="true" />
+                      <span>限定对象</span>
+                      <strong>{scopeSessionObj.title}</strong>
                     </button>
-                  ))}
+                  )}
+                  {previewMessages.length > 0 && (
+                    <details className="agent-source-clues">
+                      <summary>
+                        <FileText size={14} aria-hidden="true" />
+                        <span>原文线索</span>
+                        <small>{previewMessages.length}</small>
+                        <ChevronDown size={14} aria-hidden="true" />
+                      </summary>
+                      <div className="agent-source-clue-list">
+                        {previewMessages.slice(-3).map((pm) => (
+                          <button
+                            key={pm.id}
+                            type="button"
+                            onClick={() => onJumpToMessage(pm.source, pm.session_id, pm.id)}
+                          >
+                            <span className="agent-source-meta">
+                              <span>{pm.is_self ? '我' : pm.sender_name}</span>
+                              <time>{formatDateTime(pm.timestamp_ms)}</time>
+                            </span>
+                            <span className="agent-source-copy">{pm.content}</span>
+                          </button>
+                        ))}
+                      </div>
+                    </details>
+                  )}
+                </div>
+              )}
+
+              {composerNode}
+
+              <div className="agent-quick-actions">
+                <div className="agent-quick-actions-label">快速开始</div>
+                <div className="agent-quick-grid">
+                  {AGENT_QUICK_STARTS.map((item) => {
+                    const Icon = item.icon;
+                    const needsPicker = item.pick !== undefined;
+                    return (
+                      <button
+                        key={item.title}
+                        type="button"
+                        disabled={sample && needsPicker}
+                        title={`${item.title}：${item.description}`}
+                        onClick={() => {
+                          if (item.pick !== undefined) {
+                            void choosePi(item.pick)
+                              .then((selected) => {
+                                if (!selected) return;
+                                handleDraftChange(item.prompt);
+                                requestAnimationFrame(() => composerInputRef.current?.focus());
+                              })
+                              .catch((e) => onToast(String(e)));
+                            return;
+                          }
+                          handleDraftChange(item.prompt);
+                          requestAnimationFrame(() => composerInputRef.current?.focus());
+                        }}
+                      >
+                        <Icon size={16} aria-hidden="true" />
+                        <span>{item.title}</span>
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
-            )}
+            </div>
+          </div>
+        ) : (
+          <>
+          <div
+            ref={threadRef}
+            className="agent-thread flex-1 overflow-y-auto px-6 py-6"
+            onScroll={({ currentTarget: el }) => {
+              if (el.clientHeight) {
+                followLatest.current = el.scrollHeight - el.clientHeight - el.scrollTop <= 32;
+              }
+            }}
+          >
+            <div ref={contentRef} className="mx-auto max-w-3xl space-y-6">
+              {loading && <p role="status">正在载入会话…</p>}
 
             {turns.map((turn, turnIdx) => {
               const isStreamingThis =
@@ -1342,7 +2787,11 @@ export function AgentView({
                           </span>
                         ) : null}
                       </div>
-                      <TurnStatusBadge status={isStreamingThis ? 'in_progress' : turn.status} />
+                      {activePendingApprovals.length > 0 && isLatestTurn ? (
+                        <PillBadge tone="warn">等待你的确认</PillBadge>
+                      ) : (
+                        <TurnStatusBadge status={isStreamingThis ? 'in_progress' : turn.status} />
+                      )}
                     </div>
 
                     {/* Live / Collapsible Harness Step Checklist */}
@@ -1547,8 +2996,7 @@ export function AgentView({
                               const rec = await api.loadAgentRunRecord(turn.run_id!);
                               if (activeRef.current !== activeId) return;
                               setSelectedRun(rec);
-                              setDrawerOpen(true);
-                              setDrawerTab('evidence');
+                              openInspector('evidence');
                             } catch (e) {
                               onToast(String(e));
                             }
@@ -1565,6 +3013,28 @@ export function AgentView({
                           size="xs"
                           onCopied={() => onToast('已复制管家回答')}
                         />
+                      )}
+                      {assistantText && hasStructuredArtifact(assistantText) && (
+                        <Button
+                          variant="ghost"
+                          size="xs"
+                          onClick={(e) => {
+                            if (!activeId) return;
+                            openArtifactPanel(
+                              buildArtifactFromTurn(
+                                activeId,
+                                turn.id,
+                                turn.user_text,
+                                assistantText,
+                                turn.updated_at_ms
+                              ),
+                              e.currentTarget
+                            );
+                          }}
+                        >
+                          <FileText className="h-3 w-3" />
+                          在工作区阅读
+                        </Button>
                       )}
                       {assistantText && onAppendToDiary && (
                         <Button
@@ -1601,6 +3071,16 @@ export function AgentView({
                             >
                               重新运行
                             </Button>
+                            <Button
+                              variant="ghost"
+                              size="xs"
+                              onClick={() => {
+                                handleDraftChange(turn.user_text);
+                                requestAnimationFrame(() => composerInputRef.current?.focus());
+                              }}
+                            >
+                              编辑重试
+                            </Button>
                           </>
                         )}
                     </div>
@@ -1608,12 +3088,16 @@ export function AgentView({
                     {/* Smart follow-up chips on the latest completed turn */}
                     {isLatestTurn && !isStreamingThis && assistantText && (
                       <div className="mt-2.5 flex flex-wrap items-center gap-1.5 pt-1">
-                        <span className="text-[10.5px] text-[var(--text-muted)]">继续追问：</span>
-                        {[
+                        <span className="text-xs text-[var(--text-muted)]">继续追问：</span>
+                        {(piPath ? [
+                          '列出本次读取的文件和行号',
+                          '核对结论中尚未确认的部分',
+                          '根据结果提出修改建议，先不要修改文件',
+                        ] : [
                           '把未解决事项按时间线整理成待办并附原话',
                           '只列出这段讨论涉及的所有文件、课件与链接',
                           '结合上述上下文帮我拟一段得体的回复草稿',
-                        ].map((chip) => (
+                        ]).map((chip) => (
                           <button
                             key={chip}
                             type="button"
@@ -1629,151 +3113,90 @@ export function AgentView({
                 </div>
               );
             })}
+
+            {activeArtifacts.length > 0 && (
+              <div className="artifact-saved-strip" aria-label="本次会话生成的文件">
+                <div className="artifact-saved-strip-label">会话成果</div>
+                <div className="artifact-saved-list">
+                  {activeArtifacts.map((art) => (
+                    <button
+                      key={art.id}
+                      type="button"
+                      className="artifact-saved-chip"
+                      onClick={(e) => openArtifactPanel(art, e.currentTarget)}
+                    >
+                      <FileText size={14} aria-hidden="true" />
+                      <span>{art.title}</span>
+                      <small>{art.status === 'saved' ? '已保存' : '草稿'}</small>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {activePendingApprovals.map((req) => (
+              <PiApprovalCard
+                key={req.request_id}
+                request={req}
+                busy={resolvingApprovalId === req.request_id}
+                onApprove={(r) => void handleResolveApproval(r, true)}
+                onDeny={(r) => void handleResolveApproval(r, false)}
+                onPreview={(r) => openApprovalDiff(r)}
+              />
+            ))}
           </div>
         </div>
 
-        <footer className="agent-composer">
-          <div className="mx-auto max-w-3xl">
-            {(sample || model.problem || failure) && (
-              <div role="status" className="agent-alert">
-                <span>
-                  {failure ||
-                    (sample ? '示例档案仅供浏览。接入本地聊天后即可提问。' : model.problem)}
-                </span>
-                {failure ? (
-                  <button
-                    onClick={() => {
-                      setFailure('');
-                      if (activeId && loadFailed) void loadDetail(activeId);
-                    }}
-                  >
-                    {loadFailed ? '重新载入' : '知道了'}
-                  </button>
-                ) : sample && onOpenData ? (
-                  <button onClick={onOpenData}>接入数据</button>
-                ) : null}
-              </div>
-            )}
-            <div className="agent-field">
-              <div className="flex min-w-0 items-center gap-2 px-1 pb-1 text-xs text-[var(--text-muted)]">
-                <span className="font-semibold text-[var(--text-primary)]">Pi</span>
-                {piPath ? (
-                  <>
-                    <span title={piPath} className="min-w-0 flex-1 truncate" dir="ltr">
-                      {piPath}
-                    </span>
-                    <button
-                      type="button"
-                      disabled={sending || !!activeStream}
-                      className="shrink-0"
-                      onClick={() => {
-                        setPiChoice(null);
-                        setDismissed(detected ?? '');
-                      }}
-                    >
-                      移除
-                    </button>
-                  </>
-                ) : (
-                  <>
-                    <button
-                      type="button"
-                      disabled={sample || sending || !!activeStream}
-                      onClick={() => void choosePi(false).catch((e) => onToast(String(e)))}
-                    >
-                      添加文件
-                    </button>
-                    <button
-                      type="button"
-                      disabled={sample || sending || !!activeStream}
-                      onClick={() => void choosePi(true).catch((e) => onToast(String(e)))}
-                    >
-                      工作目录
-                    </button>
-                  </>
-                )}
-              </div>
-              <div className="flex flex-wrap items-center gap-2 px-1 pb-1 text-xs text-[var(--text-muted)]">
-                <select
-                  aria-label="定时周期"
-                  value={scheduleInterval}
-                  onChange={(e) => setScheduleInterval(Number(e.target.value))}
-                >
-                  <option value={3600}>每小时</option>
-                  <option value={86400}>每天</option>
-                  <option value={604800}>每周</option>
-                </select>
-                <button
-                  type="button"
-                  disabled={
-                    !draft.trim() || scheduling || sample || model.blocked || !!activeStream
-                  }
-                  onClick={() => void scheduleDraft()}
-                >
-                  将当前问题设为定时任务
-                </button>
-              </div>
-              <textarea
-                aria-label="向管家提问"
-                disabled={loading || sending || !!activeConversation?.archived_at_ms}
-                rows={2}
-                value={draft}
-                onChange={(e) => handleDraftChange(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
-                  if (e.key === 'Enter' && !e.shiftKey) {
-                    e.preventDefault();
-                    if (!activeStream) void handleSend();
-                  } else if (e.key === 'ArrowUp' && draft.trim() === '' && turns.length > 0) {
-                    e.preventDefault();
-                    handleDraftChange(turns[turns.length - 1].user_text);
-                  }
-                }}
-                placeholder={
-                  piPath
-                    ? '描述任务，访问本机资源时将请求确认'
-                    : turns.length
-                      ? '继续追问，或按 ↑ 取回上一条问题'
-                      : '输入问题，Shift + Enter 换行'
-                }
-                className="max-h-40 w-full resize-none bg-transparent px-1 py-1 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
-              />
-
-              <div className="agent-tools">
-                {model.controls}
-                <div>
-                  {activeStream ? (
-                    <Button variant="danger" size="sm" onClick={() => void handleStop()}>
-                      <Square className="h-3.5 w-3.5" />
-                      停止生成
-                    </Button>
-                  ) : (
-                    <Button
-                      variant="primary"
-                      size="sm"
-                      disabled={
-                        !draft.trim() ||
-                        model.blocked ||
-                        sending ||
-                        loading ||
-                        loadFailed ||
-                        sample ||
-                        !!activeConversation?.archived_at_ms
-                      }
-                      onClick={() => void handleSend()}
-                      className="rounded-xl px-4"
-                    >
-                      <Send className="h-3.5 w-3.5" />
-                      发送
-                    </Button>
-                  )}
-                </div>
-              </div>
-            </div>
-            <div className="agent-limit">{model.info}</div>
-          </div>
-        </footer>
+          <footer className="agent-composer">{composerNode}</footer>
+          </>
+        )}
       </section>
+
+      {/* Right-side Artifact Workspace (2C): docked non-modal >=1100px, modal <1100px */}
+      {openArtifact && (
+        <ArtifactWorkspace
+          artifact={openArtifact}
+          modal={!widePreview}
+          checkedIds={
+            activeId ? artifactChecklistState[`${activeId}:${openArtifact.id}`] ?? {} : {}
+          }
+          pendingApproval={Boolean(
+            openArtifact.approvalRequestId &&
+              pendingApprovals[openArtifact.approvalRequestId]
+          )}
+          onToggleCheck={(itemId, defaultChecked) =>
+            handleToggleChecklist(openArtifact.id, itemId, defaultChecked)
+          }
+          onClose={closeArtifactPanel}
+          onQuote={(snippet) => {
+            const next = draft.trim() ? `${draft.trimEnd()}\n${snippet}` : snippet;
+            handleDraftChange(next);
+            if (!widePreview) closeArtifactPanel();
+            requestAnimationFrame(() => composerInputRef.current?.focus());
+          }}
+          onApprove={
+            openArtifact.approvalRequestId &&
+            pendingApprovals[openArtifact.approvalRequestId]
+              ? () =>
+                  void handleResolveApproval(
+                    pendingApprovals[openArtifact.approvalRequestId!],
+                    true
+                  )
+              : undefined
+          }
+          onDeny={
+            openArtifact.approvalRequestId &&
+            pendingApprovals[openArtifact.approvalRequestId]
+              ? () =>
+                  void handleResolveApproval(
+                    pendingApprovals[openArtifact.approvalRequestId!],
+                    false
+                  )
+              : undefined
+          }
+          onCopyNotice={() => onToast('已复制成果全文')}
+        />
+      )}
 
       {/* Right Linked Inspector Drawer: overlay on narrow screens, docked on wide screens */}
       {drawerOpen && (
@@ -2248,6 +3671,90 @@ export function AgentView({
         defaultDir={defaultExportDir}
         onCopied={(r) => onToast(`已整理复制 ${r.copied_count} 个文件到 ${r.target_dir}`)}
       />
+
+      <DialogModal
+        open={fullAccessConfirmOpen}
+        onClose={() => setFullAccessConfirmOpen(false)}
+        title="启用完全访问？"
+        subtitle="仅对当前会话生效；工作空间权限上限与隐私锁始终保留。"
+        maxWidthClass="max-w-md"
+        footer={
+          <>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => setFullAccessConfirmOpen(false)}
+            >
+              取消
+            </Button>
+            <Button
+              variant="primary"
+              size="sm"
+              onClick={() => {
+                setRequestedAccess(turnAccessForTier('full', true));
+                setFullAccessConfirmOpen(false);
+                onToast('当前会话已切换为完全访问（命令执行仍逐次确认）');
+              }}
+            >
+              启用完全访问
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-2 text-xs text-[var(--text-secondary)]">
+          <p>
+            开启后，在已授权目录内新建或修改文件将减少确认次数，便于连续完成多步任务。
+          </p>
+          <p className="text-[var(--text-muted)]">
+            出于安全考虑，本机命令执行、外部 MCP 调用和隐私锁保护仍会逐次请求你的确认；若所选目录受已保存工作空间上限限制，系统将继续按更严格权限执行。
+          </p>
+        </div>
+      </DialogModal>
+
+      <DialogModal
+        open={Boolean(renameTarget)}
+        onClose={() => {
+          if (!renaming) setRenameTarget(null);
+        }}
+        title="重命名管家会话"
+        subtitle="仅修改导航标题，不影响对话与证据记录。"
+        maxWidthClass="max-w-md"
+        footer={
+          <>
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={renaming}
+              onClick={() => setRenameTarget(null)}
+            >
+              取消
+            </Button>
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={renaming || !renameDraft.trim()}
+              onClick={() => void handleConfirmRename()}
+            >
+              {renaming ? '保存中…' : '保存名称'}
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-2">
+          <Input
+            aria-label="会话名称"
+            value={renameDraft}
+            onChange={(e) => setRenameDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && renameDraft.trim() && !renaming) {
+                e.preventDefault();
+                void handleConfirmRename();
+              }
+            }}
+            placeholder="输入新的会话名称"
+          />
+        </div>
+      </DialogModal>
 
       <DialogModal
         open={Boolean(deleteTarget)}

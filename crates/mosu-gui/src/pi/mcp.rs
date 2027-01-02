@@ -172,19 +172,39 @@ async fn request(server: &Server, method: &str, params: Value) -> Result<Value, 
 }
 pub async fn execute(
     app: &AppHandle,
+    conversation_id: Option<&str>,
     call: &LlmToolCall,
     cancel: &mosu_agent::CancellationHandle,
 ) -> Result<Value, String> {
     let state = app.state::<Store>();
     let (server, tool) = state.find(&call.name)?;
-    super::confirm(
-        app,
-        format!(
-            "调用 MCP 工具？\n{} / {}\n参数将发送给该本机服务。\n{}",
-            server.name, tool, call.arguments
-        ),
-    )
-    .await?;
+    if let Some(conv_id) = conversation_id {
+        super::approval::request_in_app(
+            app,
+            conv_id,
+            super::approval::ApprovalDraft {
+                kind: super::approval::ApprovalKind::Mcp,
+                title: format!("调用外部工具「{} / {tool}」", server.name),
+                summary: "参数将发送给该本机 MCP 服务。".into(),
+                path: Some(server.executable.display().to_string()),
+                old_text: None,
+                new_text: Some(serde_json::to_string_pretty(&call.arguments).unwrap_or_default()),
+                command: None,
+                risk: "high".into(),
+            },
+            Some(cancel),
+        )
+        .await?;
+    } else {
+        super::confirm(
+            app,
+            format!(
+                "调用 MCP 工具？\n{} / {}\n参数将发送给该本机服务。\n{}",
+                server.name, tool, call.arguments
+            ),
+        )
+        .await?;
+    }
     if cancel.is_cancelled()
         || app.state::<AppRuntimeState>().is_media_blocked()
         || !state.contains(&server)

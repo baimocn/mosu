@@ -471,6 +471,39 @@ export interface Conversation {
   created_at_ms: number;
   updated_at_ms: number;
   archived_at_ms?: number | null;
+  pinned_at_ms?: number | null;
+}
+
+export type PiApprovalKind = 'grant' | 'write' | 'edit' | 'shell' | 'mcp' | 'personal';
+
+export interface PiApprovalRequest {
+  request_id: string;
+  conversation_id: string;
+  kind: PiApprovalKind;
+  title: string;
+  summary: string;
+  path?: string | null;
+  old_text?: string | null;
+  new_text?: string | null;
+  command?: string | null;
+  risk: 'low' | 'medium' | 'high' | string;
+  created_at_ms: number;
+}
+
+export type PiApprovalEvent =
+  | { status: 'pending'; request: PiApprovalRequest }
+  | { status: 'resolved'; request_id: string; conversation_id: string; approved: boolean };
+
+export interface PiArtifactEvent {
+  id: string;
+  conversation_id: string;
+  path: string;
+  title: string;
+  kind: string;
+  status: string;
+  old_text?: string | null;
+  content: string;
+  updated_at_ms: number;
 }
 
 export interface Turn {

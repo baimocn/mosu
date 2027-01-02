@@ -39,6 +39,7 @@ pub fn run() {
         .manage(pi::schedule::Scheduler::open(
             mosu_desktop_core::backend::mosu_home().join("pi-schedules.json"),
         ))
+        .manage(pi::approval::ApprovalBroker::new())
         .manage(runtime_state)
         .manage(live_sync)
         .register_asynchronous_uri_scheme_protocol("mosu-media", media_protocol::handle_request)
@@ -115,6 +116,7 @@ pub fn run() {
             commands::suggest_replies,
             commands::open_media_external,
             commands::open_external_url,
+            commands::inspect_dropped_path,
             commands::execute_readonly_sql,
             commands::list_agent_conversations,
             commands::create_agent_conversation,
@@ -123,10 +125,12 @@ pub fn run() {
             commands::update_agent_scope,
             commands::rename_agent_conversation,
             commands::set_agent_conversation_archived,
+            commands::set_agent_conversation_pinned,
             commands::delete_agent_conversation,
             commands::send_agent_turn,
             commands::retry_agent_turn,
             commands::stop_agent_turn,
+            pi::approval::resolve_pi_approval,
             commands::load_agent_run_record,
             commands::list_agent_legacy_runs,
             commands::export_agent_run_markdown,

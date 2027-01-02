@@ -1,4 +1,8 @@
-use super::{Reply, confirm};
+use super::{
+    Reply,
+    approval::{self, ApprovalDraft, ApprovalKind},
+    confirm,
+};
 use mosu_agent::{CancellationHandle, LlmToolCall, ToolDefinition};
 use serde_json::{Value, json};
 use std::{
@@ -113,13 +117,16 @@ fn excerpt(text: &str, keyword: Option<&str>, args: &Value) -> Value {
     }
     json!({"lines":lines,"next_start":next,"total_lines":text.lines().count()})
 }
+#[allow(clippy::too_many_arguments)]
 pub async fn execute(
     app: &AppHandle,
+    conversation_id: Option<&str>,
     root: &Path,
     call: &LlmToolCall,
     cancel: &CancellationHandle,
     auto_edit: bool,
     valid: &(dyn Fn() -> bool + Sync),
+    allowed: &(dyn Fn(&Path) -> bool + Sync),
 ) -> Reply {
     let a = &call.arguments;
     let arg = |k: &str| a[k].as_str().ok_or_else(|| format!("缺少 {k}"));
@@ -132,7 +139,26 @@ pub async fn execute(
         if command.chars().count() > 1500 || command.chars().any(char::is_control) {
             return Err("命令过长或含控制字符".into());
         }
-        confirm(app,format!("以当前系统用户运行，命令可访问工作目录外的资源和网络，输出会发送给模型。\n工作目录 {}\n\n{}",root.display(),command)).await?;
+        if let Some(conv_id) = conversation_id {
+            approval::request_in_app(
+                app,
+                conv_id,
+                ApprovalDraft {
+                    kind: ApprovalKind::Shell,
+                    title: "执行本机命令".into(),
+                    summary: "以当前系统用户运行，命令可访问工作目录外资源和网络，输出会发送给模型。".into(),
+                    path: Some(root.display().to_string()),
+                    old_text: None,
+                    new_text: None,
+                    command: Some(command.to_string()),
+                    risk: "high".into(),
+                },
+                Some(cancel),
+            )
+            .await?;
+        } else {
+            confirm(app,format!("以当前系统用户运行，命令可访问工作目录外的资源和网络，输出会发送给模型。\n工作目录 {}\n\n{}",root.display(),command)).await?;
+        }
         if cancel.is_cancelled() || !valid() {
             return Err("已取消".into());
         }
@@ -146,6 +172,9 @@ pub async fn execute(
         return Err("授权已变更".into());
     }
     let path = resolve(root, arg("path")?, mode == "write")?;
+    if !allowed(&path) {
+        return Err("目标位于权限更严格的工作空间".into());
+    }
     if mode == "ls" {
         let mut entries = fs::read_dir(path)
             .map_err(|_| "无法读取目录")?
@@ -164,13 +193,50 @@ pub async fn execute(
             return Err("请分步创建较短文件".into());
         }
         if !auto_edit {
-            confirm(app, format!("新建文件 {}\n\n{}", path.display(), content)).await?;
+            if let Some(conv_id) = conversation_id {
+                let line_count = content.lines().count().max(1);
+                approval::request_in_app(
+                    app,
+                    conv_id,
+                    ApprovalDraft {
+                        kind: ApprovalKind::Write,
+                        title: format!(
+                            "创建文件「{}」",
+                            path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()
+                        ),
+                        summary: format!("新建文件，共 {line_count} 行（{} 字节）", content.len()),
+                        path: Some(path.display().to_string()),
+                        old_text: None,
+                        new_text: Some(content.to_string()),
+                        command: None,
+                        risk: "medium".into(),
+                    },
+                    Some(cancel),
+                )
+                .await?;
+            } else {
+                confirm(app, format!("新建文件 {}\n\n{}", path.display(), content)).await?;
+            }
         }
-        if cancel.is_cancelled() || !valid() || resolve(root, arg("path")?, true)? != path {
+        if cancel.is_cancelled()
+            || !valid()
+            || !allowed(&path)
+            || resolve(root, arg("path")?, true)? != path
+        {
             return Err("已取消或路径改变".into());
         }
         let mut file = fs::File::create_new(&path).map_err(|_| "无法新建或文件已存在")?;
         file.write_all(content.as_bytes()).map_err(|_| "写入失败")?;
+        if let Some(conv_id) = conversation_id {
+            approval::emit_artifact(
+                app,
+                conv_id,
+                &path.display().to_string(),
+                "write",
+                None,
+                content.to_string(),
+            );
+        }
         return Ok(json!({"created":true,"bytes":content.len()}));
     }
     let text = read_text(&path)?;
@@ -186,22 +252,48 @@ pub async fn execute(
                 return Err("需要唯一且较短的替换片段".into());
             }
             if !auto_edit {
-                confirm(
-                    app,
-                    format!("修改 {}\n\n原文\n{old}\n\n替换为\n{new}", path.display()),
-                )
-                .await?;
+                if let Some(conv_id) = conversation_id {
+                    let removed = old.lines().count();
+                    let added = new.lines().count();
+                    approval::request_in_app(
+                        app,
+                        conv_id,
+                        ApprovalDraft {
+                            kind: ApprovalKind::Edit,
+                            title: format!(
+                                "更新文件「{}」",
+                                path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()
+                            ),
+                            summary: format!("替换 1 处唯一片段（-{removed} / +{added} 行）"),
+                            path: Some(path.display().to_string()),
+                            old_text: Some(old.to_string()),
+                            new_text: Some(new.to_string()),
+                            command: None,
+                            risk: "medium".into(),
+                        },
+                        Some(cancel),
+                    )
+                    .await?;
+                } else {
+                    confirm(
+                        app,
+                        format!("修改 {}\n\n原文\n{old}\n\n替换为\n{new}", path.display()),
+                    )
+                    .await?;
+                }
             }
             if cancel.is_cancelled()
                 || !valid()
+                || !allowed(&path)
                 || resolve(root, arg("path")?, false)? != path
                 || read_text(&path)? != text
             {
                 return Err("已取消或文件发生变化".into());
             }
+            let updated_text = text.replacen(old, new, 1);
             let mut tmp = tempfile::NamedTempFile::new_in(path.parent().ok_or("目录不可用")?)
                 .map_err(|e| e.to_string())?;
-            tmp.write_all(text.replacen(old, new, 1).as_bytes())
+            tmp.write_all(updated_text.as_bytes())
                 .map_err(|e| e.to_string())?;
             tmp.as_file()
                 .set_permissions(
@@ -210,7 +302,18 @@ pub async fn execute(
                         .permissions(),
                 )
                 .map_err(|e| e.to_string())?;
-            tmp.persist(path).map_err(|e| e.to_string())?;
+            tmp.persist(&path).map_err(|e| e.to_string())?;
+            if let Some(conv_id) = conversation_id {
+                let preview: String = updated_text.chars().take(24_000).collect();
+                approval::emit_artifact(
+                    app,
+                    conv_id,
+                    &path.display().to_string(),
+                    "edit",
+                    Some(old.to_string()),
+                    preview,
+                );
+            }
             Ok(json!({"replacements":1}))
         }
         _ => Err("不支持的工具".into()),
