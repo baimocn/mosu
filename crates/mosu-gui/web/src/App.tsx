@@ -1,5 +1,6 @@
 import { useDiaryWorkspace } from '@/lib/useDiaryWorkspace';
 import { useMindLoopProbe, type MindLoopSubTab } from '@/lib/mindloop';
+import { AbsorbDialog } from '@/views/mindloop/AbsorbDialog';
 import { ModelRoutes } from '@/components/ModelRoutes';
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import { motion } from 'motion/react';
@@ -183,6 +184,12 @@ export function App() {
   const [companionSub, setCompanionSub] = useState<'sandbox' | 'channels' | 'reminders'>('sandbox');
   const [dataSub, setDataSub] = useState<'sync' | 'attachments' | 'export' | 'mcp'>('sync');
   const [outerSub, setOuterSub] = useState<MindLoopSubTab>('today');
+  const [absorbDraft, setAbsorbDraft] = useState<{
+    sourceKey: string;
+    sourceKind: 'diary_draft' | 'memory_candidate' | 'chat_excerpt';
+    title: string;
+    content: string;
+  } | null>(null);
   const mindloop = useMindLoopProbe();
   useEffect(() => {
     if (activeTab === 'outer' && !mindloop.checking && !mindloop.status.online) {
@@ -241,6 +248,22 @@ export function App() {
   const showToast = useCallback((msg: string) => {
     setToast(msg);
   }, []);
+
+  const handleAbsorbMessage = useCallback(
+    (msg: ChatMessage) => {
+      if (!msg.content?.trim()) {
+        showToast('该消息无文本正文可沉淀');
+        return;
+      }
+      setAbsorbDraft({
+        sourceKey: `chat_excerpt:${msg.source}:${msg.session_id}:${msg.id}`,
+        sourceKind: 'chat_excerpt',
+        title: `聊天摘录 · ${msg.sender_name || msg.source}`,
+        content: msg.content,
+      });
+    },
+    [showToast]
+  );
 
   useEffect(() => {
     if (!toast) return;
@@ -625,10 +648,21 @@ export function App() {
             }}
             onAskAgentAboutSession={handleAskAgentAboutSession}
             onClipMessage={handleClipMessage}
+            onAbsorbMessage={mindloop.status.online ? handleAbsorbMessage : undefined}
             onOpenLightbox={(url, title, meta) => setLightbox({ url, title, meta })}
             onToast={showToast}
           />
         </ModelRoutes>
+        <AbsorbDialog
+          open={Boolean(absorbDraft)}
+          sourceKey={absorbDraft?.sourceKey ?? ''}
+          sourceKind={absorbDraft?.sourceKind ?? 'chat_excerpt'}
+          initialTitle={absorbDraft?.title ?? ''}
+          initialContent={absorbDraft?.content ?? ''}
+          onClose={() => setAbsorbDraft(null)}
+          onAbsorbed={() => setAbsorbDraft(null)}
+          onToast={showToast}
+        />
         <SearchModal
           open={searchOpen}
           onClose={() => setSearchOpen(false)}
@@ -1096,7 +1130,12 @@ export function App() {
                 <HomeView
                   snapshot={boot.snapshot}
                   ui={ui}
+                  mindloopOnline={mindloop.status.online}
                   onNavigate={handleNavigate}
+                  onOpenOuter={(sub) => {
+                    if (sub) setOuterSub(sub);
+                    setActiveTab('outer');
+                  }}
                   onOpenSearch={() => {
                     setSearchInitSession(null);
                     setSearchOpen(true);
@@ -1126,6 +1165,7 @@ export function App() {
                   }}
                   onAskAgentAboutSession={handleAskAgentAboutSession}
                   onClipMessage={handleClipMessage}
+                  onAbsorbMessage={mindloop.status.online ? handleAbsorbMessage : undefined}
                   onOpenLightbox={(url, title, meta) => setLightbox({ url, title, meta })}
                   onDetachChat={(src, sid, mid) =>
                     void api.openDetachedWindow({
@@ -1209,6 +1249,7 @@ export function App() {
                     onOpenLightbox={(url, title, meta) =>
                       setLightbox({ url, title: title ?? 'PPT 预览', meta: meta ?? '' })
                     }
+                    onAbsorbToMindLoop={mindloop.status.online ? setAbsorbDraft : undefined}
                     onAskAgentForDay={(date) => {
                       setActiveTab('agent');
                       setAgentSeed({
@@ -1338,6 +1379,17 @@ export function App() {
         demoMode={ui.demo_mode}
         initialSession={searchInitSession}
         onJumpToMessage={handleJumpToMessage}
+      />
+
+      <AbsorbDialog
+        open={Boolean(absorbDraft)}
+        sourceKey={absorbDraft?.sourceKey ?? ''}
+        sourceKind={absorbDraft?.sourceKind ?? 'chat_excerpt'}
+        initialTitle={absorbDraft?.title ?? ''}
+        initialContent={absorbDraft?.content ?? ''}
+        onClose={() => setAbsorbDraft(null)}
+        onAbsorbed={() => setAbsorbDraft(null)}
+        onToast={showToast}
       />
 
       <MediaLightbox

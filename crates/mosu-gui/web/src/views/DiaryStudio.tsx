@@ -13,10 +13,11 @@ interface StudioProps {
   onChange: () => void;
   onInsert: (text: string) => void;
   onJump: (source: SourceKind, session: string, id: string) => void;
+  onAbsorbDraft?: (draftId: number, date: string, text: string) => void;
   onToast: (msg: string) => void;
 }
 
-export function DiaryStudio({ date, onInsert, onJump, onToast, onChange }: StudioProps) {
+export function DiaryStudio({ date, onInsert, onJump, onAbsorbDraft, onToast, onChange }: StudioProps) {
   const [items, setItems] = useState<[number, DiaryDraft][]>([]);
   const [selected, select] = useState<number>();
   const [confirm, setConfirm] = useState<number>();
@@ -242,6 +243,17 @@ export function DiaryStudio({ date, onInsert, onJump, onToast, onChange }: Studi
             >
               追加到编辑区
             </Button>
+            {onAbsorbDraft && id !== undefined && (
+              <Button
+                variant="secondary"
+                size="xs"
+                onClick={() =>
+                  onAbsorbDraft(id, date, draft.paragraphs.map((p) => p.text).join('\n\n'))
+                }
+              >
+                吸收进 Mind Core
+              </Button>
+            )}
             <Button
               variant="ghost"
               size="xs"

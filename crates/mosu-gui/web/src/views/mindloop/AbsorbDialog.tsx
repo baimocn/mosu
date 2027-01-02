@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { Lock } from 'lucide-react';
 import { Button, DialogModal, Input, Textarea } from '@/components/ui';
 import { mindloopApi } from '@/lib/mindloop';
 
@@ -24,20 +25,20 @@ export function AbsorbDialog({
   const [targetKind, setTargetKind] = useState<'reflection' | 'belief' | 'todo' | 'gap'>('reflection');
   const [domain, setDomain] = useState<'behavior' | 'career' | 'social' | 'intimacy'>('behavior');
   const [title, setTitle] = useState(initialTitle);
-  const [content, setContent] = useState(initialContent);
+  const [note, setNote] = useState('');
   const [beliefKey, setBeliefKey] = useState('');
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
     if (open) {
       setTitle(initialTitle);
-      setContent(initialContent);
+      setNote('');
       setBeliefKey('');
     }
   }, [open, initialTitle, initialContent]);
 
   async function handleConfirm() {
-    if (!content.trim()) return;
+    if (!initialContent.trim()) return;
     setBusy(true);
     try {
       const res = await mindloopApi.absorb({
@@ -46,10 +47,12 @@ export function AbsorbDialog({
         target_kind: targetKind,
         domain,
         title: title.trim(),
-        content: content.trim(),
+        // Preserve original text verbatim so raw_sources never suffers lossy edits.
+        content: initialContent,
         belief_key: beliefKey.trim(),
+        evidence: note.trim(),
       });
-      onToast(res.already_imported ? '该条记录此前已吸收过' : '已单向沉淀到外脑');
+      onToast(res.already_imported ? '该条记录此前已吸收过' : '原文已原样封存并单向沉淀到外脑');
       onAbsorbed();
     } catch (e) {
       onToast(`吸收失败：${String(e)}`);
@@ -63,14 +66,14 @@ export function AbsorbDialog({
       open={open}
       onClose={onClose}
       title="沉淀到数字孪生外脑"
-      subtitle="单向写入 MindLoop 私有域 / 待办库，绝不修改墨溯原始数据库。"
+      subtitle="原文将被一字不改封存进 raw_sources（单向写入 MindLoop 私有域，绝不修改墨溯源库）。"
       footer={
         <>
           <Button variant="ghost" size="sm" onClick={onClose}>
             取消
           </Button>
-          <Button variant="primary" size="sm" disabled={busy || !content.trim()} onClick={() => void handleConfirm()}>
-            确认沉淀
+          <Button variant="primary" size="sm" disabled={busy || !initialContent.trim()} onClick={() => void handleConfirm()}>
+            原样封存并沉淀
           </Button>
         </>
       }
@@ -132,7 +135,23 @@ export function AbsorbDialog({
         {targetKind === 'belief' && (
           <Input value={beliefKey} onChange={(e) => setBeliefKey(e.target.value)} placeholder="认知键名（如：verify_before_build）" />
         )}
-        <Textarea rows={4} value={content} onChange={(e) => setContent(e.target.value)} />
+
+        <div className="rounded-lg border border-[var(--divider-subtle)] bg-[var(--bg-input)] p-3">
+          <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-medium text-[var(--text-muted)]">
+            <Lock className="h-3 w-3" />
+            原文锁定（只读 · 不改写不截断）
+          </div>
+          <pre className="max-h-36 overflow-y-auto whitespace-pre-wrap break-words text-xs leading-relaxed text-[var(--text-primary)] font-sans">
+            {initialContent}
+          </pre>
+        </div>
+
+        <Textarea
+          rows={2}
+          value={note}
+          onChange={(e) => setNote(e.target.value)}
+          placeholder="补充说明 / 为什么重要（可选，不会覆盖上方原文）…"
+        />
       </div>
     </DialogModal>
   );

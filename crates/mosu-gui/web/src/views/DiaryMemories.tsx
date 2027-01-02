@@ -34,10 +34,12 @@ export function DiaryMemories({
   date,
   events,
   onJump,
+  onAbsorbMemory,
 }: {
   date: string;
   events: DiaryEvent[];
   onJump: (source: SourceKind, session: string, id: string) => void;
+  onAbsorbMemory?: (memoryId: number, date: string, text: string, category: string) => void;
 }) {
   const [items, setItems] = useState<[number, DiaryMemory][]>([]);
   const [edit, setEdit] = useState<DiaryMemory>();
@@ -159,6 +161,15 @@ export function DiaryMemories({
                 <Button variant="ghost" size="xs" onClick={() => setEdit(m)}>
                   更正
                 </Button>
+                {onAbsorbMemory && (
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    onClick={() => onAbsorbMemory(id, m.date, m.text, m.category)}
+                  >
+                    吸收进 Mind Core
+                  </Button>
+                )}
                 <Button
                   variant="ghost"
                   size="xs"

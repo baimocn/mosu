@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   ArrowRight,
@@ -9,6 +9,7 @@ import {
   Clock,
   HeartHandshake,
   MessageSquare,
+  Orbit,
   RefreshCw,
   Search,
   Shield,
@@ -22,6 +23,7 @@ import type {
   SourceFreshness,
   SourceKind,
 } from '@/types/mosu';
+import { mindloopApi, type MindLoopSubTab, type MindLoopSummary, type MosuTelemetryAlert } from '@/lib/mindloop';
 import { formatCount, formatDateTime, formatShortTime } from '@/lib/format';
 import { maskContent, maskName } from '@/lib/demo';
 import { ContactAvatar } from '@/components/ContactAvatar';
@@ -30,7 +32,9 @@ import { Button, PillBadge, RollingMetric, SourceBadge } from '@/components/ui';
 export function HomeView({
   snapshot,
   ui,
+  mindloopOnline = false,
   onNavigate,
+  onOpenOuter,
   onOpenSearch,
   onOpenSession,
   onJumpToMessage,
@@ -39,7 +43,9 @@ export function HomeView({
 }: {
   snapshot: LoadedSnapshot;
   ui: GlobalUiState;
+  mindloopOnline?: boolean;
   onNavigate: (tab: PrimaryWorkspace, sub?: string) => void;
+  onOpenOuter?: (sub?: MindLoopSubTab) => void;
   onOpenSearch: () => void;
   onOpenSession: (source: SourceKind, sessionId: string) => void;
   onJumpToMessage: (source: SourceKind, sessionId: string, messageId: string) => void;
@@ -48,6 +54,48 @@ export function HomeView({
 }) {
   const [memoryIdx, setMemoryIdx] = useState(0);
   const [sessionFilter, setSessionFilter] = useState<'all' | SourceKind>('all');
+  const [pulse, setPulse] = useState<{
+    todos: number;
+    botsLabel: string;
+    privacyOk: boolean;
+    alerts: MosuTelemetryAlert[];
+  } | null>(null);
+
+  useEffect(() => {
+    if (!mindloopOnline) {
+      setPulse(null);
+      return;
+    }
+    let alive = true;
+    Promise.all([
+      mindloopApi.getSummary(),
+      mindloopApi.getTelemetry(14).catch(() => null),
+    ])
+      .then(([sum, tel]: [MindLoopSummary, { alerts?: MosuTelemetryAlert[] } | null]) => {
+        if (!alive) return;
+        const activeBots =
+          sum.switches.global_stopped
+            ? '急停中'
+            : [
+                !sum.switches.xianyu_stopped ? '闲鱼' : '',
+                !sum.switches.qq_stopped ? 'QQ' : '',
+              ]
+                .filter(Boolean)
+                .join('+') || '均暂停';
+        setPulse({
+          todos: sum.todos?.length ?? 0,
+          botsLabel: activeBots,
+          privacyOk: Boolean(sum.privacy_audit?.ok),
+          alerts: tel?.alerts ?? [],
+        });
+      })
+      .catch(() => {
+        if (alive) setPulse(null);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [mindloopOnline]);
 
   const textMemories = useMemo(
     () => snapshot.all_messages.filter((m) => m.kind === 'text' && m.content.trim().length >= 6),
@@ -363,6 +411,38 @@ export function HomeView({
                 {ui.demo_mode ? '已脱敏' : '开启脱敏'}
               </Button>
             </div>
+
+            {mindloopOnline && (
+              <button
+                type="button"
+                onClick={() => (onOpenOuter ? onOpenOuter('today') : onNavigate('outer', 'today'))}
+                className="flex w-full items-center justify-between gap-3 rounded-2xl border border-[var(--accent-primary)]/30 bg-[var(--bg-card)] px-4 py-3 text-left transition-colors hover:border-[var(--accent-primary)]/60 hover:bg-[var(--surface-selected)]/40 cursor-pointer"
+              >
+                <div className="flex min-w-0 items-center gap-2.5">
+                  <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[var(--surface-selected)] text-[var(--accent-primary)]">
+                    <Orbit className="h-4 w-4" />
+                  </span>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 text-xs font-semibold text-[var(--text-primary)]">
+                      <span>外脑脉搏</span>
+                      {pulse && (
+                        <PillBadge tone={pulse.privacyOk ? 'ok' : 'err'}>
+                          {pulse.privacyOk ? '已隔离' : '待核查'}
+                        </PillBadge>
+                      )}
+                    </div>
+                    <div className="mt-0.5 truncate text-[11px] text-[var(--text-muted)] tabular-nums-strict">
+                      {pulse
+                        ? `待办 ${pulse.todos} · 接单 Bot ${pulse.botsLabel}${
+                            pulse.alerts.length ? ` · 提醒 ${pulse.alerts[0].title}` : ''
+                          }`
+                        : '点击进入外脑工作区'}
+                    </div>
+                  </div>
+                </div>
+                <ArrowRight className="h-4 w-4 shrink-0 text-[var(--text-muted)]" />
+              </button>
+            )}
           </aside>
         </div>
       </div>

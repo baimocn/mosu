@@ -66,6 +66,7 @@ export function InsightsView({
   onJumpToMessage,
   onAskAgentForDay,
   onOpenLightbox,
+  onAbsorbToMindLoop,
   onToast,
 }: {
   diaryWorkspace: DiaryWorkspace;
@@ -81,6 +82,12 @@ export function InsightsView({
   onJumpToMessage: (source: SourceKind, sessionId: string, messageId: string) => void;
   onAskAgentForDay: (date: string) => void;
   onOpenLightbox?: (url: string, title: string, meta: string) => void;
+  onAbsorbToMindLoop?: (payload: {
+    sourceKey: string;
+    sourceKind: 'diary_draft' | 'memory_candidate' | 'chat_excerpt';
+    title: string;
+    content: string;
+  }) => void;
   onToast: (msg: string) => void;
 }) {
   const [subTab, setSubTab] = useState<'analytics' | 'duo' | 'moments' | 'diary'>(initialSubTab);
@@ -141,6 +148,7 @@ export function InsightsView({
             onNotebookUpdated={onNotebookUpdated}
             onJumpToMessage={onJumpToMessage}
             onAskAgentForDay={onAskAgentForDay}
+            onAbsorbToMindLoop={onAbsorbToMindLoop}
             onToast={onToast}
           />
         )}
@@ -784,6 +792,7 @@ function DiarySubView({
   onNotebookUpdated,
   onJumpToMessage,
   onAskAgentForDay,
+  onAbsorbToMindLoop,
   onToast,
 }: {
   workspace: DiaryWorkspace;
@@ -792,6 +801,12 @@ function DiarySubView({
   onNotebookUpdated: (nb: NotebookLoadResult) => void;
   onJumpToMessage: (source: SourceKind, sessionId: string, messageId: string) => void;
   onAskAgentForDay: (date: string) => void;
+  onAbsorbToMindLoop?: (payload: {
+    sourceKey: string;
+    sourceKind: 'diary_draft' | 'memory_candidate' | 'chat_excerpt';
+    title: string;
+    content: string;
+  }) => void;
   onToast: (msg: string) => void;
 }) {
   const { selectedDate, setSelectedDate, edits, setEdits } = workspace;
@@ -1058,6 +1073,17 @@ function DiarySubView({
                 key={selectedDate}
                 date={selectedDate}
                 onJump={onJumpToMessage}
+                onAbsorbDraft={
+                  onAbsorbToMindLoop
+                    ? (draftId, draftDate, text) =>
+                        onAbsorbToMindLoop({
+                          sourceKey: `diary_draft:${draftId}`,
+                          sourceKind: 'diary_draft',
+                          title: `日记草稿 · ${draftDate}`,
+                          content: text,
+                        })
+                    : undefined
+                }
                 onToast={onToast}
                 onInsert={(text) => {
                   setBody((prev) => (prev.trim() ? prev + '\n\n' + text : text));
@@ -1091,6 +1117,17 @@ function DiarySubView({
                 date={selectedDate}
                 events={day?.events ?? []}
                 onJump={onJumpToMessage}
+                onAbsorbMemory={
+                  onAbsorbToMindLoop
+                    ? (memoryId, memDate, text, category) =>
+                        onAbsorbToMindLoop({
+                          sourceKey: `memory_candidate:${memoryId}`,
+                          sourceKind: 'memory_candidate',
+                          title: `记忆 · ${category} · ${memDate}`,
+                          content: text,
+                        })
+                    : undefined
+                }
               />
             )}
             {!demoMode && (

@@ -1,14 +1,32 @@
 import * as echarts from 'echarts';
 import { useEffect, useRef, useState } from 'react';
-import { Brain, Inbox, Moon, ShieldCheck } from 'lucide-react';
-import { Button, Card, Input, PillBadge, SubTabs, Textarea } from '@/components/ui';
+import { Brain, FileText, Inbox, MessageSquareWarning, Moon, ShieldCheck } from 'lucide-react';
+import { Button, Card, DialogModal, Input, PillBadge, SubTabs, Textarea } from '@/components/ui';
 import {
   mindloopApi,
   type MindLoopMindPayload,
   type MosuInboxItem,
   type MosuTelemetryResponse,
+  type RawSourceDetail,
+  type RawSourceMeta,
+  type SourceCitation,
 } from '@/lib/mindloop';
 import { AbsorbDialog } from '@/views/mindloop/AbsorbDialog';
+
+const SOURCE_KIND_LABELS: Record<string, string> = {
+  self_narrative: '自述原文',
+  uploaded_doc: '上传文档',
+  chat_transcript: '对话原文',
+  reflection: '碎碎念',
+  user_correction: '本人纠偏',
+  diary_draft: '墨溯日记',
+  memory_candidate: '记忆候选',
+  chat_excerpt: '聊天摘录',
+  external_note: '外部笔记',
+};
+
+const WINDOW_THRESHOLD = 24000;
+const WINDOW_PAD = 2400;
 
 export function MindCoreTab({
   theme,
@@ -30,6 +48,26 @@ export function MindCoreTab({
   const [sliceNote, setSliceNote] = useState('');
   const [busy, setBusy] = useState(false);
 
+  const [sourceQuery, setSourceQuery] = useState('');
+  const [sources, setSources] = useState<RawSourceMeta[]>([]);
+  const [activeSource, setActiveSource] = useState<RawSourceDetail | null>(null);
+  const [sourceRange, setSourceRange] = useState<{ start: number | null; end: number | null }>({ start: null, end: null });
+  const [sourceShowAll, setSourceShowAll] = useState(false);
+  const [sourceFind, setSourceFind] = useState('');
+  const [showAddSource, setShowAddSource] = useState(false);
+  const [newSourceTitle, setNewSourceTitle] = useState('');
+  const [newSourceKind, setNewSourceKind] = useState('self_narrative');
+  const [newSourceOrigin, setNewSourceOrigin] = useState('');
+  const [newSourceText, setNewSourceText] = useState('');
+
+  const [deltaTarget, setDeltaTarget] = useState<{
+    target_table: string;
+    target_key: string;
+    topic: string;
+    ai_view: string;
+  } | null>(null);
+  const [deltaText, setDeltaText] = useState('');
+
   const chartRef = useRef<HTMLDivElement | null>(null);
 
   async function loadAll(nextDomain = domain, nextHistory = showHistory) {
@@ -42,6 +80,7 @@ export function MindCoreTab({
       setPayload(m);
       setTelemetry(t);
       setInbox(ib.items ?? []);
+      setSources(m.snapshot.raw_sources ?? []);
     } catch (e) {
       onToast(`加载 Mind Core 失败：${String(e)}`);
     }
@@ -152,7 +191,152 @@ export function MindCoreTab({
     }
   }
 
+  async function openSource(sourceId: string, start: number | null = null, end: number | null = null) {
+    try {
+      const res = await mindloopApi.getSource(sourceId);
+      setActiveSource(res.source);
+      setSourceRange({ start, end });
+      setSourceShowAll(res.source.raw_text.length <= WINDOW_THRESHOLD);
+      setSourceFind('');
+    } catch (e) {
+      onToast(`打开原文失败：${String(e)}`);
+    }
+  }
+
+  async function handleSearchSources() {
+    try {
+      const res = await mindloopApi.listSources(sourceQuery.trim(), 'all', 50);
+      setSources(res.items ?? []);
+    } catch (e) {
+      onToast(`检索原文失败：${String(e)}`);
+    }
+  }
+
+  async function handleArchiveSource() {
+    if (!newSourceText.trim()) return;
+    setBusy(true);
+    try {
+      const res = await mindloopApi.archiveSource({
+        title: newSourceTitle.trim() || undefined,
+        source_kind: newSourceKind,
+        origin_ref: newSourceOrigin.trim() || 'mosu:manual',
+        raw_text: newSourceText,
+      });
+      setNewSourceTitle('');
+      setNewSourceOrigin('');
+      setNewSourceText('');
+      setShowAddSource(false);
+      onToast(res.already_existed ? '相同原文此前已封存（SHA-256 幂等去重）' : `已原样封存（SHA:${res.source.sha256.slice(0, 8)}）`);
+      await loadAll();
+    } catch (e) {
+      onToast(`封存失败：${String(e)}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleSubmitDelta() {
+    if (!deltaTarget || !deltaText.trim()) return;
+    setBusy(true);
+    try {
+      await mindloopApi.submitDelta({
+        ...deltaTarget,
+        user_correction: deltaText,
+      });
+      setDeltaTarget(null);
+      setDeltaText('');
+      onToast('已原样封存纠偏并写入 self_deltas');
+      await loadAll();
+    } catch (e) {
+      onToast(`提交纠偏失败：${String(e)}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function renderCiteBar(table: string, key: string, topic: string, aiView: string) {
+    const cites: SourceCitation[] = payload?.snapshot.citations?.[`${table}:${key}`] ?? [];
+    return (
+      <div className="mt-2 flex flex-wrap items-center gap-1.5 border-t border-dashed border-[var(--divider-subtle)] pt-2">
+        {cites.map((c) =>
+          c.source_id ? (
+            <button
+              key={c.id}
+              type="button"
+              onClick={() => void openSource(c.source_id!, c.char_start, c.char_end)}
+              className={`rounded border px-2 py-0.5 text-[11px] tabular-nums-strict cursor-pointer ${
+                c.provenance === 'user_verbatim'
+                  ? 'border-[var(--accent-primary)]/40 bg-[var(--bg-card)] text-[var(--accent-primary)] hover:bg-[var(--surface-selected)]'
+                  : 'border-[var(--accent-seal)]/40 bg-[var(--bg-card)] text-[var(--accent-seal)]'
+              }`}
+            >
+              {c.provenance === 'user_verbatim' ? '原话锚点' : '推断待核'}
+              {c.char_start !== null && c.char_end !== null ? ` [${c.char_start}:${c.char_end}]` : ''}
+            </button>
+          ) : (
+            <PillBadge key={c.id} tone="warn">
+              {c.note || 'AI 推断，待核实'}
+            </PillBadge>
+          )
+        )}
+        <button
+          type="button"
+          onClick={() => {
+            setDeltaTarget({ target_table: table, target_key: key, topic, ai_view: aiView });
+            setDeltaText('');
+          }}
+          className="rounded border border-[var(--divider)] bg-[var(--bg-card)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+        >
+          不对，我是这样的
+        </button>
+      </div>
+    );
+  }
+
+  function renderSourceBody() {
+    if (!activeSource) return null;
+    const raw = activeSource.raw_text;
+    const { start, end } = sourceRange;
+    const hasRange = start !== null && end !== null && end > start;
+    let sliceStart = 0;
+    let sliceEnd = raw.length;
+    if (!sourceShowAll && raw.length > WINDOW_THRESHOLD) {
+      if (hasRange) {
+        sliceStart = Math.max(0, start - WINDOW_PAD);
+        sliceEnd = Math.min(raw.length, end + WINDOW_PAD);
+      } else {
+        sliceEnd = WINDOW_THRESHOLD;
+      }
+    }
+    return (
+      <pre className="max-h-[55vh] overflow-y-auto whitespace-pre-wrap break-words rounded-lg border border-[var(--divider-subtle)] bg-[var(--bg-input)] p-4 text-xs leading-relaxed text-[var(--text-primary)] font-sans">
+        {sliceStart > 0 && (
+          <span className="text-[var(--text-muted)]">
+            {`…（已定位到第 ${sliceStart.toLocaleString()} 字附近）…\n\n`}
+          </span>
+        )}
+        {hasRange && start >= sliceStart && end <= sliceEnd ? (
+          <>
+            {raw.slice(sliceStart, start)}
+            <mark className="rounded bg-[var(--accent-seal)]/20 px-0.5 text-[var(--text-primary)] underline decoration-[var(--accent-seal)]">
+              {raw.slice(start, end)}
+            </mark>
+            {raw.slice(end, sliceEnd)}
+          </>
+        ) : (
+          raw.slice(sliceStart, sliceEnd)
+        )}
+        {sliceEnd < raw.length && (
+          <span className="text-[var(--text-muted)]">
+            {`\n\n…（共 ${raw.length.toLocaleString()} 字，点击「展开全部全文」查看完整原文）…`}
+          </span>
+        )}
+      </pre>
+    );
+  }
+
   const guards = payload?.snapshot.guards ?? payload?.snapshot.detour_rules ?? [];
+  const selfDeltas = payload?.snapshot.self_deltas ?? [];
 
   return (
     <div className="flex flex-col gap-4">
@@ -165,6 +349,9 @@ export function MindCoreTab({
           </span>
           <PillBadge tone={payload?.privacy_audit.ok ? 'ok' : 'err'}>
             {payload?.privacy_audit.ok ? 'mind_private_self.db 已隔离' : '隔离待核查'}
+          </PillBadge>
+          <PillBadge tone="neutral">
+            原文存证 {payload?.snapshot.raw_sources_count ?? sources.length}
           </PillBadge>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -218,6 +405,7 @@ export function MindCoreTab({
                       转折：{ch.turning_point}
                     </p>
                   )}
+                  {renderCiteBar('life_chapters', ch.code, `${ch.code} ${ch.title}`, ch.summary)}
                 </div>
               ))}
             </div>
@@ -243,6 +431,7 @@ export function MindCoreTab({
                   {ent.boundary_note && (
                     <p className="mt-1 text-[var(--text-secondary)]">{ent.boundary_note}</p>
                   )}
+                  {renderCiteBar('entities', ent.entity_key, ent.alias, `${ent.relationship_status} / ${ent.boundary_note}`)}
                 </div>
               ))}
             </div>
@@ -268,6 +457,10 @@ export function MindCoreTab({
                     </PillBadge>
                   </div>
                   <p className="mt-1 text-[var(--text-secondary)]">{b.statement}</p>
+                  {b.evidence && (
+                    <p className="mt-1 text-[var(--text-muted)]">依据：{b.evidence}</p>
+                  )}
+                  {renderCiteBar('self_beliefs', String(b.id), `${b.belief_key} v${b.version}`, b.statement)}
                 </div>
               ))}
             </div>
@@ -385,12 +578,275 @@ export function MindCoreTab({
                     </span>
                   </div>
                   <p className="mt-1 text-[var(--text-secondary)]">{g.guard_action}</p>
+                  {renderCiteBar('detour_rules', g.code, `${g.code} ${g.title}`, g.old_assumption)}
                 </div>
               ))}
             </div>
           </Card>
+
+          <Card className="p-5">
+            <div className="mb-3 flex items-center gap-2">
+              <MessageSquareWarning className="h-4 w-4 text-[var(--accent-seal)]" />
+              <h3 className="font-serif-cjk text-base font-semibold text-[var(--text-primary)]">
+                我的纠偏记录
+              </h3>
+            </div>
+            <div className="flex max-h-56 flex-col gap-2 overflow-y-auto pr-1 text-xs">
+              {selfDeltas.length === 0 ? (
+                <p className="text-[var(--text-muted)]">
+                  尚未提交过纠偏；点任意卡片的「不对，我是这样的」即可保留原话并校准。
+                </p>
+              ) : (
+                selfDeltas.map((d) => (
+                  <div
+                    key={d.id}
+                    className="rounded-lg border border-[var(--divider-subtle)] bg-[var(--bg-input)] p-3"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-medium text-[var(--text-primary)]">
+                        {d.topic || '自我纠偏'}
+                      </span>
+                      <PillBadge tone="warn">{d.status}</PillBadge>
+                    </div>
+                    {d.ai_view && (
+                      <p className="mt-1 text-[var(--text-muted)]">AI 原表述：{d.ai_view}</p>
+                    )}
+                    <p className="mt-1 text-[var(--text-secondary)]">你的原话：{d.user_correction}</p>
+                  </div>
+                ))
+              )}
+            </div>
+          </Card>
         </div>
       </div>
+
+      {/* Verbatim Immutable Raw Source Archive */}
+      <Card className="p-5">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <FileText className="h-4 w-4 text-[var(--accent-primary)]" />
+            <div>
+              <h3 className="font-serif-cjk text-base font-semibold text-[var(--text-primary)]">
+                不可变原文存证档案室
+              </h3>
+              <p className="text-xs text-[var(--text-muted)]">
+                只追加、禁改写/删除，SHA-256 实时校验；所有派生判断均可回溯原话。
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <Input
+              value={sourceQuery}
+              onChange={(e) => setSourceQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') void handleSearchSources();
+              }}
+              placeholder="搜索标题或原文关键词…"
+              className="w-56"
+            />
+            <Button variant="secondary" size="xs" onClick={() => void handleSearchSources()}>
+              搜索
+            </Button>
+            <Button variant="primary" size="xs" onClick={() => setShowAddSource((v) => !v)}>
+              {showAddSource ? '收起' : '追加原文存证'}
+            </Button>
+          </div>
+        </div>
+
+        {showAddSource && (
+          <div className="mb-4 flex flex-col gap-2 rounded-lg border border-[var(--divider)] bg-[var(--bg-input)] p-3">
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+              <Input
+                value={newSourceTitle}
+                onChange={(e) => setNewSourceTitle(e.target.value)}
+                placeholder="标题（如：2027-01 自我复盘原文）"
+              />
+              <Input
+                value={newSourceOrigin}
+                onChange={(e) => setNewSourceOrigin(e.target.value)}
+                placeholder="来源备注（可选）"
+              />
+              <div className="flex gap-1.5">
+                {(
+                  [
+                    ['self_narrative', '自述'],
+                    ['chat_transcript', '对话'],
+                    ['external_note', '笔记'],
+                  ] as const
+                ).map(([id, label]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => setNewSourceKind(id)}
+                    className={`flex-1 rounded-md border text-xs cursor-pointer ${
+                      newSourceKind === id
+                        ? 'border-[var(--accent-primary)] bg-[var(--surface-selected)] font-medium text-[var(--accent-primary)]'
+                        : 'border-[var(--divider)] bg-[var(--bg-card)] text-[var(--text-secondary)]'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <Textarea
+              rows={4}
+              value={newSourceText}
+              onChange={(e) => setNewSourceText(e.target.value)}
+              placeholder="粘贴一字不改的原文（不截断、不润色，自动计算 SHA-256）…"
+            />
+            <div className="flex justify-end gap-2">
+              <Button variant="ghost" size="xs" onClick={() => setShowAddSource(false)}>
+                取消
+              </Button>
+              <Button
+                variant="primary"
+                size="xs"
+                disabled={busy || !newSourceText.trim()}
+                onClick={() => void handleArchiveSource()}
+              >
+                原样封存
+              </Button>
+            </div>
+          </div>
+        )}
+
+        <div className="flex flex-col gap-2">
+          {sources.length === 0 ? (
+            <p className="text-xs text-[var(--text-muted)]">未命中原文存证。</p>
+          ) : (
+            sources.map((s) => (
+              <div
+                key={s.source_id}
+                className="flex flex-wrap items-start justify-between gap-3 rounded-lg border border-[var(--divider-subtle)] bg-[var(--bg-input)] p-3 text-xs"
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <PillBadge tone="neutral">{SOURCE_KIND_LABELS[s.source_kind] ?? s.source_kind}</PillBadge>
+                    <span className="font-medium text-[var(--text-primary)]">{s.title}</span>
+                  </div>
+                  <div className="mt-1 text-[var(--text-muted)] tabular-nums-strict">
+                    {s.captured_at.slice(0, 19)} · 来源：{s.origin_ref || '-'} · {s.char_len.toLocaleString()} 字 · 引用 {s.citation_count} · SHA:{s.sha256.slice(0, 8)}
+                  </div>
+                  <p className="mt-1 line-clamp-2 text-[var(--text-secondary)]">
+                    {s.preview.replace(/\s+/g, ' ')}
+                  </p>
+                </div>
+                <Button variant="secondary" size="xs" onClick={() => void openSource(s.source_id)}>
+                  查阅全文
+                </Button>
+              </div>
+            ))
+          )}
+        </div>
+      </Card>
+
+      <DialogModal
+        open={Boolean(activeSource)}
+        onClose={() => setActiveSource(null)}
+        title={activeSource?.title ?? '原文查阅'}
+        subtitle={
+          activeSource
+            ? `${activeSource.source_id} · ${activeSource.char_len.toLocaleString()} 字 / ${activeSource.byte_len.toLocaleString()} bytes · SHA-256: ${activeSource.sha256}`
+            : ''
+        }
+        footer={
+          <Button variant="ghost" size="sm" onClick={() => setActiveSource(null)}>
+            关闭
+          </Button>
+        }
+      >
+        {activeSource && (
+          <div className="flex flex-col gap-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <PillBadge tone={activeSource.integrity_ok ? 'ok' : 'err'}>
+                {activeSource.integrity_ok ? 'SHA-256 复算一致' : '校验异常'}
+              </PillBadge>
+              <Input
+                value={sourceFind}
+                onChange={(e) => setSourceFind(e.target.value)}
+                placeholder="在当前原文中检索…"
+                className="w-52"
+              />
+              <Button
+                variant="secondary"
+                size="xs"
+                onClick={() => {
+                  const needle = sourceFind.trim();
+                  if (!needle) {
+                    setSourceRange({ start: null, end: null });
+                    return;
+                  }
+                  const pos = activeSource.raw_text.indexOf(needle);
+                  if (pos < 0) {
+                    onToast('当前原文未检索到该词');
+                    return;
+                  }
+                  setSourceRange({ start: pos, end: pos + needle.length });
+                }}
+              >
+                定位匹配
+              </Button>
+              {activeSource.raw_text.length > WINDOW_THRESHOLD && !sourceShowAll && (
+                <Button variant="secondary" size="xs" onClick={() => setSourceShowAll(true)}>
+                  展开全部全文
+                </Button>
+              )}
+            </div>
+            {activeSource.citations.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                <span className="text-[var(--text-muted)]">挂接判断：</span>
+                {activeSource.citations.slice(0, 12).map((c) => (
+                  <button
+                    key={c.id}
+                    type="button"
+                    onClick={() => setSourceRange({ start: c.char_start, end: c.char_end })}
+                    className="rounded border border-[var(--divider)] bg-[var(--bg-input)] px-1.5 py-0.5 text-[var(--accent-primary)] tabular-nums-strict cursor-pointer"
+                  >
+                    {c.target_table}:{c.target_key}
+                  </button>
+                ))}
+              </div>
+            )}
+            {renderSourceBody()}
+          </div>
+        )}
+      </DialogModal>
+
+      <DialogModal
+        open={Boolean(deltaTarget)}
+        onClose={() => setDeltaTarget(null)}
+        title="不对，我是这样的（纠偏）"
+        subtitle={deltaTarget ? `对照对象：${deltaTarget.target_table}:${deltaTarget.target_key}` : ''}
+        footer={
+          <>
+            <Button variant="ghost" size="sm" onClick={() => setDeltaTarget(null)}>
+              取消
+            </Button>
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={busy || !deltaText.trim()}
+              onClick={() => void handleSubmitDelta()}
+            >
+              原样封存并提交纠偏
+            </Button>
+          </>
+        }
+      >
+        <div className="flex flex-col gap-3">
+          <div className="rounded-lg border border-[var(--divider-subtle)] bg-[var(--bg-input)] p-3 text-xs text-[var(--text-secondary)]">
+            <div className="mb-1 text-[var(--text-muted)]">当前系统表述（保留作对照）</div>
+            {deltaTarget?.ai_view || '（无）'}
+          </div>
+          <Textarea
+            rows={4}
+            value={deltaText}
+            onChange={(e) => setDeltaText(e.target.value)}
+            placeholder="写下你的原话纠正（将先一字不改封存进 raw_sources）…"
+          />
+        </div>
+      </DialogModal>
 
       <AbsorbDialog
         open={Boolean(absorbTarget)}

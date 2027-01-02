@@ -16,6 +16,7 @@ import {
   Image as ImageIcon,
   Info,
   MessageSquare,
+  Orbit,
   Paperclip,
   Pin,
   Play,
@@ -82,6 +83,7 @@ export function ChatView({
   onOpenSearchInSession,
   onAskAgentAboutSession,
   onClipMessage,
+  onAbsorbMessage,
   onOpenLightbox,
   onDetachChat,
   onToast,
@@ -101,6 +103,7 @@ export function ChatView({
     seedMsg?: ChatMessage
   ) => void;
   onClipMessage: (msg: ChatMessage) => void;
+  onAbsorbMessage?: (msg: ChatMessage) => void;
   onOpenLightbox: (url: string, title: string, meta: string) => void;
   onDetachChat?: (source: SourceKind, sessionId: string, messageId?: string) => void;
   onToast: (msg: string) => void;
@@ -1122,6 +1125,16 @@ export function ChatView({
                                   >
                                     <Bookmark className="h-3 w-3" />
                                   </button>
+                                  {onAbsorbMessage && !demoMode && (
+                                    <button
+                                      type="button"
+                                      title="沉淀到外脑"
+                                      onClick={() => onAbsorbMessage(msg)}
+                                      className="rounded p-1 text-[var(--accent-primary)] hover:bg-[var(--surface-hover)] cursor-pointer"
+                                    >
+                                      <Orbit className="h-3 w-3" />
+                                    </button>
+                                  )}
                                   <button
                                     type="button"
                                     title="从这条消息问管家"
@@ -1512,6 +1525,16 @@ export function ChatView({
             <Bookmark className="h-3.5 w-3.5 text-[var(--text-muted)]" />
             摘录到个人笔记
           </button>
+          {onAbsorbMessage && !demoMode && (
+            <button
+              type="button"
+              onClick={() => onAbsorbMessage(contextMenu.msg)}
+              className="flex w-full items-center gap-2 px-3 py-2 text-left hover:bg-[var(--surface-hover)] cursor-pointer"
+            >
+              <Orbit className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+              沉淀到外脑
+            </button>
+          )}
           <button
             type="button"
             onClick={() =>

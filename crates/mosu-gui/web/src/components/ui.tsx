@@ -176,7 +176,7 @@ export function SourceBadge({
   return (
     <span
       className={cn(
-        'inline-flex items-center rounded-md font-medium tracking-tight',
+        'inline-flex shrink-0 whitespace-nowrap items-center rounded-md font-medium tracking-tight',
         compact ? 'px-1.5 py-0.5 text-[10px]' : 'px-2 py-0.5 text-[11px]'
       )}
       style={{

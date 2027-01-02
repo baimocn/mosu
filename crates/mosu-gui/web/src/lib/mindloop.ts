@@ -173,6 +173,54 @@ export interface MailListItem {
   reason?: string;
 }
 
+export interface SourceCitation {
+  id: number;
+  target_table: string;
+  target_key: string;
+  source_id: string | null;
+  char_start: number | null;
+  char_end: number | null;
+  quote_text: string;
+  provenance: 'user_verbatim' | 'objective_metric' | 'ai_inference' | string;
+  note: string;
+  created_at: string;
+  source_title?: string | null;
+  source_captured_at?: string | null;
+  source_kind?: string | null;
+}
+
+export interface RawSourceMeta {
+  source_id: string;
+  source_kind: string;
+  title: string;
+  captured_at: string;
+  sha256: string;
+  byte_len: number;
+  char_len: number;
+  preview: string;
+  origin_ref: string;
+  metadata?: Record<string, unknown>;
+  citation_count: number;
+  created_at: string;
+}
+
+export interface RawSourceDetail extends RawSourceMeta {
+  raw_text: string;
+  recomputed_sha256: string;
+  integrity_ok: boolean;
+  citations: SourceCitation[];
+}
+
+export interface SelfDeltaItem {
+  id: number;
+  topic: string;
+  ai_view: string;
+  user_correction: string;
+  distilled_rule: string;
+  status: string;
+  created_at: string;
+}
+
 export interface MindLoopMindPayload {
   snapshot: {
     chapters: {
@@ -239,6 +287,11 @@ export interface MindLoopMindPayload {
       raw_text: string;
       created_at: string;
     }[];
+    self_deltas?: SelfDeltaItem[];
+    pending_self_deltas?: number;
+    raw_sources_count?: number;
+    raw_sources?: RawSourceMeta[];
+    citations?: Record<string, SourceCitation[]>;
   };
   public_work: Record<string, unknown>;
   status: Record<string, unknown>;
@@ -318,6 +371,46 @@ export const mindloopApi = {
     mindloopApi.request<{ ok: boolean }>('POST', '/api/cockpit/mind/belief', payload),
   sleepConsolidate: (use_llm = true) =>
     mindloopApi.request<{ ok: boolean }>('POST', '/api/cockpit/mind/sleep', { use_llm }),
+  listSources: (query = '', kind = 'all', limit = 50) => {
+    const qs = new URLSearchParams({ query, kind, limit: String(limit) });
+    return mindloopApi.request<{ ok: boolean; items: RawSourceMeta[] }>(
+      'GET',
+      `/api/cockpit/mind/sources?${qs.toString()}`
+    );
+  },
+  getSource: (sourceId: string) =>
+    mindloopApi.request<{ ok: boolean; source: RawSourceDetail }>(
+      'GET',
+      `/api/cockpit/mind/source?id=${encodeURIComponent(sourceId)}`
+    ),
+  archiveSource: (payload: {
+    raw_text: string;
+    source_kind?: string;
+    title?: string;
+    origin_ref?: string;
+  }) =>
+    mindloopApi.request<{ ok: boolean; already_existed: boolean; source: RawSourceMeta }>(
+      'POST',
+      '/api/cockpit/mind/sources',
+      payload
+    ),
+  submitDelta: (payload: {
+    topic: string;
+    ai_view: string;
+    user_correction: string;
+    target_table?: string;
+    target_key?: string;
+  }) =>
+    mindloopApi.request<{ ok: boolean; source_id: string; delta: SelfDeltaItem }>(
+      'POST',
+      '/api/cockpit/mind/delta',
+      payload
+    ),
+  listDeltas: (limit = 30) =>
+    mindloopApi.request<{ ok: boolean; items: SelfDeltaItem[] }>(
+      'GET',
+      `/api/cockpit/mind/deltas?limit=${limit}`
+    ),
   addTodo: (title: string, due_at?: string) =>
     mindloopApi.request<{ ok: boolean }>('POST', '/api/cockpit/ops/todo', { action: 'add', title, due_at }),
   doneTodo: (id: number) =>
